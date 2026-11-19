@@ -25,7 +25,7 @@ pub enum GeminiThinkingConfig {
     /// - Gemini 3 Flash / Flash-Lite: `minimal`, `low`, `medium`, `high`
     /// - Gemini 3.1 Flash Image Preview: `minimal`, `high`
     /// - Gemini 3 Pro Image: `high` only
-    /// - Gemini 4 Hydrogen: `low`, `medium`, `high`, `xhigh`
+    /// - Gemini 4 Hydrogen / Neon: `low`, `medium`, `high`, `xhigh`
     Level(String),
     /// For Gemini 2.5 models: use token budget.
     /// -1 = dynamic (default), 0 = disabled, positive = specific budget.
@@ -110,9 +110,9 @@ fn capabilities_for_model(model: &str) -> GeminiCapabilities {
     }
 }
 
-/// Whether the model accepts `thinkingLevel: "xhigh"` (Gemini 4 Hydrogen only).
+/// Whether the model accepts `thinkingLevel: "xhigh"` (Gemini 4 Hydrogen and Neon).
 fn supports_xhigh(model: &str) -> bool {
-    model.contains("gemini-4-hydrogen")
+    model.contains("gemini-4-hydrogen") || model.contains("gemini-4-neon")
 }
 
 impl GeminiThinkingConfig {
@@ -766,24 +766,25 @@ mod tests {
         }
     }
 
-    /// Gemini 4 Hydrogen: low/medium/high plus `xhigh`, which `XHigh` and
-    /// `Max` reach. No `minimal`, so Off clamps up to `low`.
+    /// Gemini 4 Hydrogen and Neon: low/medium/high plus `xhigh`, which `XHigh`
+    /// and `Max` reach. No `minimal`, so Off clamps up to `low`.
     #[test]
-    fn test_thinking_config_gemini_4_hydrogen() {
-        let model = "gemini-4-hydrogen";
-        for (level, expected) in [
-            (ThinkingLevel::Off, "low"),
-            (ThinkingLevel::Low, "low"),
-            (ThinkingLevel::Medium, "medium"),
-            (ThinkingLevel::High, "high"),
-            (ThinkingLevel::XHigh, "xhigh"),
-            (ThinkingLevel::Max, "xhigh"),
-        ] {
-            let config = GeminiThinkingConfig::from_thinking_level(level, model);
-            assert!(
-                matches!(config, GeminiThinkingConfig::Level(ref l) if l == expected),
-                "expected '{expected}' for {level:?} on Hydrogen, got {config:?}"
-            );
+    fn test_thinking_config_gemini_4_xhigh_models() {
+        for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
+            for (level, expected) in [
+                (ThinkingLevel::Off, "low"),
+                (ThinkingLevel::Low, "low"),
+                (ThinkingLevel::Medium, "medium"),
+                (ThinkingLevel::High, "high"),
+                (ThinkingLevel::XHigh, "xhigh"),
+                (ThinkingLevel::Max, "xhigh"),
+            ] {
+                let config = GeminiThinkingConfig::from_thinking_level(level, model);
+                assert!(
+                    matches!(config, GeminiThinkingConfig::Level(ref l) if l == expected),
+                    "expected '{expected}' for {level:?} on {model}, got {config:?}"
+                );
+            }
         }
     }
 

@@ -615,6 +615,23 @@ input_images = true
 output_limit = 131072
 
 [[model]]
+id = "gemini:gemini-4-neon"
+provider = "gemini"
+display_name = "Gemini 4 Neon"
+context_limit = 1048576
+
+[model.pricing]
+input = 3.0
+output = 15.0
+cache_read = 0.15
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = true
+input_images = true
+output_limit = 65536
+
+[[model]]
 id = "gemini:gemini-4-hydrogen"
 provider = "gemini"
 display_name = "Gemini 4 Hydrogen"
@@ -713,6 +730,74 @@ cache_write = 0.0
 
 [model.capabilities]
 reasoning = true
+input_images = true
+output_limit = 65536
+
+[[model]]
+id = "google-antigravity:gemini-4-neon-xhigh"
+provider = "google-antigravity"
+display_name = "Gemini 4 Neon XHigh"
+context_limit = 1048576
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = false
+input_images = true
+output_limit = 65536
+
+[[model]]
+id = "google-antigravity:gemini-4-neon-high"
+provider = "google-antigravity"
+display_name = "Gemini 4 Neon High"
+context_limit = 1048576
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = false
+input_images = true
+output_limit = 65536
+
+[[model]]
+id = "google-antigravity:gemini-4-neon-medium"
+provider = "google-antigravity"
+display_name = "Gemini 4 Neon Medium"
+context_limit = 1048576
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = false
+input_images = true
+output_limit = 65536
+
+[[model]]
+id = "google-antigravity:gemini-4-neon-low"
+provider = "google-antigravity"
+display_name = "Gemini 4 Neon Low"
+context_limit = 1048576
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = false
 input_images = true
 output_limit = 65536
 
@@ -1309,6 +1394,42 @@ input_images = true
 output_limit = 500000
 
 [[model]]
+id = "github-copilot:mai-code-2"
+provider = "github-copilot"
+display_name = "MAI Code 2"
+context_limit = 1050000
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = true
+input_images = true
+output_limit = 128000
+api = "openai-responses"
+
+[[model]]
+id = "github-copilot:mai-code-2-flash"
+provider = "github-copilot"
+display_name = "MAI Code 2 Flash"
+context_limit = 1050000
+
+[model.pricing]
+input = 0.0
+output = 0.0
+cache_read = 0.0
+cache_write = 0.0
+
+[model.capabilities]
+reasoning = true
+input_images = true
+output_limit = 128000
+api = "openai-responses"
+
+[[model]]
 id = "github-copilot:claude-sonnet-5.5"
 provider = "github-copilot"
 display_name = "Claude Sonnet 5.5"
@@ -1403,42 +1524,6 @@ id = "github-copilot:grok-4.7"
 provider = "github-copilot"
 display_name = "Grok 4.7"
 context_limit = 500000
-
-[model.pricing]
-input = 0.0
-output = 0.0
-cache_read = 0.0
-cache_write = 0.0
-
-[model.capabilities]
-reasoning = true
-input_images = true
-output_limit = 128000
-api = "openai-responses"
-
-[[model]]
-id = "github-copilot:mai-code-2"
-provider = "github-copilot"
-display_name = "MAI Code 2"
-context_limit = 1050000
-
-[model.pricing]
-input = 0.0
-output = 0.0
-cache_read = 0.0
-cache_write = 0.0
-
-[model.capabilities]
-reasoning = true
-input_images = true
-output_limit = 128000
-api = "openai-responses"
-
-[[model]]
-id = "github-copilot:mai-code-2-flash"
-provider = "github-copilot"
-display_name = "MAI Code 2 Flash"
-context_limit = 1050000
 
 [model.pricing]
 input = 0.0

@@ -178,6 +178,56 @@ input_images = true
 context_limit = 1048576
 output_limit = 65536
 
+# Gemini 4 Neon tiers on Antigravity: same rules as the Hydrogen tiers. Only the
+# -low/-medium/-high/-xhigh ids are in the live catalog (CLI client, daily
+# endpoint), which reports 1048576 context and 262144 max output; output is
+# pinned to the documented 65536 synchronous cap. Verified: 2026-11-19.
+[[override]]
+id = "google-antigravity:gemini-4-neon-xhigh"
+reasoning = false
+input_images = true
+context_limit = 1048576
+output_limit = 65536
+
+[[override]]
+id = "google-antigravity:gemini-4-neon-high"
+reasoning = false
+input_images = true
+context_limit = 1048576
+output_limit = 65536
+
+[[override]]
+id = "google-antigravity:gemini-4-neon-medium"
+reasoning = false
+input_images = true
+context_limit = 1048576
+output_limit = 65536
+
+[[override]]
+id = "google-antigravity:gemini-4-neon-low"
+reasoning = false
+input_images = true
+context_limit = 1048576
+output_limit = 65536
+
+# Gemini 4 Neon (`gemini-4-neon`, Gemini API GA 2026-11-18): flat standard price
+# over the whole 1M window, no introductory rate. Paid tier only. Implicit
+# caching only (cached input 95% off). Thinking levels: low, medium, high
+# (default), xhigh; the API rejects `minimal`. Live models.get: 1048576 input /
+# 65536 output.
+# https://aistudio.google.com/docs/pricing and
+# https://aistudio.google.com/docs/models/gemini-4-neon — verified 2026-11-19
+[[override]]
+id = "gemini:gemini-4-neon"
+input = 3.0
+output = 15.0
+cache_read = 0.15
+cache_write = 0.0
+reasoning = true
+input_images = true
+context_limit = 1048576
+output_limit = 65536
+
 # Gemini 4 Hydrogen (`gemini-4-hydrogen`, Gemini API GA 2026-11-12): flat standard
 # price over the whole 1M window, no introductory rate. Implicit caching only
 # (cached input 95% off). Thinking levels: low, medium, high (default), xhigh.
