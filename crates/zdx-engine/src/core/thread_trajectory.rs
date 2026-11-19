@@ -1102,6 +1102,7 @@ mod tests {
             phase: None,
             context: None,
             context_key: None,
+            input_note: None,
             replay: None,
             ts: ts.to_string(),
         }

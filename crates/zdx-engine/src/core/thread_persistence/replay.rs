@@ -123,6 +123,7 @@ pub(crate) fn emit_message_events(
                 phase: msg.phase.clone(),
                 context: msg.context.clone(),
                 context_key: msg.context_key.clone(),
+                input_note: None,
                 replay: None,
                 ts: chrono_timestamp(),
             });
@@ -147,6 +148,7 @@ pub(crate) fn emit_message_events(
                             phase: msg.phase.clone(),
                             context: context.0.take(),
                             context_key: context.1.take(),
+                            input_note: None,
                             replay: replay.clone(),
                             ts: chrono_timestamp(),
                         });
@@ -215,6 +217,7 @@ pub(crate) fn emit_message_events(
                     phase: msg.phase.clone(),
                     context: msg.context.clone(),
                     context_key: msg.context_key.clone(),
+                    input_note: None,
                     replay: None,
                     ts: chrono_timestamp(),
                 });
@@ -302,9 +305,17 @@ impl MessageReplay {
                 phase,
                 context,
                 context_key,
+                input_note,
                 replay,
                 ..
-            } => self.handle_message(role, text, phase, context, context_key, replay),
+            } => self.handle_message(
+                role,
+                text,
+                phase,
+                (context, context_key),
+                input_note,
+                replay,
+            ),
             ThreadEvent::Reasoning { text, replay, .. } => {
                 self.flush_tool_results();
                 self.pending_assistant_blocks
@@ -346,8 +357,8 @@ impl MessageReplay {
         role: String,
         text: String,
         phase: Option<String>,
-        context: Option<String>,
-        context_key: Option<String>,
+        (context, context_key): (Option<String>, Option<String>),
+        input_note: Option<String>,
         replay: Option<crate::providers::ReplayToken>,
     ) {
         use crate::providers::{ChatContentBlock, ChatMessage, MessageContent};
@@ -376,9 +387,16 @@ impl MessageReplay {
         } else {
             None
         };
-        let message_content = match note {
-            Some(note) => user_message_with_note(&note, vec![ChatContentBlock::text(text)]),
-            None => MessageContent::Text(text),
+        let message_content = match (note, input_note) {
+            (None, None) => MessageContent::Text(text),
+            (note, input_note) => {
+                let mut blocks = vec![ChatContentBlock::text(text)];
+                blocks.extend(input_note.map(ChatContentBlock::text));
+                match note {
+                    Some(note) => user_message_with_note(&note, blocks),
+                    None => MessageContent::Blocks(blocks),
+                }
+            }
         };
         self.messages.push(ChatMessage {
             role,

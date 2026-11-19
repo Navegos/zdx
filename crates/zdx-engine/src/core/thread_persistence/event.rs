@@ -149,6 +149,12 @@ pub enum ThreadEvent {
         /// re-attaching on ambient tree/memory churn.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         context_key: Option<String>,
+        /// Note the turn sent as the last text block of this user message
+        /// (the orchestrator's `<live_workers>` list). Persisted so replay
+        /// sends the same bytes again and the provider's prompt cache keeps
+        /// matching; `text` stays pure for titles, search, exports, and UI.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_note: Option<String>,
         /// Provider-specific replay metadata (e.g. Gemini per-text-part
         /// `thoughtSignature`). Persisted so the request builder can replay
         /// the signature exactly on the next turn. Defaults to `None` for
@@ -361,9 +367,20 @@ impl ThreadEvent {
             phase: None,
             context,
             context_key,
+            input_note: None,
             replay: None,
             ts: chrono_timestamp(),
         }
+    }
+
+    /// Sets the note a user message sent after its text (see
+    /// [`ThreadEvent::Message`]'s `input_note`). Other events are unchanged.
+    #[must_use]
+    pub fn with_input_note(mut self, note: Option<String>) -> Self {
+        if let Self::Message { input_note, .. } = &mut self {
+            *input_note = note;
+        }
+        self
     }
 
     /// Creates a new assistant message event.
@@ -379,6 +396,7 @@ impl ThreadEvent {
             phase,
             context: None,
             context_key: None,
+            input_note: None,
             replay: None,
             ts: chrono_timestamp(),
         }

@@ -30,7 +30,7 @@ use super::protocol::{
     ThreadState, ThreadStatus, TurnKind,
 };
 use super::thread_ops::{coded, validate_thread_id};
-use super::updates::{InputImage, append_live_note, record_user_input, worker_update_prompt};
+use super::updates::{InputImage, record_user_input, worker_update_prompt};
 use crate::config::{Config, TextVerbosity, paths};
 use crate::core::agent::{
     self, AgentEventRx, AgentEventTx, AgentOptions, ToolConfig, ToolSelection, create_event_channel,
@@ -2220,6 +2220,7 @@ fn prepare_ordinary_turn(
                 .ok()
                 .and_then(|(_, prompt)| prompt.runtime_context.as_ref()),
             replay.trailing_note.as_deref(),
+            None,
         )?;
     }
     if let Err(err) = &prepared {
@@ -2310,6 +2311,26 @@ fn prepare_profile_turn(
     if stored_root.is_none() {
         thread.set_root_path(&run_root)?;
     }
+    // A turn that can start workers sees their live status with its input,
+    // so it never answers from an older tool result. The note is saved with
+    // the message: later turns send the same bytes, so the provider's prompt
+    // cache still matches this turn's prefix.
+    let live_workers = prepared
+        .as_ref()
+        .ok()
+        .filter(|prepared| {
+            prepared
+                .tools
+                .iter()
+                .any(|tool| tool.eq_ignore_ascii_case("create_thread"))
+        })
+        .map(|_| {
+            super::prompt::live_workers_note(
+                workers,
+                |id| thread_persistence::read_thread_title(id).ok().flatten(),
+                &chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            )
+        });
     // The input is recorded even when preparation failed, so the message is
     // in the transcript next to the error.
     record_user_input(
@@ -2322,26 +2343,12 @@ fn prepare_profile_turn(
             .ok()
             .and_then(|prepared| prepared.runtime_context.as_ref()),
         replay.trailing_note.as_deref(),
+        live_workers.as_deref(),
     )?;
     if let Err(err) = &prepared {
         record_failure(&mut thread, err);
     }
     let prepared = prepared?;
-    // A turn that can start workers sees their live status with its input,
-    // so it never answers from an older tool result.
-    if prepared
-        .tools
-        .iter()
-        .any(|tool| tool.eq_ignore_ascii_case("create_thread"))
-        && let Some(input) = messages.last_mut()
-    {
-        let note = super::prompt::live_workers_note(
-            workers,
-            |id| thread_persistence::read_thread_title(id).ok().flatten(),
-            &chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        );
-        append_live_note(input, &note);
-    }
     Ok(ReadyTurn {
         run_lease,
         config: prepared.config,
@@ -2365,10 +2372,12 @@ mod tests {
     /// Texts each fake turn received, in run order.
     type Seen = Arc<StdMutex<Vec<String>>>;
 
-    /// An orchestrator turn sees its workers' live status with its input; the
-    /// thread file keeps only what the user sent.
+    /// An orchestrator turn sees its workers' live status with its input. The
+    /// thread file keeps the list next to the pure user text, and replay
+    /// rebuilds the exact message the turn sent, so a later turn's prefix
+    /// matches this one for the provider's prompt cache.
     #[test]
-    fn an_orchestrator_turn_gets_the_live_worker_list_on_its_input_only() {
+    fn an_orchestrator_turn_saves_the_live_worker_list_it_sent() {
         let home = crate::test_support::temp_zdx_home();
         let root = home.path().join("root");
         std::fs::create_dir_all(&root).unwrap();
@@ -2425,19 +2434,33 @@ mod tests {
             texts[1]
         );
 
-        let recorded: Vec<String> = Thread::with_id("orch".to_string())
+        let recorded: Vec<(String, Option<String>)> = Thread::with_id("orch".to_string())
             .unwrap()
             .read_events()
             .unwrap()
             .into_iter()
             .filter_map(|event| match event {
-                thread_persistence::ThreadEvent::Message { role, text, .. } if role == "user" => {
-                    Some(text)
-                }
+                thread_persistence::ThreadEvent::Message {
+                    role,
+                    text,
+                    input_note,
+                    ..
+                } if role == "user" => Some((text, input_note)),
                 _ => None,
             })
             .collect();
-        assert_eq!(recorded, ["is it running?"]);
+        assert_eq!(
+            recorded,
+            [("is it running?".to_string(), Some(texts[1].to_string()))]
+        );
+
+        let replayed = thread_persistence::load_thread_replay("orch").expect("replay");
+        let sent = ready.messages.last().expect("sent input");
+        let saved = replayed.messages.last().expect("replayed input");
+        assert_eq!(
+            format!("{:?}", saved.with_runtime_context_projected()),
+            format!("{:?}", sent.with_runtime_context_projected()),
+        );
     }
 
     /// A turn that cannot start keeps the message and saves why, after it.

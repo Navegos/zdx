@@ -257,8 +257,9 @@ impl InputImage {
 /// The persisted event carries the text and the advisory runtime-context
 /// block (attached only when it differs from the last attached one). Inline
 /// images go to the live turn only. `runtime_note` (undelivered reply parts,
-/// posts by other runs) becomes the first text block, which is exactly what
-/// replay rebuilds once this message is on disk.
+/// posts by other runs) becomes the first text block and `input_note` (the
+/// orchestrator's `<live_workers>` list) the last one; the event keeps
+/// `input_note`, so replay rebuilds exactly what this turn sends.
 ///
 /// # Errors
 /// Returns an error if the event cannot be appended.
@@ -269,6 +270,7 @@ pub fn record_user_input(
     images: &[InputImage],
     runtime_context: Option<&RuntimeContext>,
     runtime_note: Option<&str>,
+    input_note: Option<&str>,
 ) -> Result<()> {
     let last_key = thread_persistence::last_attached_context_key_from_messages(messages);
     let attach = resolve_context_to_attach(runtime_context, last_key.as_deref());
@@ -277,19 +279,18 @@ pub fn record_user_input(
         None => (None, None),
     };
     thread
-        .append(&ThreadEvent::user_message_with_context(
-            text.clone(),
-            block.clone(),
-            key.clone(),
-        ))
+        .append(
+            &ThreadEvent::user_message_with_context(text.clone(), block.clone(), key.clone())
+                .with_input_note(input_note.map(str::to_owned)),
+        )
         .context("append user message")?;
 
-    if images.is_empty() && runtime_note.is_none() {
+    if images.is_empty() && runtime_note.is_none() && input_note.is_none() {
         messages.push(ChatMessage::user(text).with_runtime_context(block, key));
         return Ok(());
     }
 
-    let mut blocks = Vec::with_capacity(1 + images.len());
+    let mut blocks = Vec::with_capacity(2 + images.len());
     blocks.push(ChatContentBlock::text(text));
     for image in images {
         blocks.push(ChatContentBlock::Image {
@@ -297,6 +298,7 @@ pub fn record_user_input(
             data: image.data.clone(),
         });
     }
+    blocks.extend(input_note.map(ChatContentBlock::text));
     let content = match runtime_note {
         Some(note) => thread_persistence::user_message_with_note(note, blocks),
         None => MessageContent::Blocks(blocks),
@@ -310,19 +312,6 @@ pub fn record_user_input(
         content,
     });
     Ok(())
-}
-
-/// Adds `note` as the last text block of the live input message only. The
-/// thread file keeps the message as recorded, so replay never shows the note
-/// as current again.
-pub fn append_live_note(message: &mut ChatMessage, note: &str) {
-    let content = std::mem::replace(&mut message.content, MessageContent::Blocks(Vec::new()));
-    let mut blocks = match content {
-        MessageContent::Text(text) => vec![ChatContentBlock::text(text)],
-        MessageContent::Blocks(blocks) => blocks,
-    };
-    blocks.push(ChatContentBlock::text(note));
-    message.content = MessageContent::Blocks(blocks);
 }
 
 #[cfg(test)]
@@ -595,6 +584,7 @@ mod tests {
             &[],
             None,
             Some(&note),
+            None,
         )
         .expect("record");
 

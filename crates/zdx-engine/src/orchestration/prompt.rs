@@ -331,8 +331,9 @@ const MAX_LIVE_WORKERS: usize = 20;
 /// worker this thread owns, with the status the engine holds for it at
 /// `as_of`. `title_of` reads a worker's title.
 ///
-/// It goes to the live turn only, never to the thread file, so a later turn
-/// never reads it as current.
+/// The turn's user message keeps it, so replay sends the same bytes and the
+/// provider's prompt cache still matches. The `as_of` time and the text
+/// itself say a newer list replaces it.
 #[must_use]
 pub fn live_workers_note(
     workers: &[WorkerSnapshot],
