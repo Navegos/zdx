@@ -379,6 +379,87 @@ export interface TrajectoryInput {
   text: string;
 }
 
+/* Mirrors `zdx_engine::core::thread_trajectory::cache`. The engine derives
+ * every cache fact; the Mini App only renders them. Absent fields are unknown. */
+
+/** `reported`: the route always reports cache usage. `observed`: it may omit
+ *  it, but this model reported cache tokens in this thread. `not_reported`:
+ *  zeros are unknown, not misses. */
+export type CacheData = "reported" | "observed" | "not_reported";
+export type CacheReporting = "reads_and_writes" | "reads" | "unreliable";
+export type CacheFlag = "no_cache_data" | "cold_start" | "cache_lost" | "miss_after_idle" | "write_spike";
+export type CacheCause = "first_request" | "model_switch" | "prefix_changed" | "ttl_expired" | "ttl_unknown" | "unknown";
+
+export interface RequestCache {
+  data: CacheData;
+  reporting: CacheReporting;
+  /** Uncached input + cache read + cache write. */
+  prompt_tokens: number;
+  /** 0..1; absent without cache data. */
+  hit_ratio?: number;
+  /** 0..1 of the model's context window. */
+  context_fill?: number;
+  ttl_secs?: number;
+  /** Span key of the previous model request in the thread. */
+  previous_key?: string;
+  idle_gap_ms?: number;
+  cache_age_ms?: number;
+  ttl_expired?: boolean;
+  expected_read_tokens?: number;
+  read_shortfall_tokens?: number;
+  model_switch: boolean;
+  prefix_key?: string;
+  prefix_changed?: boolean;
+  flags: CacheFlag[];
+  causes: CacheCause[];
+}
+
+export interface RequestCost {
+  /** List price. */
+  usd: number;
+  cache_savings_usd: number;
+  /** Extra paid for the lost read; only on `cache_lost` / `miss_after_idle`. */
+  shortfall_usd?: number;
+  /** Flat subscription: `usd` is list price, not spend. */
+  subscription: boolean;
+}
+
+export interface CacheRollup {
+  requests: number;
+  reported_requests: number;
+  /** Token totals over reported requests only. */
+  prompt_tokens: number;
+  uncached_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  unreported_prompt_tokens: number;
+  hit_ratio?: number;
+  flag_counts: Partial<Record<CacheFlag, number>>;
+  cost_usd: number;
+  /** `cost_usd` without subscription requests. */
+  billed_usd: number;
+  cache_savings_usd: number;
+  shortfall_usd: number;
+  unpriced_requests: number;
+}
+
+export interface ModelCacheSummary extends CacheRollup {
+  provider?: string;
+  model?: string;
+  reporting: CacheReporting;
+  data: CacheData;
+  ttl_secs?: number;
+  context_limit?: number;
+  subscription: boolean;
+  /** The write-spike baseline. */
+  median_warm_write_tokens?: number;
+}
+
+export interface ThreadCache extends CacheRollup {
+  /** One row per provider model, in first-use order. */
+  models: ModelCacheSummary[];
+}
+
 export interface TrajectorySpan {
   key: string;
   kind: TrajectorySpanKind;
@@ -409,6 +490,10 @@ export interface TrajectorySpan {
   cache_write_tokens?: number;
   live_input?: Json;
   live_output_tail?: string;
+  /** Model spans only. */
+  cache?: RequestCache;
+  /** Model spans with a known price only. */
+  cost?: RequestCost;
 }
 
 export interface TrajectoryBottleneck {
@@ -437,6 +522,8 @@ export interface TrajectoryTurn {
   concurrent_work_ms?: number;
   model_tracks: number;
   tool_tracks: number;
+  /** Absent when the turn has no model requests. */
+  cache?: CacheRollup;
 }
 
 export interface ThreadTrajectoryReport {
@@ -451,6 +538,8 @@ export interface ThreadTrajectoryReport {
   span_work_ms?: number;
   concurrent_work_ms?: number;
   has_unavailable: boolean;
+  /** Thread cache and cost totals. Optional only for older gateway builds. */
+  cache?: ThreadCache;
 }
 
 /* -------------------------------- workspaces -------------------------------- */

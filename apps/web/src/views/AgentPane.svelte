@@ -3,6 +3,7 @@
   import type {
     GitResponse,
     MonitorResponse,
+    ThreadCache,
     ThreadResponse,
     UsageActivity,
     WorkerRollup,
@@ -10,6 +11,7 @@
   import { formatRollup } from "$lib/workers";
   import { runAges } from "$lib/run";
   import { contextOccupancy, lastUsage as lastUsageOf } from "$lib/usage";
+  import { percent } from "$lib/cacheView";
 
   interface Props {
     thread: ThreadResponse | null;
@@ -19,10 +21,16 @@
      *  this line refreshes on its own rather than only on a manual reload. */
     rollup: WorkerRollup;
     hasWorkers: boolean;
+    /** The engine's thread cache totals, when ThreadView already fetched the
+     *  trajectory. This pane does not fetch it: the hit ratio is derived once,
+     *  in the engine, and shown here only when it is at hand. */
+    cache: ThreadCache | null;
     onopenworkers: () => void;
+    /** Opens the Trajectory tab in its Cache mode. */
+    onopencache: () => void;
   }
 
-  let { thread, git, rollup, hasWorkers, onopenworkers }: Props = $props();
+  let { thread, git, rollup, hasWorkers, cache, onopenworkers, onopencache }: Props = $props();
 
   let monitor = $state<MonitorResponse | null>(null);
   let error = $state("");
@@ -67,11 +75,8 @@
     return acc;
   });
 
-  /** Share of prompt tokens served from cache — the main cost lever. */
-  let cacheHit = $derived.by(() => {
-    const prompt = totals.input + totals.cacheRead + totals.cacheWrite;
-    return prompt > 0 ? (totals.cacheRead / prompt) * 100 : null;
-  });
+  /** Hidden without usage, and when the loaded report says no route reports cache data. */
+  let showCache = $derived(totals.turns > 0 && !(cache && cache.reported_requests === 0));
 
   let medianTtft = $derived.by(() => {
     const v = [...totals.ttft].sort((a, b) => a - b);
@@ -231,12 +236,16 @@
             </div>
           {/each}
         </div>
-        {#if cacheHit !== null || medianTtft !== null}
-          <div
-            class="mt-1 flex gap-4 border-t border-border pt-1 font-mono text-xxs text-muted-foreground"
-          >
-            {#if cacheHit !== null}
-              <span>cache hit <span class="text-success">{cacheHit.toFixed(0)}%</span></span>
+        {#if showCache || medianTtft !== null}
+          <div class="mt-1 flex gap-4 border-t border-border pt-1 font-mono text-xxs text-muted-foreground">
+            {#if showCache && cache?.hit_ratio !== undefined}
+              <button type="button" class="text-left" onclick={onopencache}>
+                cache hit <span class="text-success">{percent(cache.hit_ratio)}</span>
+              </button>
+            {:else if showCache}
+              <button type="button" class="text-left underline decoration-dotted" onclick={onopencache}>
+                cache hit in Trajectory ›
+              </button>
             {/if}
             {#if medianTtft !== null}
               <span class="ml-auto">median ttft {medianTtft}ms</span>

@@ -48,13 +48,20 @@ has been removed.
 - `src/lib/monitorSummary.ts`: Monitor figures shown in more than one place (`servicesLabel`, `peakQuota`, `jobFailed`); all cover all of zdx
 - `src/lib/currentThread.svelte.ts`: what the open `ThreadView` already fetched (title, live `run`, worker count and list, git, model, context %), published for the menu's thread card so opening the menu costs no request for it. Unfetched parts stay null and the card leaves them out
 - `src/lib/artifactList.ts`: Artifacts tab order (newest / oldest / name; rows without a time last) and local day groups and labels. No `$lib` imports; tested by `artifact-list.test.mjs` (`bun test apps/web/artifact-list.test.mjs`)
+- `src/lib/sentMessage.ts`: splits a user message for display: the sender from the `[Sent by the orchestrator in thread <id>]` line ZDX adds to worker prompts, then the `User request:` / `Orchestrator notes:` sections. Those labels are only the orchestrator prompt's convention, so they are parsed only after that line, and `labeled` says whether the body came from one; anything else stays plain text. No `$lib` imports; tested by `sent-message.test.mjs` (`bun test apps/web/sent-message.test.mjs`)
+- `src/lib/cacheView.ts`: wording and order for the Trajectory Cache tab: model requests in thread order with turn starts, flagged rows (most serious flag first, then the largest shortfall; `no_cache_data` folded per model), flag and cause text, and number formats (gaps up to days). Every cache fact (hit ratio, expected read, shortfall, flags, causes, cost) comes from the engine's `thread_trajectory::cache`; never compute one here. No `$lib` imports; tested by `cache-view.test.mjs` (`bun test apps/web/cache-view.test.mjs`)
 - `src/lib/workers.ts`: worker roll-up shaping/formatting shared by the thread list, the Agent
   summary and the Workers pane. `failed` is always its own bucket — folding it into `settled` hides
   the one state the reader has to act on. Empty buckets are omitted, and a roll-up whose workers are
   all lineage-only reads `N workers · status unavailable` rather than `N unknown`.
 - `src/lib/demo.ts`: **DEV-only** fixtures behind `?demo=1`; dropped from prod builds. Artifact bytes can be
-  replaced per path from a browser test with `window.__zdxDemoArtifacts = { [path]: Blob }`
+  replaced per path from a browser test with `window.__zdxDemoArtifacts = { [path]: Blob }`, and the
+  trajectory with `window.__zdxDemoTrajectory = <report>` (for example the `trajectory` of real
+  `zdx threads inspect <id> --json` output). The demo cache facts are fixed data in the engine's shape; the
+  demo never computes them
 - `src/components/`: `Collapse`, `Markdown` (prose table rules exclude `.md-diff`, because the diff view is a table too), `DiffView` (same Wrap rule as `TextView`), `TextView` (text and code with line numbers, highlighting, and a Wrap toggle that defaults on for plain text), `Drawer`, `TabStrip`, `Icon`,
+  `CacheBar` (a prompt split into cache read / write / uncached; hatched when the route reports no cache data),
+  `RequestCacheDetail` (a model request's cache and cost facts in the Trajectory sheet),
   `UsageDayChart` (the Usage dashboard's vertical day bars, stacked by provider, with weekday letters (30 days: every 7th date), a peak mark, a dashed average line, and tap to select a day; tap the selected day again to clear it),
   `RunStatusLine` (the running turn's label, turn age, last-event and heartbeat ages under the thread header),
   `WorkGroup` (the "Worked for 5m" turn divider), `GroupLine` (folded run), `ToolLine` (one call: row),
@@ -108,7 +115,19 @@ has been removed.
   `/api/threads/{id}/trajectory`; it owns presentation only, not timing arithmetic. It is mobile-first:
   the bottleneck summary stays readable at phone width, exact spans
   use horizontally scrollable Input/Model/Tools lanes with pinned labels, and selected spans open in a
-  bottom sheet. A tool span's sheet keeps the span timing and renders the call through `ToolDetail`
+  bottom sheet. Each turn shows its message through `lib/sentMessage.ts` (sender chip, the request first,
+  orchestrator notes folded), clamped to 3 lines and tapped to expand; an input span's sheet shows only
+  that message as prose, with no timing grid (an input has no duration). Model bars are labelled
+  `#N · duration` and tool bars by name; container queries drop a label that does not fit rather than
+  cut it. A **Cache** mode (`TrajectoryCacheView.svelte`) renders the engine's cache diagnostics: thread
+  totals and one row per model (hit %, split, reporting, TTL, subscription; savings, miss cost, and billed
+  vs list price only when a price is non-zero), one bar per model request in thread order (split, hit %,
+  expected-read dash, turn starts, model switches, `ttl_expired` idle gaps), and the flagged requests with
+  their recorded causes. A model span's sheet shows the same facts through `RequestCacheDetail`. A route
+  with `data: "not_reported"` shows its hit as unknown, never as 0% (`cacheView.ts` `hitState`; a reporting
+  request with no prompt tokens shows `—`, not "unknown"). Savings and miss cost on subscription routes are
+  labelled as list price. `ThreadView` remounts the pane per thread (`{#key id}`), so expanded prompts and the
+  selection never carry over. A tool span's sheet keeps the span timing and renders the call through `ToolDetail`
   (found in the thread activity with `transcript.ts` `findToolNode`, so the shared `view` and
   `{ } JSON` match the transcript), shows the view's outcome fact as Status (`timed out`, not the span's `failed`), and leaves outcome and duration out of the detail's status line; model and input spans, and a live call the activity has not
   reported yet, show their own payload. Legacy duration-only events rank as measured durations but are never positioned as
@@ -210,6 +229,12 @@ occupancy as a percentage**. Two subtleties, both load-bearing:
   usually ~0 and reads as a meaningless `0%`.
 - The percentage needs the model's context window, which no client should hardcode, so `server.rs`
   attaches `context_limit` to each usage event from the model registry.
+
+Its cache hit is the engine's thread `cache.hit_ratio` from the trajectory report, passed down by
+`ThreadView` only when that report was already fetched; the pane never fetches it and never computes
+a hit ratio. Without it, the line links to the Trajectory tab, opened in its Cache mode (`ThreadView`
+holds the pane's `mode`). The line is hidden when the thread has no usage, or when the loaded report
+has no request with cache data.
 
 Icons are inline Lucide paths (ISC) vendored in `Icon.svelte` rather than a dependency — we need a
 handful. Stroke width is 1.75, not Lucide's default 2: at 14px the default reads too heavy beside

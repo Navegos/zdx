@@ -200,7 +200,8 @@ export const api = {
   trajectory: async (id: string) => {
     if (import.meta.env.DEV) {
       const demo = await import("./demo");
-      if (demo.demoEnabled()) return demo.demoTrajectory;
+      // A browser test can show another report through `window.__zdxDemoTrajectory`.
+      if (demo.demoEnabled()) return demo.demoTrajectoryOverride() ?? demo.demoTrajectory;
     }
     return get<ThreadTrajectoryReport>(`/api/threads/${encodeURIComponent(id)}/trajectory`);
   },

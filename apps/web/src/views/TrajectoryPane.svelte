@@ -1,7 +1,15 @@
+<script lang="ts" module>
+  export type TrajectoryMode = "timeline" | "bottlenecks" | "cache";
+</script>
+
 <script lang="ts">
   import ToolDetail from "../components/ToolDetail.svelte";
+  import RequestCacheDetail from "../components/RequestCacheDetail.svelte";
+  import TrajectoryCacheView from "./TrajectoryCacheView.svelte";
   import { selectionChanged } from "$lib/telegram";
   import { findToolNode, type ToolNode } from "$lib/transcript";
+  import { parseSentMessage } from "$lib/sentMessage";
+  import { modelKey, percent } from "$lib/cacheView";
   import type {
     Json,
     ThreadActivity,
@@ -14,11 +22,10 @@
   interface Props {
     trajectory: ThreadTrajectoryReport;
     activity: ThreadActivity[];
+    mode?: TrajectoryMode;
   }
 
-  let { trajectory, activity }: Props = $props();
-
-  let mode = $state<"timeline" | "bottlenecks">("timeline");
+  let { trajectory, activity, mode = $bindable("timeline") }: Props = $props();
   let selectedKey = $state<string | null>(null);
   let slowest = $derived(trajectory.bottlenecks[0] ?? null);
   let selected = $derived(
@@ -33,15 +40,63 @@
   let selectedOutcome = $derived(
     selectedTool?.result ? selectedTool.view?.status.find((fact) => fact.kind === "outcome") : undefined,
   );
-  let selectedInput = $derived(selected && !selectedTool ? spanInput(selected) : undefined);
+  let selectedInput = $derived(
+    selected && !selectedTool && selected.kind !== "input" ? spanInput(selected) : undefined,
+  );
   let selectedOutput = $derived(selected && !selectedTool ? spanOutput(selected) : undefined);
+  /** The thread summary row of the selected request's model. */
+  let selectedModel = $derived(
+    selected?.kind === "model"
+      ? trajectory.cache?.models.find(
+          (row) => modelKey(row.provider, row.model) === modelKey(selected.provider, selected.model),
+        )
+      : undefined,
+  );
+  /** An input span's message, split into sender, request, and notes. */
+  let selectedMessage = $derived(
+    selected?.kind === "input" ? parseSentMessage(inputText(selected)) : undefined,
+  );
+
+  /** Turn prompts the reader expanded, and those cut by the line clamp. */
+  let expanded = $state<Record<number, boolean>>({});
+  let clamped = $state<Record<number, boolean>>({});
+
+  function toggleTurn(index: number) {
+    expanded[index] = !expanded[index];
+  }
+
+  function watchClamp(node: HTMLElement, index: number) {
+    const check = () => {
+      // An open prompt is not clamped; keep its last state so collapsing it
+      // does not swap the button out from under the focus.
+      if (expanded[index]) return;
+      clamped[index] = node.scrollHeight > node.clientHeight + 1;
+    };
+    const observer = new ResizeObserver(check);
+    observer.observe(node);
+    check();
+    return { destroy: () => observer.disconnect() };
+  }
+
+  function inputText(span: TrajectorySpan): string {
+    const source = activity.find((item) => item.sequence === span.sequence);
+    if (source?.type === "message") return source.text;
+    const turn = trajectory.turns.find((candidate) => candidate.index === span.turn);
+    if (turn?.input?.sequence === span.sequence) return turn.input.text;
+    return span.detail;
+  }
+
+  /** Position of a model request in its turn, counting every request span. */
+  function requestNumber(turn: TrajectoryTurn, span: TrajectorySpan): number {
+    return turn.spans.filter((candidate) => candidate.kind === "model").indexOf(span) + 1;
+  }
 
   function select(span: TrajectorySpan) {
     selectionChanged();
     selectedKey = span.key;
   }
 
-  function setMode(next: "timeline" | "bottlenecks") {
+  function setMode(next: TrajectoryMode) {
     selectionChanged();
     mode = next;
   }
@@ -58,15 +113,23 @@
     return Math.max(1, (turn.domain_end_ms ?? 0) - (turn.domain_start_ms ?? 0));
   }
 
+  /** Track geometry in rem. Tool bars are thinner so many short calls stay compact. */
+  const TRACKS = {
+    model: { step: 2, top: 0.25, min: 2.25 },
+    tools: { step: 1.25, top: 0.2, min: 1.5 },
+  } as const;
+
   function position(turn: TrajectoryTurn, span: TrajectorySpan): string {
     const range = domain(turn);
     const left = (((span.start_ms ?? turn.domain_start_ms ?? 0) - (turn.domain_start_ms ?? 0)) / range) * 100;
     const width = (((span.end_ms ?? span.start_ms ?? 0) - (span.start_ms ?? 0)) / range) * 100;
-    return `left:${Math.max(0, left)}%;width:max(${Math.max(0, width)}%,2px);top:${span.track * 2 + 0.25}rem`;
+    const track = TRACKS[span.lane === "tools" ? "tools" : "model"];
+    return `left:${Math.max(0, left)}%;width:max(${Math.max(0, width)}%,2px);top:${span.track * track.step + track.top}rem`;
   }
 
-  function laneHeight(tracks: number): string {
-    return `height:${Math.max(2.25, tracks * 2 + 0.5)}rem`;
+  function laneHeight(tracks: number, lane: "model" | "tools"): string {
+    const track = TRACKS[lane];
+    return `height:${Math.max(track.min, tracks * track.step + track.top * 2)}rem`;
   }
 
   function axisLabel(turn: TrajectoryTurn, fraction: number): string {
@@ -175,15 +238,15 @@
 
     <div class="metrics" aria-label="Trajectory summary">
       <div>
-        <span>Active wall</span>
+        <span>Active time</span>
         <strong>{formatTrajectoryDuration(trajectory.active_wall_ms)}</strong>
       </div>
       <div>
-        <span>Span work</span>
+        <span>Step time</span>
         <strong>{formatTrajectoryDuration(trajectory.span_work_ms)}</strong>
       </div>
       <div>
-        <span>Concurrent</span>
+        <span>Saved by parallel</span>
         <strong>{formatTrajectoryDuration(trajectory.concurrent_work_ms)}</strong>
       </div>
     </div>
@@ -206,10 +269,22 @@
       aria-pressed={mode === "bottlenecks"}
       onclick={() => setMode("bottlenecks")}>Bottlenecks</button
     >
+    <button
+      type="button"
+      class:active={mode === "cache"}
+      aria-pressed={mode === "cache"}
+      onclick={() => setMode("cache")}>Cache</button
+    >
   </div>
 
   {#if trajectory.turns.length === 0}
     <p class="empty">No user turns found.</p>
+  {:else if mode === "cache"}
+    {#if trajectory.cache}
+      <TrajectoryCacheView {trajectory} cache={trajectory.cache} {selectedKey} onselect={select} />
+    {:else}
+      <p class="empty">The engine does not send cache data yet. Update zdx to see it.</p>
+    {/if}
   {:else if mode === "timeline"}
     <div class="turns">
       {#each trajectory.turns as turn (turn.index)}
@@ -225,7 +300,37 @@
           </header>
 
           {#if turn.input}
-            <p class="prompt">{turn.input.text}</p>
+            {@const message = parseSentMessage(turn.input.text)}
+            <div class="prompt">
+              {#if message.sender}
+                <span class="sender">from orchestrator · <span>{message.sender}</span></span>
+              {/if}
+              {#if message.labeled}
+                <p class="prompt-label">User request</p>
+              {/if}
+              {#if expanded[turn.index] || clamped[turn.index]}
+                <button
+                  type="button"
+                  class="prompt-text expandable"
+                  class:open={expanded[turn.index]}
+                  aria-expanded={!!expanded[turn.index]}
+                  onclick={() => toggleTurn(turn.index)}
+                >
+                  <span class="prompt-clamp" use:watchClamp={turn.index}>{message.body}</span>
+                  <span class="more-hint">{expanded[turn.index] ? "Show less" : "Show all"}</span>
+                </button>
+              {:else}
+                <div class="prompt-text">
+                  <span class="prompt-clamp" use:watchClamp={turn.index}>{message.body}</span>
+                </div>
+              {/if}
+              {#if message.notes}
+                <details class="notes">
+                  <summary>Orchestrator notes</summary>
+                  <p>{message.notes}</p>
+                </details>
+              {/if}
+            </div>
           {/if}
 
           {#if timedSpans(turn).length > 0}
@@ -256,9 +361,10 @@
                 </div>
 
                 <div class="lane-row">
-                  <span class="lane-label">Model</span>
-                  <div class="lane" style={laneHeight(turn.model_tracks)}>
+                  <span class="lane-label model-label">Model</span>
+                  <div class="lane" style={laneHeight(turn.model_tracks, "model")}>
                     {#each timedSpans(turn).filter((span) => span.lane === "model") as span (span.key)}
+                      {@const number = requestNumber(turn, span)}
                       <button
                         type="button"
                         class="span model"
@@ -267,15 +373,16 @@
                         aria-label={`${span.label}, ${formatTrajectoryDuration(spanDuration(span))}`}
                         onclick={() => select(span)}
                       >
-                        <span>{span.label}</span>
+                        <span class="bar-full">#{number} · {formatTrajectoryDuration(spanDuration(span))}</span>
+                        <span class="bar-short">#{number}</span>
                       </button>
                     {/each}
                   </div>
                 </div>
 
                 <div class="lane-row">
-                  <span class="lane-label">Tools</span>
-                  <div class="lane" style={laneHeight(turn.tool_tracks)}>
+                  <span class="lane-label tools-label">Tools</span>
+                  <div class="lane" style={laneHeight(turn.tool_tracks, "tools")}>
                     {#each timedSpans(turn).filter((span) => span.lane === "tools") as span (span.key)}
                       <button
                         type="button"
@@ -286,7 +393,7 @@
                         aria-label={`${span.label}, ${formatTrajectoryDuration(spanDuration(span))}`}
                         onclick={() => select(span)}
                       >
-                        <span>{span.label}</span>
+                        <span class="bar-full">{span.label}</span>
                       </button>
                     {/each}
                   </div>
@@ -313,9 +420,12 @@
 
           {#if timedSpans(turn).length > 0}
             <footer class="turn-stats">
-              <span>wall {formatTrajectoryDuration(turn.active_wall_ms)}</span>
-              <span>work {formatTrajectoryDuration(turn.span_work_ms)}</span>
-              <span>concurrent {formatTrajectoryDuration(turn.concurrent_work_ms)}</span>
+              <span>active time {formatTrajectoryDuration(turn.active_wall_ms)}</span>
+              <span>step time {formatTrajectoryDuration(turn.span_work_ms)}</span>
+              <span>saved by parallel {formatTrajectoryDuration(turn.concurrent_work_ms)}</span>
+              {#if turn.cache?.hit_ratio !== undefined}
+                <span>cache {percent(turn.cache.hit_ratio)}</span>
+              {/if}
             </footer>
           {/if}
         </section>
@@ -369,60 +479,87 @@
   <div class="detail-layer">
     <button class="detail-scrim" type="button" aria-label="Close span details" onclick={closeDetail}></button>
     <dialog class="detail-sheet" open aria-label="Span details">
-      <header>
-        <div>
-          <p class="eyebrow">Turn {selected.turn} · {selected.kind}</p>
-          <h3>{selected.label}</h3>
-          <p>{selected.detail}</p>
-        </div>
-        <button type="button" aria-label="Close" onclick={closeDetail}>×</button>
-      </header>
+      {#if selectedMessage}
+        <header>
+          <div>
+            <p class="eyebrow">Turn {selected.turn} · {clock(selected.started_at)}</p>
+            <h3>{selected.label === "Steer" ? "Steer" : "Message"}</h3>
+            {#if selectedMessage.sender}
+              <p>from orchestrator · {selectedMessage.sender}</p>
+            {/if}
+          </div>
+          <button type="button" aria-label="Close" onclick={closeDetail}>×</button>
+        </header>
 
-      <div class="detail-metrics">
-        <div><span>Duration</span><strong>{formatTrajectoryDuration(spanDuration(selected))}</strong></div>
-        <div><span>Timing</span><strong>{timingLabel(selected)}</strong></div>
-        <div><span>Started</span><strong>{clock(selected.started_at)}</strong></div>
-        <div><span>Completed</span><strong>{clock(selected.completed_at)}</strong></div>
-        {#if selected.ttft_ms !== undefined}
-          <div><span>TTFT</span><strong>{formatTrajectoryDuration(selected.ttft_ms)}</strong></div>
+        <div class="message">
+          {#if selectedMessage.labeled}
+            <h4>User request</h4>
+          {/if}
+          <p>{selectedMessage.body}</p>
+          {#if selectedMessage.notes}
+            <h4>Orchestrator notes</h4>
+            <p class="notes-text">{selectedMessage.notes}</p>
+          {/if}
+        </div>
+      {:else}
+        <header>
+          <div>
+            <p class="eyebrow">Turn {selected.turn} · {selected.kind}</p>
+            <h3>{selected.label}</h3>
+            <p>{selected.detail}</p>
+          </div>
+          <button type="button" aria-label="Close" onclick={closeDetail}>×</button>
+        </header>
+
+        <div class="detail-metrics">
+          <div><span>Duration</span><strong>{formatTrajectoryDuration(spanDuration(selected))}</strong></div>
+          <div><span>Timing</span><strong>{timingLabel(selected)}</strong></div>
+          <div><span>Started</span><strong>{clock(selected.started_at)}</strong></div>
+          <div><span>Completed</span><strong>{clock(selected.completed_at)}</strong></div>
+          {#if selected.ttft_ms !== undefined}
+            <div><span>TTFT</span><strong>{formatTrajectoryDuration(selected.ttft_ms)}</strong></div>
+          {/if}
+          {#if selectedOutcome}
+            <div><span>Status</span><strong class:failed-text={selectedOutcome.bad}>{selectedOutcome.text}</strong></div>
+          {:else}
+            <div><span>Status</span><strong class:failed-text={selected.status === "failed"}>{selected.status}</strong></div>
+          {/if}
+        </div>
+
+        {#if selected.kind === "model" && selected.cache}
+          <RequestCacheDetail span={selected} model={selectedModel} />
+        {:else if selected.kind === "model"}
+          <div class="model-meta">
+            <span>{selected.provider ?? "unknown provider"}</span>
+            <span>{selected.model ?? "unknown model"}</span>
+            <span>{(selected.input_tokens ?? 0).toLocaleString()} uncached</span>
+            <span>{(selected.cache_read_tokens ?? 0).toLocaleString()} cache read</span>
+            <span>{(selected.cache_write_tokens ?? 0).toLocaleString()} cache write</span>
+            <span>{(selected.output_tokens ?? 0).toLocaleString()} out</span>
+          </div>
         {/if}
-        {#if selectedOutcome}
-          <div><span>Status</span><strong class:failed-text={selectedOutcome.bad}>{selectedOutcome.text}</strong></div>
-        {:else}
-          <div><span>Status</span><strong class:failed-text={selected.status === "failed"}>{selected.status}</strong></div>
+
+        {#if selectedTool}
+          <div class="tool-detail">
+            {#key selectedTool.key}
+              <ToolDetail node={selectedTool} omitFacts={["outcome", "duration"]} />
+            {/key}
+          </div>
         {/if}
-      </div>
 
-      {#if selected.kind === "model"}
-        <div class="model-meta">
-          <span>{selected.provider ?? "unknown provider"}</span>
-          <span>{selected.model ?? "unknown model"}</span>
-          <span>{(selected.input_tokens ?? 0).toLocaleString()} in</span>
-          <span>{(selected.output_tokens ?? 0).toLocaleString()} out</span>
-          <span>{(selected.cache_read_tokens ?? 0).toLocaleString()} cached</span>
-        </div>
-      {/if}
+        {#if selectedInput !== undefined && text(selectedInput)}
+          <div class="payload">
+            <h4>Payload</h4>
+            <pre>{text(selectedInput)}</pre>
+          </div>
+        {/if}
 
-      {#if selectedTool}
-        <div class="tool-detail">
-          {#key selectedTool.key}
-            <ToolDetail node={selectedTool} omitFacts={["outcome", "duration"]} />
-          {/key}
-        </div>
-      {/if}
-
-      {#if selectedInput !== undefined && text(selectedInput)}
-        <div class="payload">
-          <h4>{selected.kind === "input" ? "Message" : "Payload"}</h4>
-          <pre>{text(selectedInput)}</pre>
-        </div>
-      {/if}
-
-      {#if selectedOutput !== undefined && text(selectedOutput)}
-        <div class="payload">
-          <h4>{selected.status === "running" ? "Output tail" : "Result"}</h4>
-          <pre>{text(selectedOutput)}</pre>
-        </div>
+        {#if selectedOutput !== undefined && text(selectedOutput)}
+          <div class="payload">
+            <h4>{selected.status === "running" ? "Output tail" : "Result"}</h4>
+            <pre>{text(selectedOutput)}</pre>
+          </div>
+        {/if}
       {/if}
     </dialog>
   </div>
@@ -437,23 +574,10 @@
   }
 
   .summary {
-    position: relative;
-    overflow: hidden;
     padding: 1rem;
     border: 1px solid var(--color-border);
     border-radius: 0.75rem;
     background: color-mix(in srgb, var(--color-card) 72%, var(--color-surface));
-  }
-
-  .summary::after {
-    position: absolute;
-    top: -2.5rem;
-    right: -2.5rem;
-    width: 8rem;
-    height: 8rem;
-    border: 1px solid color-mix(in srgb, var(--color-warning) 24%, transparent);
-    border-radius: 50%;
-    content: "";
   }
 
   .eyebrow {
@@ -467,8 +591,6 @@
   }
 
   .summary h2 {
-    position: relative;
-    z-index: 1;
     display: flex;
     flex-wrap: wrap;
     align-items: baseline;
@@ -542,7 +664,7 @@
 
   .view-switch {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(3, 1fr);
     gap: 0.2rem;
     margin: 0.75rem 0;
     padding: 0.2rem;
@@ -612,14 +734,104 @@
   }
 
   .prompt {
+    padding: 0 0.75rem 0.65rem;
+  }
+
+  .sender {
+    display: inline-flex;
+    max-width: 100%;
+    margin-bottom: 0.35rem;
+    padding: 0.12rem 0.45rem;
+    border-radius: 999px;
+    background: var(--color-muted);
+    font-family: var(--font-mono);
+    font-size: 0.5625rem;
+    white-space: nowrap;
+    color: var(--color-muted-foreground);
+  }
+
+  .sender > span {
+    overflow: hidden;
+    margin-left: 0.25rem;
+    text-overflow: ellipsis;
+  }
+
+  .prompt-label,
+  .message h4 {
+    margin: 0 0 0.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.5625rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--color-muted-foreground);
+  }
+
+  .prompt-text {
+    display: block;
+    width: 100%;
+    text-align: left;
+    cursor: default;
+  }
+
+  .prompt-text.expandable { cursor: pointer; }
+
+  .prompt-clamp {
     display: -webkit-box;
     overflow: hidden;
-    margin: 0;
-    padding: 0 0.75rem 0.65rem;
     -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    font-size: 0.75rem;
+    line-height: 1.45;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .prompt-text.open .prompt-clamp {
+    display: block;
+    -webkit-line-clamp: unset;
+    line-clamp: none;
+  }
+
+  .more-hint {
+    display: inline-block;
+    margin-top: 0.15rem;
+    font-family: var(--font-mono);
+    font-size: 0.5625rem;
+    color: var(--color-link);
+  }
+
+  .notes {
+    margin-top: 0.4rem;
+    padding-top: 0.25rem;
+    border-top: 1px dashed var(--color-border);
+  }
+
+  .notes summary {
+    display: flex;
+    align-items: center;
+    min-height: 1.75rem;
+    font-family: var(--font-mono);
+    font-size: 0.5625rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--color-muted-foreground);
+    cursor: pointer;
+  }
+
+  .notes summary::before {
+    margin-right: 0.35rem;
+    content: "▸";
+  }
+
+  .notes[open] summary::before { content: "▾"; }
+
+  .notes p {
+    margin: 0;
     font-size: 0.6875rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
     color: var(--color-muted-foreground);
   }
 
@@ -659,6 +871,14 @@
     color: var(--color-muted-foreground);
   }
 
+  .model-label,
+  .tools-label {
+    align-items: flex-start;
+  }
+
+  .model-label { padding-top: 0.6rem; }
+  .tools-label { padding-top: 0.3rem; }
+
   .axis {
     position: relative;
     height: 1.25rem;
@@ -672,6 +892,7 @@
     transform: translateX(-50%);
     font-family: var(--font-mono);
     font-size: 0.5rem;
+    white-space: nowrap;
     color: var(--color-muted-foreground);
   }
 
@@ -716,6 +937,7 @@
     border-radius: 0.3rem;
     text-align: left;
     box-shadow: inset 0 0 0 1px light-dark(#00000014, #ffffff12);
+    container-type: inline-size;
   }
 
   .span > span {
@@ -725,9 +947,33 @@
     font-family: var(--font-mono);
     font-size: 0.5625rem;
     line-height: 1rem;
-    text-overflow: ellipsis;
+    text-overflow: clip;
     white-space: nowrap;
   }
+
+  .span > .bar-short { display: none; }
+
+  @container (max-width: 4.5rem) {
+    .span.model > .bar-full { display: none; }
+    .span.model > .bar-short { display: block; }
+  }
+
+  @container (max-width: 2.5rem) {
+    .span.tool > .bar-full { display: none; }
+  }
+
+  @container (max-width: 1.75rem) {
+    .span.model > .bar-short { display: none; }
+  }
+
+  .span.tool {
+    height: 1rem;
+    border-radius: 0.25rem;
+  }
+
+  .span.tool > span { padding: 0 0.35rem; }
+
+  .span.tool::after { inset: -0.125rem -0.45rem; }
 
   .span.model {
     background: color-mix(in srgb, var(--color-link) 22%, var(--color-surface));
@@ -787,7 +1033,12 @@
     font-size: 0.625rem;
   }
 
-  .unanchored .kind { color: var(--color-warning); }
+  .unanchored .kind {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--color-warning);
+  }
   .unanchored .subject {
     overflow: hidden;
     font-size: 0.6875rem;
@@ -798,13 +1049,16 @@
 
   .turn-stats {
     display: flex;
-    gap: 0.75rem;
+    flex-wrap: wrap;
+    gap: 0.2rem 0.75rem;
     padding: 0.45rem 0.75rem;
     border-top: 1px solid var(--color-border);
     font-family: var(--font-mono);
     font-size: 0.5625rem;
     color: var(--color-muted-foreground);
   }
+
+  .turn-stats span { white-space: nowrap; }
 
   .bottlenecks {
     padding: 0.25rem 0 1rem;
@@ -994,6 +1248,21 @@
   }
 
   .tool-detail { margin-top: 0.6rem; }
+
+  .message { margin-top: 0.85rem; }
+  .message h4 { margin-top: 0.85rem; }
+  .message h4:first-child { margin-top: 0; }
+  .message p {
+    margin: 0;
+    font-size: 0.8125rem;
+    line-height: 1.55;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .message .notes-text {
+    font-size: 0.75rem;
+    color: var(--color-muted-foreground);
+  }
 
   .payload { margin-top: 0.85rem; }
   .payload h4 {

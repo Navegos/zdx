@@ -18,7 +18,7 @@
   import ArtifactsPane from "./ArtifactsPane.svelte";
   import ChangesPane from "./ChangesPane.svelte";
   import AgentPane from "./AgentPane.svelte";
-  import TrajectoryPane from "./TrajectoryPane.svelte";
+  import TrajectoryPane, { type TrajectoryMode } from "./TrajectoryPane.svelte";
   import WorkersPane from "./WorkersPane.svelte";
 
   interface Props {
@@ -69,6 +69,8 @@
   let trajectoryLoading = $state(false);
   let trajectoryPolling = false;
   let trajectoryFor = $state<string | null>(null);
+  /** The Trajectory pane's mode, held here so the Agent pane can open it on Cache. */
+  let trajectoryMode = $state<TrajectoryMode>("timeline");
 
   let currentGit = $derived(gitFor === id ? git : null);
   let currentWorkers = $derived(workersFor === id ? workers : []);
@@ -231,6 +233,11 @@
   $effect(() => {
     if (tab !== "trajectory" || trajectoryFor === id) return;
     loadTrajectory();
+  });
+
+  // Each visit to the tab starts on the Timeline, unless a link chose a mode.
+  $effect(() => {
+    if (tab !== "trajectory") trajectoryMode = "timeline";
   });
 
   // Discovery and refresh run on the same timer, and neither is gated on "a
@@ -493,7 +500,9 @@
       </p>
     </div>
   {:else if currentTrajectory}
-    <TrajectoryPane trajectory={currentTrajectory} activity={data?.activity ?? []} />
+    {#key id}
+      <TrajectoryPane trajectory={currentTrajectory} activity={data?.activity ?? []} bind:mode={trajectoryMode} />
+    {/key}
   {/if}
 {:else if activeTab === "agent"}
   <AgentPane
@@ -501,7 +510,12 @@
     git={currentGit}
     rollup={workerRollup}
     hasWorkers={hasWorkers}
+    cache={currentTrajectory?.cache ?? null}
     onopenworkers={() => router.setTab("workers")}
+    onopencache={() => {
+      trajectoryMode = "cache";
+      router.setTab("trajectory");
+    }}
   />
 {:else}
   <ChangesPane

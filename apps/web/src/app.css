@@ -67,6 +67,11 @@
   --color-provider-spare-5: light-dark(#9a6a3a, #d7af87);
   --color-provider-other: light-dark(#8a8a8a, #808080);
 
+  /* Prompt-cache split in the Trajectory Cache tab. */
+  --color-cache-read: var(--color-success);
+  --color-cache-write: var(--color-link);
+  --color-cache-uncached: light-dark(#9a9f99, #6f766f);
+
   /* Diffs */
   --color-diff-add-bg: light-dark(#e9f5ed, #183323);
   --color-diff-add-fg: light-dark(#2f8052, #4ba86e);

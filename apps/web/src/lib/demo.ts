@@ -14,6 +14,7 @@ import type {
   ArtifactImageCopy,
   ArtifactVersion,
   ArtifactsResponse,
+  CacheRollup,
   GitDiffResponse,
   GitResponse,
   GitScopeResponse,
@@ -21,8 +22,10 @@ import type {
   ProjectUsage,
   RunUsage,
   ThreadListResponse,
+  ThreadCache,
   ThreadResponse,
   ThreadTrajectoryReport,
+  TrajectorySpan,
   UsageResponse,
   WorkersResponse,
   WorkspaceSetting,
@@ -185,7 +188,30 @@ export const demoWorkers: WorkersResponse = {
 };
 
 const demoNow = Date.now();
-const demoLiveInputAt = new Date(demoNow - 38_000).toISOString();
+const demoLiveInputAt = new Date(demoNow - 600_000).toISOString();
+const demoWorkerPrompt = [
+  "[Sent by the orchestrator in thread demo-orchestrator]",
+  "",
+  "User request:",
+  "run the focused checks for the web app, and tell me which ones fail. If the build is slow, say how long each step took so I can see where the time goes. Also check that the timeline still reads well on a phone, and send me a screenshot of the Trajectory tab when you are done.",
+  "",
+  "Orchestrator notes:",
+  "- Only apps/web changed in this branch.",
+  "- Do not commit or deploy.",
+].join("\n");
+
+/** Exact span boundaries `start`/`end` ms relative to `demoNow`. */
+function demoSpanTimes(start: number, end: number) {
+  return {
+    timing: "exact" as const,
+    started_at: new Date(demoNow + start).toISOString(),
+    completed_at: new Date(demoNow + end).toISOString(),
+    start_ms: demoNow + start,
+    end_ms: demoNow + end,
+    duration_ms: end - start,
+    wall_ms: end - start,
+  };
+}
 const demoLiveStartedAt = new Date(demoNow - 37_000).toISOString();
 
 export const demoThread: ThreadResponse = {
@@ -719,7 +745,7 @@ export const demoThread: ThreadResponse = {
       ts: demoLiveInputAt,
       role: "user",
       speaker: "You",
-      text: "run the focused checks",
+      text: demoWorkerPrompt,
     },
     {
       type: "tool_running",
@@ -770,14 +796,24 @@ export const demoThread: ThreadResponse = {
 export const demoTrajectory: ThreadTrajectoryReport = {
   source_event_count: 28,
   observed_at: new Date(demoNow).toISOString(),
-  measured: 12,
-  total: 12,
-  exact: 5,
-  active_wall_ms: 41_910,
-  span_work_ms: 203_883,
+  measured: 22,
+  total: 22,
+  exact: 15,
+  active_wall_ms: 500_610,
+  span_work_ms: 501_260,
   concurrent_work_ms: 650,
   has_unavailable: false,
   bottlenecks: [
+    {
+      key: "tool:3:202:toolu_long",
+      kind: "tool",
+      turn: 3,
+      label: "bash",
+      detail: "cargo test -p demo-core --release",
+      status: "ok",
+      timing: "exact",
+      duration_ms: 390_300,
+    },
     {
       key: "tool:2:14:toolu_slow",
       kind: "tool",
@@ -956,10 +992,10 @@ export const demoTrajectory: ThreadTrajectoryReport = {
           model: "claude-sonnet-4-6",
           provider: "anthropic",
           ttft_ms: 320,
-          input_tokens: 47_200,
+          input_tokens: 3,
           output_tokens: 840,
-          cache_read_tokens: 41_000,
-          cache_write_tokens: 6_200,
+          cache_read_tokens: 0,
+          cache_write_tokens: 38_400,
         },
         {
           key: "tool:1:3:toolu_01",
@@ -1021,10 +1057,10 @@ export const demoTrajectory: ThreadTrajectoryReport = {
           model: "claude-sonnet-4-6",
           provider: "anthropic",
           ttft_ms: 240,
-          input_tokens: 48_213,
+          input_tokens: 3,
           output_tokens: 3_120,
-          cache_read_tokens: 41_000,
-          cache_write_tokens: 7_200,
+          cache_read_tokens: 38_400,
+          cache_write_tokens: 2_100,
         },
       ],
     },
@@ -1161,24 +1197,24 @@ export const demoTrajectory: ThreadTrajectoryReport = {
           track: 0,
           model: "claude-sonnet-4-6",
           provider: "anthropic",
-          input_tokens: 48_213,
+          input_tokens: 3,
           output_tokens: 3_120,
-          cache_read_tokens: 41_000,
-          cache_write_tokens: 7_200,
+          cache_read_tokens: 0,
+          cache_write_tokens: 41_200,
         },
       ],
     },
     {
       index: 3,
-      input: { sequence: 25, ts: demoLiveInputAt, text: "run the focused checks" },
+      input: { sequence: 25, ts: demoLiveInputAt, text: demoWorkerPrompt },
       timing: "exact",
-      measured: 1,
-      total: 1,
+      measured: 11,
+      total: 11,
       domain_start_ms: Date.parse(demoLiveInputAt),
       domain_end_ms: demoNow,
-      elapsed_ms: 38_000,
-      active_wall_ms: 37_000,
-      span_work_ms: 37_000,
+      elapsed_ms: 600_000,
+      active_wall_ms: 495_700,
+      span_work_ms: 495_700,
       concurrent_work_ms: 0,
       model_tracks: 1,
       tool_tracks: 1,
@@ -1190,7 +1226,7 @@ export const demoTrajectory: ThreadTrajectoryReport = {
           turn: 3,
           sequence: 25,
           label: "Input",
-          detail: "run the focused checks",
+          detail: "[Sent by the orchestrator in thread demo-orchestrator] User request: run the focused checks for t…",
           status: "ok",
           timing: "exact",
           started_at: demoLiveInputAt,
@@ -1199,6 +1235,186 @@ export const demoTrajectory: ThreadTrajectoryReport = {
           duration_ms: 0,
           wall_ms: 0,
           track: 0,
+        },
+        {
+          key: "model:3:201",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 201,
+          label: "Request 1",
+          detail: "anthropic:claude-sonnet-4-6",
+          status: "ok",
+          ...demoSpanTimes(-599_600, -595_400),
+          track: 0,
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          ttft_ms: 350,
+          input_tokens: 3,
+          output_tokens: 620,
+          cache_read_tokens: 41_200,
+          cache_write_tokens: 1_900,
+        },
+        {
+          key: "tool:3:202:toolu_long",
+          kind: "tool",
+          lane: "tools",
+          turn: 3,
+          sequence: 202,
+          result_sequence: 202,
+          tool_use_id: "toolu_long",
+          label: "bash",
+          detail: "cargo test -p demo-core --release",
+          status: "ok",
+          ...demoSpanTimes(-595_300, -205_000),
+          track: 0,
+        },
+        {
+          key: "model:3:203",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 203,
+          label: "Request 2",
+          detail: "anthropic:claude-sonnet-4-6",
+          status: "ok",
+          ...demoSpanTimes(-204_900, -200_100),
+          track: 0,
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          ttft_ms: 1_900,
+          input_tokens: 3,
+          output_tokens: 480,
+          cache_read_tokens: 0,
+          cache_write_tokens: 44_600,
+        },
+        {
+          key: "tool:3:204:toolu_big",
+          kind: "tool",
+          lane: "tools",
+          turn: 3,
+          sequence: 204,
+          result_sequence: 204,
+          tool_use_id: "toolu_big",
+          label: "read",
+          detail: "target/test-report.json",
+          status: "ok",
+          ...demoSpanTimes(-200_000, -199_900),
+          track: 0,
+        },
+        {
+          key: "model:3:205",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 205,
+          label: "Request 3",
+          detail: "anthropic:claude-sonnet-4-6",
+          status: "ok",
+          ...demoSpanTimes(-199_800, -193_600),
+          track: 0,
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          ttft_ms: 410,
+          input_tokens: 3,
+          output_tokens: 350,
+          cache_read_tokens: 44_600,
+          cache_write_tokens: 23_800,
+        },
+        {
+          key: "model:3:207",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 207,
+          label: "Request 4",
+          detail: "anthropic:claude-sonnet-4-6",
+          status: "ok",
+          ...demoSpanTimes(-193_500, -188_000),
+          track: 0,
+          model: "claude-sonnet-4-6",
+          provider: "anthropic",
+          ttft_ms: 380,
+          input_tokens: 3,
+          output_tokens: 1_240,
+          cache_read_tokens: 68_400,
+          cache_write_tokens: 2_300,
+        },
+        {
+          key: "model:3:208",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 208,
+          label: "Request 5",
+          detail: "openai-codex:gpt-5.1-codex",
+          status: "ok",
+          ...demoSpanTimes(-187_900, -180_200),
+          track: 0,
+          model: "gpt-5.1-codex",
+          provider: "openai-codex",
+          ttft_ms: 2_300,
+          input_tokens: 72_100,
+          output_tokens: 410,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+        },
+        {
+          key: "model:3:209",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 209,
+          label: "Request 6",
+          detail: "openai-codex:gpt-5.1-codex",
+          status: "ok",
+          ...demoSpanTimes(-180_100, -175_000),
+          track: 0,
+          model: "gpt-5.1-codex",
+          provider: "openai-codex",
+          ttft_ms: 600,
+          input_tokens: 1_250,
+          output_tokens: 520,
+          cache_read_tokens: 71_680,
+          cache_write_tokens: 0,
+        },
+        {
+          key: "model:3:210",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 210,
+          label: "Request 7",
+          detail: "openrouter:moonshotai/kimi-k2",
+          status: "ok",
+          ...demoSpanTimes(-174_900, -160_000),
+          track: 0,
+          model: "moonshotai/kimi-k2",
+          provider: "openrouter",
+          ttft_ms: 1_100,
+          input_tokens: 74_900,
+          output_tokens: 380,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
+        },
+        {
+          key: "model:3:211",
+          kind: "model",
+          lane: "model",
+          turn: 3,
+          sequence: 211,
+          label: "Request 8",
+          detail: "openrouter:moonshotai/kimi-k2",
+          status: "ok",
+          ...demoSpanTimes(-159_900, -140_000),
+          track: 0,
+          model: "moonshotai/kimi-k2",
+          provider: "openrouter",
+          ttft_ms: 900,
+          input_tokens: 75_600,
+          output_tokens: 290,
+          cache_read_tokens: 0,
+          cache_write_tokens: 0,
         },
         {
           key: "tool:3:27:toolu_03",
@@ -1223,6 +1439,460 @@ export const demoTrajectory: ThreadTrajectoryReport = {
     },
   ],
 };
+
+/**
+ * Cache and cost facts the engine derives (`thread_trajectory::cache`), as it
+ * would for the demo spans: generated from the same rules, pasted as data.
+ */
+const demoSpanCache: Record<string, Pick<TrajectorySpan, "cache" | "cost">> = {
+  "model:1:2": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 38403,
+      hit_ratio: 0.0,
+      context_fill: 0.192015,
+      ttl_secs: 300,
+      model_switch: false,
+      prefix_key: "pfx-7c21e09ab4d3",
+      flags: [
+        "cold_start"
+      ],
+      causes: [
+        "first_request"
+      ]
+    },
+    cost: {
+      usd: 0.156609,
+      cache_savings_usd: 0.0,
+      subscription: false
+    }
+  },
+  "model:1:7": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 40503,
+      hit_ratio: 0.948078,
+      context_fill: 0.202515,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:1:2",
+      idle_gap_ms: 1870,
+      cache_age_ms: 3410,
+      ttl_expired: false,
+      prefix_changed: false,
+      expected_read_tokens: 38400,
+      prefix_key: "pfx-7c21e09ab4d3",
+      flags: [],
+      causes: []
+    },
+    cost: {
+      usd: 0.066204,
+      cache_savings_usd: 0.10368,
+      subscription: false
+    }
+  },
+  "model:2:22": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 41203,
+      hit_ratio: 0.0,
+      context_fill: 0.206015,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:1:7",
+      prefix_changed: true,
+      expected_read_tokens: 40500,
+      read_shortfall_tokens: 40500,
+      prefix_key: "pfx-91b0f2c6e8a5",
+      flags: [
+        "cache_lost"
+      ],
+      causes: [
+        "prefix_changed",
+        "ttl_unknown"
+      ]
+    },
+    cost: {
+      usd: 0.201309,
+      cache_savings_usd: 0.0,
+      shortfall_usd: 0.139725,
+      subscription: false
+    }
+  },
+  "model:3:201": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 43103,
+      hit_ratio: 0.95585,
+      context_fill: 0.215515,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:2:22",
+      prefix_changed: false,
+      expected_read_tokens: 41200,
+      prefix_key: "pfx-91b0f2c6e8a5",
+      flags: [],
+      causes: []
+    },
+    cost: {
+      usd: 0.028794,
+      cache_savings_usd: 0.11124,
+      subscription: false
+    }
+  },
+  "model:3:203": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 44603,
+      hit_ratio: 0.0,
+      context_fill: 0.223015,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:3:201",
+      idle_gap_ms: 390500,
+      cache_age_ms: 394350,
+      ttl_expired: true,
+      prefix_changed: false,
+      expected_read_tokens: 43100,
+      read_shortfall_tokens: 43100,
+      prefix_key: "pfx-91b0f2c6e8a5",
+      flags: [
+        "miss_after_idle"
+      ],
+      causes: [
+        "ttl_expired"
+      ]
+    },
+    cost: {
+      usd: 0.174459,
+      cache_savings_usd: 0.0,
+      shortfall_usd: 0.148695,
+      subscription: false
+    }
+  },
+  "model:3:205": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 68403,
+      hit_ratio: 0.652018,
+      context_fill: 0.342015,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:3:203",
+      idle_gap_ms: 300,
+      cache_age_ms: 3200,
+      ttl_expired: false,
+      prefix_changed: false,
+      expected_read_tokens: 44600,
+      prefix_key: "pfx-91b0f2c6e8a5",
+      flags: [
+        "write_spike"
+      ],
+      causes: []
+    },
+    cost: {
+      usd: 0.107889,
+      cache_savings_usd: 0.12042,
+      subscription: false
+    }
+  },
+  "model:3:207": {
+    cache: {
+      data: "reported",
+      reporting: "reads_and_writes",
+      prompt_tokens: 70703,
+      hit_ratio: 0.967427,
+      context_fill: 0.353515,
+      ttl_secs: 300,
+      model_switch: false,
+      previous_key: "model:3:205",
+      idle_gap_ms: 100,
+      cache_age_ms: 5890,
+      ttl_expired: false,
+      prefix_changed: false,
+      expected_read_tokens: 68400,
+      prefix_key: "pfx-91b0f2c6e8a5",
+      flags: [],
+      causes: []
+    },
+    cost: {
+      usd: 0.047754,
+      cache_savings_usd: 0.18468,
+      subscription: false
+    }
+  },
+  "model:3:208": {
+    cache: {
+      data: "reported",
+      reporting: "reads",
+      prompt_tokens: 72100,
+      hit_ratio: 0.0,
+      context_fill: 0.18025,
+      model_switch: true,
+      previous_key: "model:3:207",
+      idle_gap_ms: 100,
+      cache_age_ms: 5220,
+      prefix_changed: true,
+      prefix_key: "pfx-3fe8a1d07c62",
+      flags: [
+        "cold_start"
+      ],
+      causes: [
+        "model_switch"
+      ]
+    },
+    cost: {
+      usd: 0.094225,
+      cache_savings_usd: 0.0,
+      subscription: true
+    }
+  },
+  "model:3:209": {
+    cache: {
+      data: "reported",
+      reporting: "reads",
+      prompt_tokens: 72930,
+      hit_ratio: 0.98286,
+      context_fill: 0.182325,
+      model_switch: false,
+      previous_key: "model:3:208",
+      idle_gap_ms: 100,
+      cache_age_ms: 5500,
+      prefix_changed: false,
+      expected_read_tokens: 72100,
+      read_shortfall_tokens: 420,
+      prefix_key: "pfx-3fe8a1d07c62",
+      flags: [],
+      causes: []
+    },
+    cost: {
+      usd: 0.015723,
+      cache_savings_usd: 0.08064,
+      subscription: true
+    }
+  },
+  "model:3:210": {
+    cache: {
+      data: "not_reported",
+      reporting: "unreliable",
+      prompt_tokens: 74900,
+      context_fill: 0.285721,
+      model_switch: true,
+      previous_key: "model:3:209",
+      idle_gap_ms: 100,
+      cache_age_ms: 4600,
+      flags: [
+        "no_cache_data"
+      ],
+      causes: []
+    },
+    cost: {
+      usd: 0.04589,
+      cache_savings_usd: 0.0,
+      subscription: false
+    }
+  },
+  "model:3:211": {
+    cache: {
+      data: "not_reported",
+      reporting: "unreliable",
+      prompt_tokens: 75600,
+      context_fill: 0.288391,
+      model_switch: false,
+      previous_key: "model:3:210",
+      idle_gap_ms: 100,
+      cache_age_ms: 13900,
+      flags: [
+        "no_cache_data"
+      ],
+      causes: []
+    },
+    cost: {
+      usd: 0.046085,
+      cache_savings_usd: 0.0,
+      subscription: false
+    }
+  }
+};
+
+const demoTurnCache: Record<string, CacheRollup> = {
+  "1": {
+    requests: 2,
+    reported_requests: 2,
+    prompt_tokens: 78906,
+    uncached_tokens: 6,
+    cache_read_tokens: 38400,
+    cache_write_tokens: 40500,
+    unreported_prompt_tokens: 0,
+    flag_counts: {
+      cold_start: 1
+    },
+    cost_usd: 0.222813,
+    billed_usd: 0.222813,
+    cache_savings_usd: 0.10368,
+    shortfall_usd: 0.0,
+    unpriced_requests: 0,
+    hit_ratio: 0.48665500722378524
+  },
+  "2": {
+    requests: 1,
+    reported_requests: 1,
+    prompt_tokens: 41203,
+    uncached_tokens: 3,
+    cache_read_tokens: 0,
+    cache_write_tokens: 41200,
+    unreported_prompt_tokens: 0,
+    flag_counts: {
+      cache_lost: 1
+    },
+    cost_usd: 0.201309,
+    billed_usd: 0.201309,
+    cache_savings_usd: 0.0,
+    shortfall_usd: 0.139725,
+    unpriced_requests: 0,
+    hit_ratio: 0.0
+  },
+  "3": {
+    requests: 8,
+    reported_requests: 6,
+    prompt_tokens: 371842,
+    uncached_tokens: 73362,
+    cache_read_tokens: 225880,
+    cache_write_tokens: 72600,
+    unreported_prompt_tokens: 150500,
+    flag_counts: {
+      miss_after_idle: 1,
+      write_spike: 1,
+      cold_start: 1,
+      no_cache_data: 2
+    },
+    cost_usd: 0.560819,
+    billed_usd: 0.450871,
+    cache_savings_usd: 0.49698,
+    shortfall_usd: 0.148695,
+    unpriced_requests: 0,
+    hit_ratio: 0.6074623092603848
+  }
+};
+
+const demoThreadCache: ThreadCache = {
+  requests: 11,
+  reported_requests: 9,
+  prompt_tokens: 491951,
+  uncached_tokens: 73371,
+  cache_read_tokens: 264280,
+  cache_write_tokens: 154300,
+  unreported_prompt_tokens: 150500,
+  flag_counts: {
+    cold_start: 2,
+    cache_lost: 1,
+    miss_after_idle: 1,
+    write_spike: 1,
+    no_cache_data: 2
+  },
+  cost_usd: 0.984941,
+  billed_usd: 0.874993,
+  cache_savings_usd: 0.60066,
+  shortfall_usd: 0.28842,
+  unpriced_requests: 0,
+  hit_ratio: 0.5372079739648867,
+  models: [
+    {
+      provider: "anthropic",
+      model: "claude-sonnet-4-6",
+      reporting: "reads_and_writes",
+      data: "reported",
+      context_limit: 200000,
+      subscription: false,
+      ttl_secs: 300,
+      median_warm_write_tokens: 2300,
+      requests: 7,
+      reported_requests: 7,
+      prompt_tokens: 346921,
+      uncached_tokens: 21,
+      cache_read_tokens: 192600,
+      cache_write_tokens: 154300,
+      unreported_prompt_tokens: 0,
+      flag_counts: {
+        cold_start: 1,
+        cache_lost: 1,
+        miss_after_idle: 1,
+        write_spike: 1
+      },
+      cost_usd: 0.783018,
+      billed_usd: 0.783018,
+      cache_savings_usd: 0.52002,
+      shortfall_usd: 0.28842,
+      unpriced_requests: 0,
+      hit_ratio: 0.5551696207493925
+    },
+    {
+      provider: "openai-codex",
+      model: "gpt-5.1-codex",
+      reporting: "reads",
+      data: "reported",
+      context_limit: 400000,
+      subscription: true,
+      median_warm_write_tokens: 0,
+      requests: 2,
+      reported_requests: 2,
+      prompt_tokens: 145030,
+      uncached_tokens: 73350,
+      cache_read_tokens: 71680,
+      cache_write_tokens: 0,
+      unreported_prompt_tokens: 0,
+      flag_counts: {
+        cold_start: 1
+      },
+      cost_usd: 0.109948,
+      billed_usd: 0.0,
+      cache_savings_usd: 0.08064,
+      shortfall_usd: 0.0,
+      unpriced_requests: 0,
+      hit_ratio: 0.49424257050265463
+    },
+    {
+      provider: "openrouter",
+      model: "moonshotai/kimi-k2",
+      reporting: "unreliable",
+      data: "not_reported",
+      context_limit: 262144,
+      subscription: false,
+      requests: 2,
+      reported_requests: 0,
+      prompt_tokens: 0,
+      uncached_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+      unreported_prompt_tokens: 150500,
+      flag_counts: {
+        no_cache_data: 2
+      },
+      cost_usd: 0.091975,
+      billed_usd: 0.091975,
+      cache_savings_usd: 0.0,
+      shortfall_usd: 0.0,
+      unpriced_requests: 0
+    }
+  ]
+};
+
+for (const turn of demoTrajectory.turns) {
+  turn.cache = demoTurnCache[String(turn.index)];
+  for (const span of turn.spans) Object.assign(span, demoSpanCache[span.key]);
+}
+demoTrajectory.cache = demoThreadCache;
+
+/** A report a browser test put on `window.__zdxDemoTrajectory`, e.g. real `zdx threads inspect --json` output. */
+export function demoTrajectoryOverride(): ThreadTrajectoryReport | undefined {
+  return (window as unknown as { __zdxDemoTrajectory?: ThreadTrajectoryReport }).__zdxDemoTrajectory;
+}
 
 export const demoArtifacts: ArtifactsResponse = {
   artifacts: [
