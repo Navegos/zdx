@@ -1,7 +1,5 @@
 //! `OpenAI` Codex (`ChatGPT` OAuth) provider.
 
-use std::sync::Arc;
-
 use anyhow::{Context, Result};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -11,7 +9,6 @@ use zdx_types::{TextVerbosity, ToolDefinition};
 
 use crate::oauth::openai_codex as oauth_codex;
 use crate::openai::responses::{ResponsesConfig, send_responses_stream};
-use crate::openai::responses_ws::{OpenAIResponsesWsClient, WsHeaderFactory};
 use crate::{ProviderKind, ProviderStream};
 
 const RESPONSES_PATH: &str = "/codex/responses";
@@ -20,13 +17,9 @@ const HEADER_ACCOUNT_ID: &str = "chatgpt-account-id";
 const HEADER_ORIGINATOR: &str = "originator";
 const HEADER_USER_AGENT: &str = "user-agent";
 const HEADER_SESSION_ID: &str = "session_id";
-const HEADER_OPENAI_BETA: &str = "OpenAI-Beta";
 
 const ORIGINATOR_VALUE: &str = "zdx";
 const USER_AGENT_VALUE: &str = concat!("zdx/", env!("CARGO_PKG_VERSION"));
-/// Opt-in beta flag the `ChatGPT` Codex backend requires for the Responses
-/// WebSocket transport.
-const WS_BETA_VALUE: &str = "responses_websockets=2026-02-06";
 
 fn supports_reasoning_summary(model: &str) -> bool {
     // Current Codex backend rejects `reasoning.summary` for Spark tier.
@@ -41,8 +34,6 @@ pub struct OpenAICodexConfig {
     pub text_verbosity: Option<TextVerbosity>,
     pub prompt_cache_key: Option<String>,
     pub service_tier: Option<String>,
-    /// Use the persistent WebSocket transport for the Codex Responses endpoint.
-    pub websocket: bool,
     /// Named OAuth account (`None` = default account).
     pub account: Option<String>,
 }
@@ -54,7 +45,6 @@ impl OpenAICodexConfig {
         text_verbosity: Option<TextVerbosity>,
         prompt_cache_key: Option<String>,
         service_tier: Option<String>,
-        websocket: bool,
         account: Option<String>,
     ) -> Self {
         Self {
@@ -63,7 +53,6 @@ impl OpenAICodexConfig {
             text_verbosity,
             prompt_cache_key,
             service_tier,
-            websocket,
             account,
         }
     }
@@ -125,22 +114,13 @@ fn decode_account_id(token: &str) -> Option<String> {
 pub struct OpenAICodexClient {
     config: OpenAICodexConfig,
     http: reqwest::Client,
-    ws: Option<Box<OpenAIResponsesWsClient>>,
 }
 
 impl OpenAICodexClient {
     pub fn new(config: OpenAICodexConfig) -> Self {
-        let ws = config.websocket.then(|| {
-            Box::new(OpenAIResponsesWsClient::new(
-                codex_ws_header_factory(config.prompt_cache_key.clone(), config.account.clone()),
-                codex_responses_config(&config, effective_codex_instructions(None)),
-                true,
-            ))
-        });
         Self {
             config,
             http: crate::shared::streaming_http_client(),
-            ws,
         }
     }
 
@@ -153,10 +133,6 @@ impl OpenAICodexClient {
         tools: &[ToolDefinition],
         system: Option<&str>,
     ) -> Result<ProviderStream> {
-        if let Some(ws) = &self.ws {
-            return ws.send_messages_stream(messages, tools, system).await;
-        }
-
         let creds = resolve_credentials(self.config.account.as_deref()).await?;
         let headers = build_headers(
             &creds.account_id,
@@ -207,33 +183,6 @@ fn codex_responses_config(
         truncation: None, // Default: "disabled" - fail if context exceeded
         service_tier: config.service_tier.clone(),
     }
-}
-
-/// Builds the async header factory for the Codex WebSocket handshake: OAuth
-/// bearer + account/originator/user-agent headers + the `responses_websockets`
-/// beta flag, resolving (and refreshing) credentials at connect time.
-fn codex_ws_header_factory(session_id: Option<String>, account: Option<String>) -> WsHeaderFactory {
-    Arc::new(move || {
-        let session_id = session_id.clone();
-        let account = account.clone();
-        Box::pin(async move {
-            let creds = resolve_credentials(account.as_deref()).await?;
-            let mut headers = vec![
-                (
-                    "Authorization".to_string(),
-                    format!("Bearer {}", creds.access),
-                ),
-                (HEADER_ACCOUNT_ID.to_string(), creds.account_id),
-                (HEADER_ORIGINATOR.to_string(), ORIGINATOR_VALUE.to_string()),
-                (HEADER_USER_AGENT.to_string(), USER_AGENT_VALUE.to_string()),
-                (HEADER_OPENAI_BETA.to_string(), WS_BETA_VALUE.to_string()),
-            ];
-            if let Some(session_id) = session_id {
-                headers.push((HEADER_SESSION_ID.to_string(), session_id));
-            }
-            Ok(headers)
-        })
-    })
 }
 
 fn build_headers(
@@ -289,7 +238,6 @@ pub fn build(
         ctx.text_verbosity.or(ctx.provider_text_verbosity),
         ctx.cache_key.clone(),
         ctx.service_tier.clone(),
-        ctx.websocket,
         ctx.account.map(ToString::to_string),
     ))))
 }
@@ -333,15 +281,8 @@ mod tests {
 
     #[test]
     fn codex_config_defaults_text_verbosity_to_medium_when_unset() {
-        let config = super::OpenAICodexConfig::new(
-            "gpt-5.4".to_string(),
-            None,
-            None,
-            None,
-            None,
-            false,
-            None,
-        );
+        let config =
+            super::OpenAICodexConfig::new("gpt-5.4".to_string(), None, None, None, None, None);
 
         assert_eq!(
             config.text_verbosity.unwrap_or_default().as_str(),

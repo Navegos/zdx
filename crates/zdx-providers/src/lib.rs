@@ -86,7 +86,6 @@ impl_streaming_provider!(
     openai::api::OpenAIClient,
     openai::codex::OpenAICodexClient,
     openai::chat_completions::OpenAIChatCompletionsClient,
-    openai::responses_ws::OpenAIResponsesWsClient,
     openrouter::OpenRouterClient,
     deepseek::DeepSeekClient,
     gemini::api::GeminiClient,
@@ -126,7 +125,7 @@ impl<T: StreamingProvider + ?Sized> StreamingProvider for Box<T> {
 ///
 /// Carries only raw/resolved inputs: model, provider kind, thinking level,
 /// token limits, cache key, verbosity, and resolved per-provider config
-/// (`base_url`, `api_key`, `websocket`, `api_hint`). Each provider derives
+/// (`base_url`, `api_key`, `api_hint`). Each provider derives
 /// its own provider-specific config (reasoning effort, thinking budget,
 /// Gemini thinking config) from `thinking_level` inside its `build()`.
 ///
@@ -150,8 +149,6 @@ pub struct ProviderBuildContext<'a> {
     pub api_key: Option<&'a str>,
     /// Per-provider text verbosity default.
     pub provider_text_verbosity: Option<TextVerbosity>,
-    /// Per-provider websocket flag (`OpenAI`/`OpenAICodex`).
-    pub websocket: bool,
     /// API routing hint for the `opencode-go` and `github-copilot` providers.
     pub api_hint: Option<String>,
     /// Named OAuth account for multi-account providers (`None` = default).

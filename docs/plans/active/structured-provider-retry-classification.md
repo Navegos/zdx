@@ -1,5 +1,7 @@
 > Stage: active. Keep this plan current while working: when a scope item is finished, check its box `[ ]`→`[x]`; when a phase's ✅ demo passes, mark the phase done (with date). The plan file is the source of truth, not memory.
 
+> 2026-11-23: the Responses WebSocket transport (`responses_ws.rs`) and its error classifier were removed. WebSocket items below are history.
+
 # Goals
 - Automatically retry pre-stream transport failures such as `error sending request for url` across OpenAI, Anthropic, Gemini, and OpenAI-compatible providers.
 - Prefer structured transport kind, HTTP status, and provider error code over message text when deciding whether an error is transient.

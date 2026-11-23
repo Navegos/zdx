@@ -132,7 +132,6 @@ agents_project = true
 [providers.deepseek]
 enabled = true
 models = ["deepseek-flash"]
-websocket = false
 # GitHub repositories containing skills (owner/repo/path)
 # ignored_skills = ["test-*", "wip-*"]
 # include_skills = ["deploy-*", "release-*"]
@@ -179,18 +178,15 @@ enabled = true
 # api_key = "sk-ant-..."  # Overrides ANTHROPIC_API_KEY env var
 # base_url = "https://api.anthropic.com"
 models = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-websocket = false
 
 [providers.lmstudio]
 enabled = true
 models = ["google/gemma-4-e4b"]
-websocket = false
 
 [providers.claude_cli]
 enabled = true
 # base_url = "https://api.anthropic.com"
 models = ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-websocket = false
 
 [providers.openai]
 enabled = true
@@ -198,13 +194,11 @@ enabled = true
 # base_url = "https://api.openai.com/v1"
 # text_verbosity = "medium"  # Options: low, medium, high
 models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-terra", "gpt-5.4-nano"]
-websocket = false
 
 [providers.openai_codex]
 enabled = true
 # text_verbosity = "medium"  # Options: low, medium, high
 models = ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna", "gpt-5.6-terra"]
-websocket = false
 # Codex models have built-in apply_patch instructions
 
 [providers.openrouter]
@@ -212,45 +206,38 @@ enabled = true
 # api_key = "sk-or-..."  # Overrides OPENROUTER_API_KEY env var
 # base_url = "https://openrouter.ai/api/v1"
 models = ["google/gemini-3.8-flash", "meta/muse-spark-1.3", "meta/muse-spark-1.3-contributor", "*:exacto"]
-websocket = false
 
 [providers.google_antigravity]
 enabled = true
 models = ["gemini-4-neon-xhigh", "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-hydrogen-xhigh", "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-argon-high", "gemini-4-argon-medium", "gemini-4-argon-low", "gemini-3.8-flash-high", "gemini-3.8-flash-medium", "gemini-3.8-flash-low", "gemini-pro-agent", "gemini-3.1-pro-low", "claude-sonnet-4-6", "claude-opus-4-6-thinking", "gpt-oss-120b-medium"]
-websocket = false
 
 [providers.moonshot]
 enabled = true
 # api_key = "sk-..."  # Overrides MOONSHOT_API_KEY env var
 # base_url = "https://api.moonshot.ai/v1"
 models = ["kimi-k3"]
-websocket = false
 
 [providers.opencode_go]
 enabled = true
 # api_key = "..."  # Overrides OPENCODE_API_KEY env var
 # base_url = "https://opencode.ai/zen/go"
 models = ["gpt-5.6-luna", "grok-4.5", "glm-5.3", "glm-5.3-flash", "kimi-k3", "kimi-k2.7-code", "mimo-v2.6-pro", "mimo-v2.6-flash", "minimax-m3", "qwen3.8-max", "qwen3.7-plus", "deepseek-v4-pro", "deepseek-v4-flash", "hy3"]
-websocket = false
 
 [providers.stepfun]
 enabled = true
 # api_key = "sk-..."  # Overrides STEPFUN_API_KEY env var
 # base_url = "https://api.stepfun.ai/v1"
 models = ["step-3.7-flash"]
-websocket = false
 
 [providers.xiaomi]
 enabled = true
 # api_key = "sk-..."  # Overrides XIAOMI_API_KEY env var
 # base_url = "https://api.xiaomimimo.com/v1"
 models = ["mimo-v2.6-pro", "mimo-v2.6-pro-ultraspeed", "mimo-v2.6-flash"]
-websocket = false
 
 [providers.grok_build]
 enabled = true
 models = ["grok-4.7"]
-websocket = false
 
 [providers.github_copilot]
 # GitHub Copilot subscription. Log in with `zdx login --github-copilot`.
@@ -258,32 +245,26 @@ websocket = false
 enabled = true
 # base_url = "https://api.individual.githubcopilot.com"  # Default comes from the Copilot token
 models = ["mai-code-2", "mai-code-2-flash", "claude-sonnet-5.5", "claude-haiku-5.5", "gpt-6.1-terra", "gpt-6-luna", "gemini-4-hydrogen", "grok-4.7"]
-websocket = false
 
 [providers.muse_code]
 enabled = true
 models = ["muse-wonder-full-1.0", "muse-wonder-1.0", "muse-spark-1.3"]
-websocket = false
 
 [providers.elevenlabs]
 enabled = true
 models = []
-websocket = false
 
 [providers.alibaba]
 enabled = true
 models = ["qwen3.8-max", "qwen3.8-flash", "qwen3.7-plus"]
-websocket = false
 
 [providers.qwen_code]
 enabled = false
 models = ["qwen3-coder-plus", "qwen3-coder-next"]
-websocket = false
 
 [providers.meta]
 enabled = true
 models = ["muse-wonder-1.0", "muse-spark-1.3", "muse-spark-1.3-contributor"]
-websocket = false
 
 [providers.custom]
 
@@ -295,42 +276,36 @@ enabled = false
 # api_key = "tp-..."  # Overrides XIAOMI_PLAN_API_KEY env var
 # base_url = "https://token-plan-sgp.xiaomimimo.com/v1"
 models = ["mimo-v2.6-pro", "mimo-v2.6-flash"]
-websocket = false
 
 [providers.gemini]
 enabled = true
 # api_key = "..."  # Overrides GEMINI_API_KEY env var
 # base_url = "https://generativelanguage.googleapis.com/v1beta"
 models = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"]
-websocket = false
 
 [providers.minimax]
 enabled = true
 # api_key = "..."  # Overrides MINIMAX_API_KEY env var
 # base_url = "https://api.minimax.io/v1"
 models = ["MiniMax-M3"]
-websocket = false
 
 [providers.zai]
 enabled = true
 # api_key = "..."  # Overrides ZAI_API_KEY env var
 # base_url = "https://api.z.ai/api/paas/v4"
 models = ["glm-5.3", "glm-5.3-flash"]
-websocket = false
 
 [providers.xai]
 enabled = true
 # api_key = "..."  # Overrides XAI_API_KEY env var
 # base_url = "https://api.x.ai/v1"
 models = ["grok-4.6"]
-websocket = false
 
 [providers.mistral]
 enabled = true
 # api_key = "..."  # Overrides MISTRAL_API_KEY env var
 # base_url = "https://api.mistral.ai/v1"
 models = ["voxtral-mini-latest"]
-websocket = false
 
 [notifications]
 osc = true

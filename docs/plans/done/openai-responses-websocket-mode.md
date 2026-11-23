@@ -1,5 +1,10 @@
 # Ship-First Plan: OpenAI Responses API WebSocket Mode
 
+> **Removed 2026-11-23.** The WebSocket transport was unused and has been deleted
+> (`responses_ws.rs`, the per-provider `websocket` setting, and the
+> `tokio-tungstenite` dependency). The OpenAI and Codex Responses paths use HTTP/SSE
+> only. This plan is kept as history.
+
 Opt-in WebSocket transport for the OpenAI Responses API (`/v1/responses`), driven
 by `response.create` frames with `previous_response_id` chaining. Targets lower
 end-to-end latency on long tool-call rollouts (OpenAI reports up to ~40% on 20+

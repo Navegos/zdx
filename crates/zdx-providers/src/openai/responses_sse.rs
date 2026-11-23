@@ -268,13 +268,11 @@ fn usage_from_response(response: &Value) -> Usage {
     }
 }
 
-/// Maps `OpenAI` Responses JSON events to `StreamEvent`s. The payloads are
-/// byte-identical over SSE and WebSocket, so both transports feed this mapper.
+/// Maps `OpenAI` Responses JSON events to `StreamEvent`s.
 pub struct ResponsesEventMapper {
     model: String,
     state: StreamState,
     pending: VecDeque<StreamEvent>,
-    last_response_id: Option<String>,
     terminal_outcome: Option<TerminalOutcome>,
     requested_service_tier: Option<String>,
 }
@@ -285,7 +283,6 @@ impl ResponsesEventMapper {
             model,
             state: StreamState::new(),
             pending: VecDeque::new(),
-            last_response_id: None,
             terminal_outcome: None,
             requested_service_tier: None,
         }
@@ -330,11 +327,6 @@ impl ResponsesEventMapper {
 
     pub fn pop(&mut self) -> Option<StreamEvent> {
         self.pending.pop_front()
-    }
-
-    /// Most recent server `response.id` (used for WebSocket continuation).
-    pub fn last_response_id(&self) -> Option<&str> {
-        self.last_response_id.as_deref()
     }
 
     /// Logs when the provider served a different tier than the one requested,
@@ -720,10 +712,6 @@ impl ResponsesEventMapper {
             }
             "response.completed" | "response.done" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
-                let response_id = response.get_str("id");
-                if !response_id.is_empty() {
-                    self.last_response_id = Some(response_id.to_string());
-                }
                 self.warn_on_service_tier_downgrade(response);
                 self.terminal_outcome = Some(TerminalOutcome::Completed);
                 let usage = usage_from_response(response);
@@ -1002,7 +990,6 @@ mod tests {
         };
         assert_eq!(events, terminal_events(&usage, "max_tokens"));
         assert_eq!(mapper.terminal_outcome(), Some(TerminalOutcome::Incomplete));
-        assert_eq!(mapper.last_response_id(), None);
     }
 
     #[test]
@@ -1040,7 +1027,6 @@ mod tests {
         assert_eq!(err.kind, ProviderErrorKind::ApiError);
         assert_eq!(err.code.as_deref(), Some("server_error"));
         assert!(err.message.contains("failed to generate"));
-        assert_eq!(mapper.last_response_id(), None);
     }
 
     #[tokio::test]
@@ -2017,21 +2003,6 @@ mod tests {
             matches!(event, StreamEvent::TextDelta { index: 0, ref text } if text == "hello"),
             "text must keep streaming into its own block, got {event:?}"
         );
-    }
-
-    #[test]
-    fn response_completed_captures_response_id() {
-        let mut mapper = mapper();
-
-        let event = mapper
-            .map_event(json!({
-                "type": "response.completed",
-                "response": { "id": "resp_123", "status": "completed" }
-            }))
-            .unwrap();
-
-        assert!(matches!(event, StreamEvent::MessageCompleted));
-        assert_eq!(mapper.last_response_id(), Some("resp_123"));
     }
 
     /// Transport-level errors mid-stream (socket reset, connection dropped,

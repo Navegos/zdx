@@ -9,7 +9,6 @@ pub mod images_api;
 pub mod responses;
 mod responses_sse;
 mod responses_types;
-pub mod responses_ws;
 
 pub use api::{OpenAIClient, OpenAIConfig};
 pub use codex::{OpenAICodexClient, OpenAICodexConfig};
@@ -17,7 +16,6 @@ pub use images_api::{
     OpenAIGeneratedImage, OpenAIImageFormat, OpenAIImageInput, OpenAIImageUsage,
     OpenAIImagesClient, OpenAIImagesRequest, OpenAIImagesResponse, OpenAISvgUsage,
 };
-pub use responses_ws::OpenAIResponsesWsClient;
 
 /// Maps a ZDX thinking level to the `reasoning_effort` vocabulary used by
 /// `OpenAI`-compatible providers. Returns `None` when thinking is off.

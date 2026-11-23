@@ -13,7 +13,6 @@ Grounding facts (from exploration):
 - Tools execute and `TurnCheckpoint` fires only **after** `consume_stream` succeeds (`agent.rs:1009-1018`, `1885-1938`) — a discarded mid-stream attempt can never execute tools or persist a checkpoint.
 - Assistant content persists only from `TurnCheckpoint`/`TurnFinished` snapshots (`persist.rs:74-129`); raw deltas are UI-only. So mid-stream partial text is **not** on disk before retry.
 - Provider replay tokens/signatures serialize only from committed `messages` history (OpenAI `responses.rs:211-223,285-299`; Anthropic `types.rs:354-374`; Gemini `shared.rs:260-323`), never from the in-flight attempt. Dropping the failed `StreamState.turn` is the key safety property.
-- OpenAI Responses WS clears `previous_response_id`/`last_input` on failed/incomplete turns (`responses_ws.rs:330-343`), so replay rebuilds full input — safe.
 
 # Goals
 - Retryable provider stream errors that occur mid-stream auto-retry within the existing budget, instead of surfacing for manual continue.

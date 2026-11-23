@@ -2792,9 +2792,6 @@ pub struct ProviderConfig {
     /// Explicit list of enabled tools (if set, only these tools are used).
     /// If unset, all tools are available.
     pub tools: Option<Vec<String>>,
-    /// Use the persistent WebSocket transport for the `OpenAI` Responses API.
-    #[serde(default)]
-    pub websocket: bool,
     /// `ask_media` audio request settings (`[providers.<name>.audio]`).
     /// Boxed: `Config` is held across many awaits, and an inline block in
     /// every provider grows those futures past the `large_futures` lint.

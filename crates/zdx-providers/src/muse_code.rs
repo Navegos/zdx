@@ -255,7 +255,6 @@ mod tests {
             &messages,
             &tools,
             None,
-            None,
             &names,
         )
         .unwrap();

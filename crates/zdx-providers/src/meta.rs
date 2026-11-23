@@ -360,7 +360,6 @@ mod tests {
             )],
             &[],
             None,
-            None,
         )
         .expect("request body should build");
         let value = serde_json::to_value(&body).expect("request body should serialize");
@@ -387,7 +386,6 @@ mod tests {
             &client.config,
             &[user_message("Hello.")],
             &[],
-            None,
             None,
         )
         .expect("request body should build");

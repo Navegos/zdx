@@ -4,7 +4,7 @@ use anyhow::{Result, bail};
 use reqwest::header::HeaderMap;
 use zdx_types::ToolDefinition;
 
-pub use super::responses_sse::{ResponsesEventMapper, ResponsesSseParser};
+pub use super::responses_sse::ResponsesSseParser;
 pub use super::responses_types::{
     FunctionTool, InputContent, InputItem, ReasoningConfig, RequestBody, StreamOptions,
     SummaryItem, TextConfig,
@@ -86,7 +86,7 @@ pub async fn send_responses_stream_named(
 ) -> Result<ProviderStream> {
     use futures_util::StreamExt as _;
 
-    let request = build_request_body_named(config, messages, tools, system, None, &names)?;
+    let request = build_request_body_named(config, messages, tools, system, &names)?;
 
     let url = format!("{}{}", config.base_url, config.path);
 
@@ -123,7 +123,7 @@ pub async fn send_responses_stream_named(
     Ok(maybe_wrap_with_metrics(event_stream))
 }
 
-/// Builds the full Responses request body for the HTTP/SSE path.
+/// Builds the full Responses request body.
 ///
 /// # Errors
 /// Returns an error when there are no input messages to send.
@@ -132,16 +132,8 @@ pub fn build_request_body(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     system: Option<&str>,
-    previous_response_id: Option<String>,
 ) -> Result<RequestBody> {
-    build_request_body_named(
-        config,
-        messages,
-        tools,
-        system,
-        previous_response_id,
-        &ToolNames::default(),
-    )
+    build_request_body_named(config, messages, tools, system, &ToolNames::default())
 }
 
 /// [`build_request_body`] with the tool names of `names`.
@@ -153,7 +145,6 @@ pub fn build_request_body_named(
     messages: &[ChatMessage],
     tools: &[ToolDefinition],
     system: Option<&str>,
-    previous_response_id: Option<String>,
     names: &ToolNames,
 ) -> Result<RequestBody> {
     let input = build_input_named(messages, system, names);
@@ -161,37 +152,13 @@ pub fn build_request_body_named(
         bail!("No input messages provided for OpenAI request");
     }
 
-    Ok(request_body(
-        config,
-        input,
-        tools,
-        previous_response_id,
-        names,
-    ))
-}
-
-/// Builds a Responses request body from pre-built input items (WebSocket path,
-/// which may send only the new suffix).
-pub(crate) fn build_request_body_from_input(
-    config: &ResponsesConfig,
-    input: Vec<InputItem>,
-    tools: &[ToolDefinition],
-    previous_response_id: Option<String>,
-) -> RequestBody {
-    request_body(
-        config,
-        input,
-        tools,
-        previous_response_id,
-        &ToolNames::default(),
-    )
+    Ok(request_body(config, input, tools, names))
 }
 
 fn request_body(
     config: &ResponsesConfig,
     input: Vec<InputItem>,
     tools: &[ToolDefinition],
-    previous_response_id: Option<String>,
     names: &ToolNames,
 ) -> RequestBody {
     let tool_defs = if tools.is_empty() {
@@ -210,7 +177,6 @@ fn request_body(
         stream: true,
         stream_options: config.stream_options.clone(),
         store: config.store,
-        previous_response_id,
         max_output_tokens: config.max_output_tokens,
         instructions: config.instructions.clone(),
         text: config.text_verbosity.as_ref().map(|verbosity| TextConfig {
@@ -232,10 +198,6 @@ fn request_body(
         parallel_tool_calls: config.parallel_tool_calls,
         service_tier: config.service_tier.clone(),
     }
-}
-
-pub(crate) fn build_input(messages: &[ChatMessage], system: Option<&str>) -> Vec<InputItem> {
-    build_input_named(messages, system, &ToolNames::default())
 }
 
 fn build_input_named(
@@ -492,6 +454,10 @@ mod tests {
     use super::*;
     use crate::{ChatContentBlock, ChatMessage, MessageContent};
 
+    fn build_input(messages: &[ChatMessage], system: Option<&str>) -> Vec<InputItem> {
+        build_input_named(messages, system, &ToolNames::default())
+    }
+
     fn reasoning_message(text: &str, id: &str) -> ChatMessage {
         ChatMessage::assistant_blocks(vec![ChatContentBlock::Reasoning(ReasoningBlock {
             text: Some(text.to_string()),
@@ -619,7 +585,7 @@ mod tests {
             service_tier: None,
         };
 
-        let without_tools = build_request_body_from_input(&config, vec![], &[], None);
+        let without_tools = request_body(&config, vec![], &[], &ToolNames::default());
         assert!(without_tools.tools.is_none());
         assert!(without_tools.tool_choice.is_none());
     }

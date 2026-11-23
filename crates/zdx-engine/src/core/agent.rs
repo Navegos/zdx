@@ -2075,7 +2075,6 @@ fn build_run_turn_setup(
         base_url: provider_config.effective_base_url(),
         api_key: provider_config.effective_api_key(),
         provider_text_verbosity: provider_config.effective_text_verbosity(),
-        websocket: provider_config.websocket,
         api_hint: if matches!(
             provider,
             ProviderKind::OpencodeGo | ProviderKind::GithubCopilot

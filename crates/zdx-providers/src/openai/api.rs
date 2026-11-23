@@ -4,7 +4,6 @@ use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_types::{TextVerbosity, ToolDefinition};
 
-use super::responses_ws::OpenAIResponsesWsClient;
 use crate::openai::responses::{ResponsesConfig, StreamOptions, send_responses_stream};
 use crate::{ProviderKind, ProviderStream};
 
@@ -21,8 +20,6 @@ pub struct OpenAIConfig {
     pub text_verbosity: Option<TextVerbosity>,
     pub prompt_cache_key: Option<String>,
     pub service_tier: Option<String>,
-    /// Use the persistent WebSocket transport instead of HTTP/SSE.
-    pub websocket: bool,
     /// Extra headers sent with every HTTP request (e.g. proxy routing headers).
     pub extra_headers: HeaderMap,
 }
@@ -50,7 +47,6 @@ impl OpenAIConfig {
         text_verbosity: Option<TextVerbosity>,
         prompt_cache_key: Option<String>,
         service_tier: Option<String>,
-        websocket: bool,
     ) -> Result<Self> {
         let api_key = ProviderKind::OpenAI.resolve_api_key(config_api_key)?;
         let base_url = ProviderKind::OpenAI.resolve_base_url(config_base_url)?;
@@ -64,7 +60,6 @@ impl OpenAIConfig {
             text_verbosity,
             prompt_cache_key,
             service_tier,
-            websocket,
             extra_headers: HeaderMap::new(),
         })
     }
@@ -74,21 +69,13 @@ impl OpenAIConfig {
 pub struct OpenAIClient {
     config: OpenAIConfig,
     http: reqwest::Client,
-    ws: Option<Box<OpenAIResponsesWsClient>>,
 }
 
 impl OpenAIClient {
     pub fn new(config: OpenAIConfig) -> Self {
-        let ws = config.websocket.then(|| {
-            Box::new(OpenAIResponsesWsClient::bearer(
-                config.api_key.clone(),
-                responses_config(&config),
-            ))
-        });
         Self {
             config,
             http: crate::shared::streaming_http_client(),
-            ws,
         }
     }
 
@@ -101,9 +88,6 @@ impl OpenAIClient {
         tools: &[ToolDefinition],
         system: Option<&str>,
     ) -> Result<ProviderStream> {
-        if let Some(ws) = &self.ws {
-            return ws.send_messages_stream(messages, tools, system).await;
-        }
         let headers = build_headers(&self.config.api_key, &self.config.extra_headers)?;
         let config = responses_config(&self.config);
         send_responses_stream(
@@ -176,7 +160,6 @@ pub fn build(
         ctx.text_verbosity.or(ctx.provider_text_verbosity),
         ctx.cache_key.clone(),
         ctx.service_tier.clone(),
-        ctx.websocket,
     )?)))
 }
 
@@ -195,7 +178,6 @@ mod tests {
             text_verbosity: None,
             prompt_cache_key: None,
             service_tier: None,
-            websocket: false,
             extra_headers: HeaderMap::new(),
         };
 

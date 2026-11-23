@@ -30,8 +30,6 @@ const NOISY_DEPENDENCY_TARGETS: &[&str] = &[
     "hyper_util",
     "reqwest",
     "rustls",
-    "tungstenite",
-    "tokio_tungstenite",
     "ignore",
     "globset",
 ];

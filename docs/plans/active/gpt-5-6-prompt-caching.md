@@ -1,5 +1,7 @@
 > Stage: active. Keep this plan current while working: when a scope item is finished, check its box `[ ]`→`[x]`; when a phase's ✅ demo passes, mark the phase done (with date). The plan file is the source of truth, not memory.
 
+> 2026-11-23: the Responses WebSocket transport was removed. WebSocket items below are history; SSE is the only Responses transport.
+
 # Goals
 - Report GPT-5.6 uncached input, cache-read, and cache-write tokens accurately from OpenAI Responses API usage.
 - Persist, price, aggregate, and render all four usage buckets without double counting.
@@ -139,7 +141,7 @@
 - ✅ Check-in demo: an approved request/config contract identifies exactly which stable content block receives a breakpoint, how it is model-gated, and how older models omit every GPT-5.6-only field.
 
 # Later / Deferred
-- Typed `prompt_cache_options` and `prompt_cache_breakpoint` serialization: revisit after Polish round 1 defines placement and configuration; implementation must include direct HTTP/WebSocket serialization tests and strict GPT-5.6+ gating.
+- Typed `prompt_cache_options` and `prompt_cache_breakpoint` serialization: revisit after Polish round 1 defines placement and configuration; implementation must include direct HTTP serialization tests and strict GPT-5.6+ gating.
 - Automatic breakpoint heuristics: revisit only if live measurements show implicit caching is materially insufficient and a deterministic stable boundary can be proven.
 - Prompt reordering for cache efficiency: revisit only if traces show ZDX places variable content before reusable instructions/tools.
 - Legacy retention controls for older models: revisit only if ZDX explicitly chooses to expose retention as a supported provider setting.

@@ -166,7 +166,7 @@ The existing checkpoint, which carries the steer, is emitted before the next req
 
 The steer always comes after every tool result.
 - **Anthropic:** text after all `tool_result` blocks. Either a consecutive user message or a trailing block; the live check picks.
-- **Responses (SSE and WS):** a user item after all `function_call_output` items. WS `previous_response_id` chaining must still see a prefix extension.
+- **Responses:** a user item after all `function_call_output` items.
 - **Chat Completions:** a user message after the `tool` messages.
 - **Gemini:** a user turn after the `functionResponse` turn, with thought signatures kept on earlier model parts.
 
