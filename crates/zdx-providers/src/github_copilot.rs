@@ -240,7 +240,6 @@ impl GithubCopilotClient {
                         .as_ref()
                         .map(|_| vec!["reasoning.encrypted_content".to_string()]),
                     reasoning_effort: config.reasoning_effort,
-                    instructions: None,
                     text_verbosity: None,
                     store: Some(false),
                     stream_options: None,

@@ -98,7 +98,6 @@ impl XaiClient {
                 max_output_tokens: config.max_tokens,
                 reasoning_effort: Some(config.reasoning_effort),
                 reasoning_summary: None,
-                instructions: None,
                 text_verbosity: None,
                 store: Some(false),
                 include: Some(vec!["reasoning.encrypted_content".to_string()]),

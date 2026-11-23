@@ -26,7 +26,6 @@ pub struct ResponsesConfig {
     pub max_output_tokens: Option<u32>,
     pub reasoning_effort: Option<String>,
     pub reasoning_summary: Option<String>,
-    pub instructions: Option<String>,
     pub text_verbosity: Option<String>,
     pub store: Option<bool>,
     pub include: Option<Vec<String>>,
@@ -178,7 +177,6 @@ fn request_body(
         stream_options: config.stream_options.clone(),
         store: config.store,
         max_output_tokens: config.max_output_tokens,
-        instructions: config.instructions.clone(),
         text: config.text_verbosity.as_ref().map(|verbosity| TextConfig {
             verbosity: verbosity.clone(),
         }),
@@ -573,7 +571,6 @@ mod tests {
             max_output_tokens: None,
             reasoning_effort: None,
             reasoning_summary: None,
-            instructions: None,
             text_verbosity: None,
             store: Some(false),
             include: None,

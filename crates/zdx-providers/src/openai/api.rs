@@ -105,7 +105,6 @@ fn responses_config(config: &OpenAIConfig) -> ResponsesConfig {
         max_output_tokens: config.max_output_tokens,
         reasoning_effort: config.reasoning_effort.clone(),
         reasoning_summary: None,
-        instructions: None,
         text_verbosity: Some(
             config
                 .text_verbosity

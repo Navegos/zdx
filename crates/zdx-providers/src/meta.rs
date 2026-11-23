@@ -81,7 +81,6 @@ pub(crate) fn responses_config(
         max_output_tokens: max_tokens,
         reasoning_effort: Some(reasoning_effort),
         reasoning_summary: reasoning_summary.then(|| "auto".to_string()),
-        instructions: None,
         text_verbosity: None,
         store: Some(false),
         include: Some(vec!["reasoning.encrypted_content".to_string()]),

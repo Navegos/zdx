@@ -14,8 +14,6 @@ pub struct RequestBody {
     #[serde(skip_serializing_if = "Option::is_none", rename = "max_output_tokens")]
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub instructions: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<TextConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningConfig>,

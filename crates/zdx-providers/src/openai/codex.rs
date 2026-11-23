@@ -174,7 +174,6 @@ fn codex_responses_config(config: &OpenAICodexConfig) -> ResponsesConfig {
         max_output_tokens: None,
         reasoning_effort: config.reasoning_effort.clone(),
         reasoning_summary: supports_reasoning_summary(&config.model).then(|| "auto".to_string()),
-        instructions: None,
         text_verbosity: Some(
             config
                 .text_verbosity
