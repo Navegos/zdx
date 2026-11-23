@@ -139,26 +139,34 @@ impl OpenAICodexClient {
             &creds.access,
             self.config.prompt_cache_key.as_deref(),
         )?;
-        let config = codex_responses_config(&self.config, effective_codex_instructions(system));
+        let config = codex_responses_config(&self.config);
+        let system = codex_system_prompt(system);
 
-        // For Codex, send the system prompt through top-level `instructions`.
-        // Keep `system` input empty here to avoid duplication in `input`.
-        send_responses_stream("codex", &self.http, &config, headers, messages, tools, None).await
+        // GPT-6.2+ appends top-level `instructions` after `input`, outside the
+        // cacheable prefix, so the system prompt goes in as the leading
+        // `developer` input item instead.
+        send_responses_stream(
+            "codex",
+            &self.http,
+            &config,
+            headers,
+            messages,
+            tools,
+            Some(&system),
+        )
+        .await
     }
 }
 
-fn effective_codex_instructions(system: Option<&str>) -> Option<String> {
+fn codex_system_prompt(system: Option<&str>) -> String {
     system
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| Some(IDENTITY_PROMPT_TEMPLATE.trim().to_string()))
+        .unwrap_or_else(|| IDENTITY_PROMPT_TEMPLATE.trim())
+        .to_string()
 }
 
-fn codex_responses_config(
-    config: &OpenAICodexConfig,
-    instructions: Option<String>,
-) -> ResponsesConfig {
+fn codex_responses_config(config: &OpenAICodexConfig) -> ResponsesConfig {
     ResponsesConfig {
         base_url: ProviderKind::OpenAICodex.default_base_url().to_string(),
         path: RESPONSES_PATH.to_string(),
@@ -166,7 +174,7 @@ fn codex_responses_config(
         max_output_tokens: None,
         reasoning_effort: config.reasoning_effort.clone(),
         reasoning_summary: supports_reasoning_summary(&config.model).then(|| "auto".to_string()),
-        instructions,
+        instructions: None,
         text_verbosity: Some(
             config
                 .text_verbosity
@@ -247,7 +255,11 @@ mod tests {
     use zdx_assets::IDENTITY_PROMPT_TEMPLATE;
     use zdx_types::TextVerbosity;
 
-    use super::{effective_codex_instructions, supports_reasoning_summary};
+    use super::{
+        OpenAICodexConfig, codex_responses_config, codex_system_prompt, supports_reasoning_summary,
+    };
+    use crate::ChatMessage;
+    use crate::openai::responses::build_request_body;
 
     #[test]
     fn spark_model_disables_reasoning_summary() {
@@ -260,23 +272,43 @@ mod tests {
     }
 
     #[test]
-    fn codex_instructions_fall_back_to_identity_prompt() {
+    fn codex_system_prompt_falls_back_to_identity_prompt() {
+        assert_eq!(codex_system_prompt(None), IDENTITY_PROMPT_TEMPLATE.trim());
         assert_eq!(
-            effective_codex_instructions(None).as_deref(),
-            Some(IDENTITY_PROMPT_TEMPLATE.trim())
-        );
-        assert_eq!(
-            effective_codex_instructions(Some("   ")).as_deref(),
-            Some(IDENTITY_PROMPT_TEMPLATE.trim())
+            codex_system_prompt(Some("   ")),
+            IDENTITY_PROMPT_TEMPLATE.trim()
         );
     }
 
     #[test]
-    fn codex_instructions_prefer_explicit_system_prompt() {
+    fn codex_system_prompt_prefers_explicit_system_prompt() {
         assert_eq!(
-            effective_codex_instructions(Some(" custom system ")).as_deref(),
-            Some("custom system")
+            codex_system_prompt(Some(" custom system ")),
+            "custom system"
         );
+    }
+
+    /// GPT-6.2+ appends top-level `instructions` after `input`, outside the
+    /// cacheable prefix, so the system prompt must be the leading `developer`
+    /// input item and `instructions` must be absent.
+    #[test]
+    fn codex_request_sends_system_prompt_as_leading_developer_item() {
+        let config =
+            OpenAICodexConfig::new("gpt-6.2-sol".to_string(), None, None, None, None, None);
+        let system = codex_system_prompt(Some("custom system"));
+        let body = build_request_body(
+            &codex_responses_config(&config),
+            &[ChatMessage::user("hello")],
+            &[],
+            Some(&system),
+        )
+        .unwrap();
+        let value = serde_json::to_value(&body).unwrap();
+
+        assert!(value.get("instructions").is_none());
+        assert_eq!(value["input"][0]["role"], "developer");
+        assert_eq!(value["input"][0]["content"][0]["text"], "custom system");
+        assert_eq!(value["input"][1]["role"], "user");
     }
 
     #[test]
