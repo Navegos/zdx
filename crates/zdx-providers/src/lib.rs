@@ -8,6 +8,7 @@ pub mod tool_names;
 pub mod alibaba;
 pub mod anthropic;
 pub mod audio_chat;
+pub mod cache;
 pub mod deepseek;
 pub mod embeddings;
 pub mod gemini;

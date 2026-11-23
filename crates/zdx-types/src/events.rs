@@ -191,6 +191,12 @@ pub enum AgentEvent {
         started_at: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<String>,
+        /// Fingerprint of the request parts outside the message list that a
+        /// provider prompt cache keys on (system prompt, tool definitions,
+        /// thinking level). A change between two requests explains a lost
+        /// cache. Absent on events produced by older builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_key: Option<String>,
     },
 }
 

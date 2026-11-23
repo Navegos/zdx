@@ -1711,6 +1711,8 @@ async fn run_turn_inner(
                         .iter()
                         .map(ChatMessage::with_runtime_context_projected)
                         .collect();
+                    let prefix_key =
+                        request_prefix_key(system_prompt, &setup.tools, setup.thinking_level);
                     match request_stream(
                         &setup.client,
                         &wire_messages,
@@ -1731,6 +1733,7 @@ async fn run_turn_inner(
                                 &setup.provider,
                                 request_start,
                                 stream_idle_timeout,
+                                Some(prefix_key),
                             )
                             .await
                             {
@@ -2429,6 +2432,10 @@ struct StreamState {
     /// caller surfaces a notice and the repeated content is truncated before
     /// it reaches the thread file.
     output_loop: Option<OutputLoop>,
+    /// [`request_prefix_key`] of this attempt's request, attached to emitted
+    /// `UsageUpdate` events so a trajectory can tell a changed prompt prefix
+    /// from other cache losses. `None` in unit tests.
+    prefix_key: Option<String>,
 }
 
 /// Why the output-loop guard stopped a turn.
@@ -2499,6 +2506,7 @@ impl StreamState {
             request_started_at_wall: crate::core::thread_persistence::chrono_timestamp(),
             first_token_at: None,
             output_loop: None,
+            prefix_key: None,
         }
     }
 
@@ -2637,8 +2645,36 @@ impl StreamState {
             ttft_ms,
             started_at,
             completed_at,
+            prefix_key: self.prefix_key.clone(),
         });
     }
+}
+
+/// Short fingerprint of the request parts outside the message list that a
+/// provider prompt cache keys on: the system prompt, the tool definitions, and
+/// the thinking level. Persisted on usage events; equal keys on two requests
+/// mean those parts did not change between them.
+fn request_prefix_key(
+    system_prompt: Option<&str>,
+    tools: &[ToolDefinition],
+    thinking_level: ThinkingLevel,
+) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"system\0");
+    hasher.update(system_prompt.unwrap_or("").as_bytes());
+    hasher.update(b"\0tools\0");
+    hasher.update(serde_json::to_vec(tools).unwrap_or_default());
+    hasher.update(b"\0thinking\0");
+    hasher.update(thinking_level.display_name().as_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
 }
 
 fn ensure_not_interrupted(
@@ -2723,6 +2759,7 @@ async fn consume_stream_with_start(
     provider: &str,
     request_start: RequestSpanStart,
     idle_timeout: Option<Duration>,
+    prefix_key: Option<String>,
 ) -> std::result::Result<StreamState, (TurnError, StreamState)> {
     let RequestSpanStart {
         instant: request_started_at,
@@ -2732,6 +2769,7 @@ async fn consume_stream_with_start(
     state.provider = provider.to_string();
     state.request_started_at = request_started_at;
     state.request_started_at_wall = request_started_at_wall;
+    state.prefix_key = prefix_key;
     // One no-progress budget per request: the wait for the stream to open
     // counts against it. Tokio's clock, so paused-time tests can drive it.
     let now = tokio::time::Instant::now();
@@ -2831,6 +2869,7 @@ async fn consume_stream(
             instant: request_started_at,
             wall: crate::core::thread_persistence::chrono_timestamp(),
         },
+        None,
         None,
     )
     .await
@@ -4191,6 +4230,33 @@ mod tests {
                 "{name} must not be flagged as a loop"
             );
         }
+    }
+
+    #[test]
+    fn request_prefix_key_changes_with_system_tools_and_thinking() {
+        let tool = |description: &str| ToolDefinition {
+            name: "read".to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let base = request_prefix_key(Some("system"), &[tool("a")], ThinkingLevel::High);
+        assert_eq!(base.len(), 16);
+        assert_eq!(
+            base,
+            request_prefix_key(Some("system"), &[tool("a")], ThinkingLevel::High)
+        );
+        assert_ne!(
+            base,
+            request_prefix_key(Some("system 2"), &[tool("a")], ThinkingLevel::High)
+        );
+        assert_ne!(
+            base,
+            request_prefix_key(Some("system"), &[tool("b")], ThinkingLevel::High)
+        );
+        assert_ne!(
+            base,
+            request_prefix_key(Some("system"), &[tool("a")], ThinkingLevel::Low)
+        );
     }
 
     #[test]
@@ -5784,6 +5850,7 @@ mod tests {
                 wall: crate::core::thread_persistence::chrono_timestamp(),
             },
             Some(idle),
+            None,
         )
         .await
     }

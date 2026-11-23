@@ -881,6 +881,7 @@ fn project_thread(
                 ttft_ms,
                 started_at,
                 completed_at,
+                prefix_key: _,
                 ts,
             } => activity.push(ThreadActivity::Usage {
                 sequence,
@@ -1138,6 +1139,7 @@ mod tests {
                 ttft_ms: Some(100),
                 started_at: Some("2026-08-24T10:00:03.500Z".to_string()),
                 completed_at: Some("2026-08-24T10:00:04.000Z".to_string()),
+                prefix_key: None,
                 ts: "2026-08-24T10:00:04Z".to_string(),
             },
             ThreadEvent::Message {

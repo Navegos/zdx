@@ -1,10 +1,21 @@
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Write as _;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
 
 use super::thread_persistence::ThreadEvent;
+
+mod cache;
+
+pub use cache::{
+    CacheCause, CacheData, CacheFlag, CacheRollup, CacheSummary, MIN_CACHEABLE_TOKENS,
+    ModelCacheSummary, RequestCache, RequestCost, TrajectoryModelInfo, WRITE_SPIKE_MEDIAN_FACTOR,
+    WRITE_SPIKE_MIN_TOKENS,
+};
+
+pub use crate::providers::cache::CacheReporting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -107,6 +118,12 @@ pub struct TrajectorySpan {
     /// Live-only bounded output tail.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub live_output_tail: Option<String>,
+    /// Prompt-cache facts. Model spans only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<RequestCache>,
+    /// List-price cost. Model spans with a known price only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost: Option<RequestCost>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -150,6 +167,10 @@ pub struct TrajectoryTurn {
     pub concurrent_work_ms: Option<u64>,
     pub model_tracks: usize,
     pub tool_tracks: usize,
+    /// Cache and cost totals of this turn's model requests. Absent when the
+    /// turn has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheRollup>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -168,6 +189,8 @@ pub struct ThreadTrajectoryReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrent_work_ms: Option<u64>,
     pub has_unavailable: bool,
+    /// Thread cache and cost totals, with one row per provider model.
+    pub cache: CacheSummary,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -217,6 +240,8 @@ fn input_span(sequence: usize, ts: &str, text: &str, turn: usize) -> TrajectoryS
         cache_write_tokens: None,
         live_input: None,
         live_output_tail: None,
+        cache: None,
+        cost: None,
     }
 }
 
@@ -240,6 +265,7 @@ struct PendingUsage {
     ttft_ms: Option<u64>,
     started_at: Option<String>,
     completed_at: Option<String>,
+    prefix_key: Option<String>,
 }
 
 impl PendingUsage {
@@ -259,6 +285,7 @@ impl PendingUsage {
             ttft_ms,
             started_at,
             completed_at,
+            prefix_key,
             ..
         } = event
         else {
@@ -293,6 +320,9 @@ impl PendingUsage {
         if completed_at.is_some() {
             self.completed_at.clone_from(completed_at);
         }
+        if prefix_key.is_some() {
+            self.prefix_key.clone_from(prefix_key);
+        }
     }
 }
 
@@ -301,12 +331,31 @@ pub fn inspect_thread_trajectory(events: &[ThreadEvent]) -> ThreadTrajectoryRepo
     inspect_thread_trajectory_with_live(events, &[], Utc::now())
 }
 
+/// The trajectory with model facts (cache profile, price, context limit)
+/// from the model registry.
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn inspect_thread_trajectory_with_live(
     events: &[ThreadEvent],
     live_tools: &[LiveToolSpan],
     observed_at: DateTime<Utc>,
+) -> ThreadTrajectoryReport {
+    inspect_thread_trajectory_with_models(
+        events,
+        live_tools,
+        observed_at,
+        &cache::registry_model_info,
+    )
+}
+
+/// The trajectory with model facts from `models`, called once per distinct
+/// `(provider, model)` of the thread's usage events.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn inspect_thread_trajectory_with_models(
+    events: &[ThreadEvent],
+    live_tools: &[LiveToolSpan],
+    observed_at: DateTime<Utc>,
+    models: &dyn Fn(Option<&str>, Option<&str>) -> TrajectoryModelInfo,
 ) -> ThreadTrajectoryReport {
     let mut turns = Vec::new();
     let mut current = None;
@@ -415,6 +464,8 @@ pub fn inspect_thread_trajectory_with_live(
                     cache_write_tokens: None,
                     live_input: None,
                     live_output_tail: None,
+                    cache: None,
+                    cost: None,
                 });
                 pending_tools
                     .entry(id.clone())
@@ -488,6 +539,8 @@ pub fn inspect_thread_trajectory_with_live(
                         cache_write_tokens: None,
                         live_input: None,
                         live_output_tail: None,
+                        cache: None,
+                        cost: None,
                     };
                     apply_timing(
                         &mut span,
@@ -560,6 +613,8 @@ pub fn inspect_thread_trajectory_with_live(
                 cache_write_tokens: None,
                 live_input: Some(live.input.clone()),
                 live_output_tail: Some(live.output_tail.clone()),
+                cache: None,
+                cost: None,
             };
             if let Some(span_index) = existing {
                 turns[turn_index].spans[span_index] = live_span;
@@ -569,7 +624,8 @@ pub fn inspect_thread_trajectory_with_live(
         }
     }
 
-    let turns: Vec<_> = turns.into_iter().map(finalize_turn).collect();
+    let mut turns: Vec<_> = turns.into_iter().map(finalize_turn).collect();
+    let cache = cache::derive(&mut turns, models);
     let spans = turns
         .iter()
         .flat_map(|turn| turn.spans.iter())
@@ -626,6 +682,7 @@ pub fn inspect_thread_trajectory_with_live(
         span_work_ms,
         concurrent_work_ms,
         has_unavailable: unmatched_result || measured < total,
+        cache,
     }
 }
 
@@ -688,6 +745,8 @@ fn flush_pending_usage(
         cache_write_tokens: Some(pending.cache_write_tokens),
         live_input: None,
         live_output_tail: None,
+        cache: Some(RequestCache::seed(pending.prefix_key)),
+        cost: None,
     };
     apply_timing(
         &mut span,
@@ -803,6 +862,7 @@ fn finalize_turn(mut turn: MutableTurn) -> TrajectoryTurn {
         concurrent_work_ms,
         model_tracks,
         tool_tracks,
+        cache: None,
     }
 }
 
@@ -933,6 +993,7 @@ pub fn format_thread_trajectory_report(report: &ThreadTrajectoryReport) -> Vec<S
             format_optional_duration(report.concurrent_work_ms)
         ),
     ];
+    lines.extend(format_cache_summary(&report.cache));
 
     if report.bottlenecks.is_empty() {
         lines.push("Bottlenecks: none measured".to_string());
@@ -979,12 +1040,13 @@ pub fn format_thread_trajectory_report(report: &ThreadTrajectoryReport) -> Vec<S
             lines.push("  Model requests".to_string());
             for (index, request) in requests.iter().enumerate() {
                 lines.push(format!(
-                    "    {}. {} · duration {} · TTFT {} · {}",
+                    "    {}. {} · duration {} · TTFT {} · {}{}",
                     index + 1,
                     request.detail,
                     format_optional_duration(request.duration_ms),
                     format_optional_duration(request.ttft_ms),
                     timing_quality_label(request.timing),
+                    format_request_cache(request),
                 ));
             }
         }
@@ -1030,6 +1092,95 @@ pub fn format_thread_trajectory_report(report: &ThreadTrajectoryReport) -> Vec<S
         );
     }
     lines
+}
+
+fn format_cache_summary(cache: &CacheSummary) -> Vec<String> {
+    let totals = &cache.totals;
+    if totals.requests == 0 {
+        return Vec::new();
+    }
+    let hit = totals.hit_ratio.map_or_else(
+        || "no cache data".to_string(),
+        |ratio| format!("{} hit", format_percent(ratio)),
+    );
+    let mut lines = vec![format!(
+        "Cache: {hit} ({}/{} requests report it) · read {} · write {} · uncached {}",
+        totals.reported_requests,
+        totals.requests,
+        totals.cache_read_tokens,
+        totals.cache_write_tokens,
+        totals.uncached_tokens,
+    )];
+    let flagged: Vec<String> = totals
+        .flag_counts
+        .iter()
+        .map(|(flag, count)| format!("{} {count}", cache_flag_label(*flag)))
+        .collect();
+    if !flagged.is_empty() {
+        lines.push(format!("Cache flags: {}", flagged.join(" · ")));
+    }
+    if totals.unpriced_requests < totals.requests {
+        let mut cost = format!(
+            "Est. list cost: ${:.4} · billed ${:.4} · cache saved ${:.4}",
+            totals.cost_usd, totals.billed_usd, totals.cache_savings_usd
+        );
+        if totals.shortfall_usd > 0.0 {
+            let _ = write!(cost, " · lost to misses ${:.4}", totals.shortfall_usd);
+        }
+        if totals.unpriced_requests > 0 {
+            let _ = write!(cost, " · {} unpriced", totals.unpriced_requests);
+        }
+        lines.push(cost);
+    }
+    lines
+}
+
+fn format_request_cache(span: &TrajectorySpan) -> String {
+    let Some(cache) = &span.cache else {
+        return String::new();
+    };
+    let mut text = match cache.hit_ratio {
+        Some(ratio) => format!(" · cache {} hit", format_percent(ratio)),
+        None if cache.data == CacheData::NotReported => " · cache unknown".to_string(),
+        None => String::new(),
+    };
+    for flag in &cache.flags {
+        if *flag == CacheFlag::NoCacheData {
+            continue;
+        }
+        text.push_str(" · ");
+        text.push_str(cache_flag_label(*flag));
+        if !cache.causes.is_empty() {
+            let causes: Vec<_> = cache.causes.iter().map(|c| cache_cause_label(*c)).collect();
+            let _ = write!(text, " ({})", causes.join(", "));
+        }
+    }
+    text
+}
+
+fn format_percent(ratio: f64) -> String {
+    format!("{:.0}%", ratio * 100.0)
+}
+
+fn cache_flag_label(flag: CacheFlag) -> &'static str {
+    match flag {
+        CacheFlag::NoCacheData => "no cache data",
+        CacheFlag::ColdStart => "cold start",
+        CacheFlag::CacheLost => "cache lost",
+        CacheFlag::MissAfterIdle => "miss after idle",
+        CacheFlag::WriteSpike => "write spike",
+    }
+}
+
+fn cache_cause_label(cause: CacheCause) -> &'static str {
+    match cause {
+        CacheCause::FirstRequest => "first request",
+        CacheCause::ModelSwitch => "model switch",
+        CacheCause::PrefixChanged => "prompt prefix changed",
+        CacheCause::TtlExpired => "TTL expired",
+        CacheCause::TtlUnknown => "TTL or cache age unknown",
+        CacheCause::Unknown => "cause not recorded",
+    }
 }
 
 fn format_aggregate(label: &str, values: impl Iterator<Item = Option<u64>>) -> String {
@@ -1095,6 +1246,33 @@ mod tests {
 
     use super::*;
 
+    fn test_models(provider: Option<&str>, model: Option<&str>) -> TrajectoryModelInfo {
+        let Some(provider) = provider else {
+            return TrajectoryModelInfo::default();
+        };
+        let priced = matches!(provider, "anthropic" | "claude-cli" | "openai");
+        TrajectoryModelInfo {
+            cache: crate::providers::cache::cache_profile(provider, model.unwrap_or(""), None),
+            pricing: priced.then_some(crate::models::ModelPricing {
+                input: 3.0,
+                output: 15.0,
+                cache_read: 0.3,
+                cache_write: 3.75,
+            }),
+            subscription: provider == "claude-cli",
+            context_limit: Some(200_000),
+        }
+    }
+
+    fn inspect(events: &[ThreadEvent]) -> ThreadTrajectoryReport {
+        inspect_thread_trajectory_with_models(
+            events,
+            &[],
+            Utc.with_ymd_and_hms(2026, 1, 1, 12, 0, 0).unwrap(),
+            &test_models,
+        )
+    }
+
     fn user(ts: &str) -> ThreadEvent {
         ThreadEvent::Message {
             role: "user".to_string(),
@@ -1124,6 +1302,7 @@ mod tests {
             ttft_ms: Some(20),
             started_at: started_at.map(str::to_string),
             completed_at: completed_at.map(str::to_string),
+            prefix_key: None,
             ts: completed_at.unwrap_or("2026-01-01T00:00:01Z").to_string(),
         }
     }
@@ -1164,10 +1343,11 @@ mod tests {
             ),
         ];
 
-        let report = inspect_thread_trajectory_with_live(
+        let report = inspect_thread_trajectory_with_models(
             &events,
             &[],
             Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 4).unwrap(),
+            &test_models,
         );
         let turn = &report.turns[0];
         assert_eq!(turn.timing, TurnTimingQuality::Exact);
@@ -1194,7 +1374,7 @@ mod tests {
                 ts: "2026-01-01T10:00:02.000Z".to_string(),
             },
         ];
-        let report = inspect_thread_trajectory(&events);
+        let report = inspect(&events);
         let span = &report.turns[0].spans[1];
         assert_eq!(span.duration_ms, Some(700));
         assert_eq!(span.wall_ms, Some(1_000));
@@ -1216,7 +1396,7 @@ mod tests {
                 ts: "2025-01-01T10:00:09Z".to_string(),
             },
         ];
-        let report = inspect_thread_trajectory(&events);
+        let report = inspect(&events);
         assert_eq!(report.turns[0].timing, TurnTimingQuality::Legacy);
         assert_eq!(report.turns[0].active_wall_ms, None);
         assert_eq!(report.bottlenecks[0].duration_ms, 8_000);
@@ -1238,6 +1418,7 @@ mod tests {
                 ttft_ms: None,
                 started_at: None,
                 completed_at: None,
+                prefix_key: None,
                 ts: "2026-01-01T10:00:00.100Z".to_string(),
             },
             ThreadEvent::Usage {
@@ -1251,10 +1432,11 @@ mod tests {
                 ttft_ms: Some(4_417),
                 started_at: Some("2026-01-01T10:00:00.100Z".to_string()),
                 completed_at: Some("2026-01-01T10:00:05.266Z".to_string()),
+                prefix_key: None,
                 ts: "2026-01-01T10:00:05.266Z".to_string(),
             },
         ];
-        let report = inspect_thread_trajectory(&events);
+        let report = inspect(&events);
         let requests: Vec<_> = report.turns[0]
             .spans
             .iter()
@@ -1292,7 +1474,7 @@ mod tests {
             },
             ThreadEvent::tool_result("orphan", json!({}), true),
         ];
-        let report = inspect_thread_trajectory(&events);
+        let report = inspect(&events);
         let tools: Vec<_> = report.turns[0]
             .spans
             .iter()
@@ -1317,10 +1499,11 @@ mod tests {
             output_tail: "checking".to_string(),
             started_at: "2026-01-01T10:00:01.000Z".to_string(),
         }];
-        let report = inspect_thread_trajectory_with_live(
+        let report = inspect_thread_trajectory_with_models(
             &events,
             &live,
             Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 3).unwrap(),
+            &test_models,
         );
         let span = &report.turns[0].spans[1];
         assert_eq!(span.status, TrajectoryStatus::Running);
@@ -1337,7 +1520,7 @@ mod tests {
             ThreadEvent::tool_use("a", "read", json!({})),
             ThreadEvent::tool_result("a", json!({}), true),
         ];
-        let report = inspect_thread_trajectory(&events);
+        let report = inspect(&events);
         let lines = format_thread_trajectory_report(&report);
         assert!(
             lines

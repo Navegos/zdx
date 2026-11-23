@@ -135,6 +135,9 @@ fn test_threads_inspect_reports_request_and_tool_timings() {
         .stdout(predicate::str::contains(
             "Tool work (sum, not wall time): 70ms",
         ))
+        .stdout(predicate::str::contains(
+            "cache 0% hit · cold start (first request)",
+        ))
         .stdout(predicate::str::contains("Unavailable timings").not());
 }
 
@@ -168,6 +171,13 @@ fn test_threads_inspect_json_exposes_shared_trajectory() {
     assert_eq!(json["trajectory"]["span_work_ms"], 3_000);
     assert_eq!(json["trajectory"]["concurrent_work_ms"], 1_000);
     assert_eq!(json["trajectory"]["bottlenecks"][0]["duration_ms"], 1_800);
+    assert_eq!(json["trajectory"]["cache"]["requests"], 0);
+    assert!(
+        json["trajectory"]["cache"]["models"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let rendered = String::from_utf8(output.stdout).unwrap();
     assert!(!rendered.contains("private runtime context"));
 }

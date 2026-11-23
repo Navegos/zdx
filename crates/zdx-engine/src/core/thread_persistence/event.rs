@@ -247,6 +247,12 @@ pub enum ThreadEvent {
         started_at: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<String>,
+        /// Fingerprint of the request's system prompt, tool definitions, and
+        /// thinking level (see `AgentEvent::UsageUpdate`). A change between
+        /// two requests means the provider cache prefix changed. `None` on
+        /// older transcripts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_key: Option<String>,
         ts: String,
     },
 
@@ -495,8 +501,19 @@ impl ThreadEvent {
             ttft_ms,
             started_at,
             completed_at,
+            prefix_key: None,
             ts: chrono_timestamp(),
         }
+    }
+
+    /// Sets the request prefix fingerprint of a usage event (see
+    /// [`ThreadEvent::Usage`]'s `prefix_key`). Other events are unchanged.
+    #[must_use]
+    pub fn with_prefix_key(mut self, key: Option<String>) -> Self {
+        if let Self::Usage { prefix_key, .. } = &mut self {
+            *prefix_key = key;
+        }
+        self
     }
 
     /// Converts an `AgentEvent` to a `ThreadEvent` if applicable.

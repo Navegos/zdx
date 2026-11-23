@@ -63,6 +63,9 @@ pub(crate) struct UsagePersistor {
     /// `None` until the first attributed usage arrives.
     current_model: Option<String>,
     current_provider: Option<String>,
+    /// Request prefix fingerprint of the buffered `pending` usage, kept with
+    /// it so a flush never attaches the next request's key.
+    pending_prefix_key: Option<String>,
     /// Index into `messages` already flushed to disk for this run.
     /// Combined with the run-entry `prior_message_count` cursor (carried on
     /// every `TurnCheckpoint`/`TurnFinished`), this makes flushes idempotent
@@ -96,6 +99,7 @@ impl UsagePersistor {
                 ttft_ms,
                 started_at,
                 completed_at,
+                prefix_key,
             } => {
                 self.current_model = (!model.is_empty()).then(|| model.clone());
                 self.current_provider = (!provider.is_empty()).then(|| provider.clone());
@@ -111,37 +115,55 @@ impl UsagePersistor {
                         *cache_read_input_tokens,
                         *cache_creation_input_tokens,
                     ));
+                    self.pending_prefix_key.clone_from(prefix_key);
                 }
 
                 if *output_tokens > 0 {
                     if let Some(mut usage) = self.pending.take() {
                         usage.output += *output_tokens;
-                        events.push(self.usage_event(
+                        let key = self
+                            .pending_prefix_key
+                            .take()
+                            .or_else(|| prefix_key.clone());
+                        events.push(
+                            self.usage_event(
+                                usage,
+                                *duration_ms,
+                                *ttft_ms,
+                                started_at.clone(),
+                                completed_at.clone(),
+                            )
+                            .with_prefix_key(key),
+                        );
+                    } else {
+                        events.push(
+                            self.usage_event(
+                                Usage::new(0, *output_tokens, 0, 0),
+                                *duration_ms,
+                                *ttft_ms,
+                                started_at.clone(),
+                                completed_at.clone(),
+                            )
+                            .with_prefix_key(prefix_key.clone()),
+                        );
+                    }
+                } else if duration_ms.is_some() || (started_at.is_some() && completed_at.is_some())
+                {
+                    let usage = self.pending.take().unwrap_or_default();
+                    let key = self
+                        .pending_prefix_key
+                        .take()
+                        .or_else(|| prefix_key.clone());
+                    events.push(
+                        self.usage_event(
                             usage,
                             *duration_ms,
                             *ttft_ms,
                             started_at.clone(),
                             completed_at.clone(),
-                        ));
-                    } else {
-                        events.push(self.usage_event(
-                            Usage::new(0, *output_tokens, 0, 0),
-                            *duration_ms,
-                            *ttft_ms,
-                            started_at.clone(),
-                            completed_at.clone(),
-                        ));
-                    }
-                } else if duration_ms.is_some() || (started_at.is_some() && completed_at.is_some())
-                {
-                    let usage = self.pending.take().unwrap_or_default();
-                    events.push(self.usage_event(
-                        usage,
-                        *duration_ms,
-                        *ttft_ms,
-                        started_at.clone(),
-                        completed_at.clone(),
-                    ));
+                        )
+                        .with_prefix_key(key),
+                    );
                 }
             }
             AgentEvent::ToolCompleted {
@@ -234,10 +256,14 @@ impl UsagePersistor {
     }
 
     fn flush_pending(&mut self, events: &mut Vec<ThreadEvent>) {
+        let key = self.pending_prefix_key.take();
         if let Some(usage) = self.pending.take()
             && usage.total() > 0
         {
-            events.push(self.usage_event(usage, None, None, None, None));
+            events.push(
+                self.usage_event(usage, None, None, None, None)
+                    .with_prefix_key(key),
+            );
         }
     }
 
@@ -266,5 +292,60 @@ impl UsagePersistor {
         let mut events = Vec::new();
         self.flush_pending(&mut events);
         events
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::events::AgentEvent;
+
+    fn update(input: u64, output: u64, terminal: bool, key: Option<&str>) -> AgentEvent {
+        AgentEvent::UsageUpdate {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+            model: "model-a".to_string(),
+            provider: "provider-a".to_string(),
+            duration_ms: terminal.then_some(10),
+            ttft_ms: None,
+            started_at: None,
+            completed_at: None,
+            prefix_key: key.map(str::to_string),
+        }
+    }
+
+    fn keys(events: &[ThreadEvent]) -> Vec<Option<String>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::Usage { prefix_key, .. } => Some(prefix_key.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_keeps_the_prefix_key_of_its_own_request() {
+        let mut persistor = UsagePersistor::new();
+        // Request 1 buffers input under key-a; request 2's input flushes it.
+        assert!(
+            persistor
+                .handle_event(&update(100, 0, false, Some("key-a")))
+                .is_empty()
+        );
+        let flushed = persistor.handle_event(&update(200, 0, false, Some("key-b")));
+        assert_eq!(keys(&flushed), vec![Some("key-a".to_string())]);
+        let terminal = persistor.handle_event(&update(0, 5, true, Some("key-b")));
+        assert_eq!(keys(&terminal), vec![Some("key-b".to_string())]);
+    }
+
+    #[test]
+    fn usage_without_a_key_stays_unkeyed() {
+        let mut persistor = UsagePersistor::new();
+        persistor.handle_event(&update(100, 0, false, None));
+        let terminal = persistor.handle_event(&update(0, 5, true, None));
+        assert_eq!(keys(&terminal), vec![None]);
     }
 }
