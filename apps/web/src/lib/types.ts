@@ -622,9 +622,24 @@ export interface MonitorUsageRow {
   estimated: boolean;
 }
 
-export interface MonitorDailyUsage {
-  day: number;
+/** Request and token counts of some usage (`zdx_engine::core::usage_stats::UsageCounts`). */
+export interface PeriodCounts {
+  requests: number;
   tokens: number;
+  /** Tokens without cache reads: input, output, and cache writes. */
+  uncached_tokens: number;
+}
+
+export interface DailyProviderUsage extends PeriodCounts {
+  provider: string;
+}
+
+/** One UTC day; a bounded window has every day, idle days at zero. */
+export interface MonitorDailyUsage extends PeriodCounts {
+  /** UTC day number (days since the Unix epoch). */
+  day: number;
+  /** Sorted by provider id; empty on an idle day. */
+  by_provider: DailyProviderUsage[];
 }
 
 /** Token counts of one usage group. */
@@ -670,6 +685,8 @@ export interface UsageResponse {
   by_provider: MonitorUsageRow[];
   by_model: MonitorUsageRow[];
   daily: MonitorDailyUsage[];
+  /** The same number of days just before the window. */
+  previous: PeriodCounts | null;
   /** Sorted by tokens, descending. */
   by_project: ProjectUsage[];
   /** Sorted by tokens, descending. */

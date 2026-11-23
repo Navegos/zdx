@@ -6,6 +6,7 @@
   import { resetClock, resetCountdown } from "$lib/time";
   import { runAges } from "$lib/run";
   import { jobFailed, peakQuota as peakQuotaOf, servicesLabel } from "$lib/monitorSummary";
+  import { providerColor } from "$lib/usageChart";
   import WorkspacesPane from "./WorkspacesPane.svelte";
   import UsagePane from "./UsagePane.svelte";
 
@@ -246,52 +247,64 @@
                 </span>
               {/if}
             </h2>
-            <div class="flex flex-col gap-1.5">
+            <ol class="quotas m-0 flex list-none flex-col divide-y divide-border rounded-md border border-border bg-card p-0">
               {#each data.subscriptions as sub, si (si)}
-                <div class="rounded-md border border-border bg-card px-2.5 py-2">
-                  <div class="flex items-baseline gap-2">
-                    <span class="font-mono text-xs font-medium">{sub.name}</span>
+                <li class="px-3 py-2.5">
+                  <div class="flex min-w-0 items-center gap-2">
+                    <span
+                      class="inline-block size-[7px] shrink-0 rounded-full"
+                      style="background: {providerColor(sub.provider) ?? 'var(--color-muted-foreground)'}"
+                    ></span>
+                    <span class="truncate text-[0.8125rem] font-semibold">{sub.name}</span>
                     {#if sub.plan}
-                      <span class="font-mono text-xxs text-muted-foreground">{sub.plan}</span>
+                      <span class="min-w-0 truncate text-xs text-muted-foreground">{sub.plan}</span>
                     {/if}
                   </div>
                   {#if sub.error}
-                    <p class="m-0 mt-1 text-xxs text-destructive">{sub.error}</p>
+                    <p class="m-0 mt-1 pl-[15px] text-xs text-destructive">✗ {sub.error}</p>
+                  {:else if sub.windows.length === 0}
+                    <p class="m-0 mt-1 pl-[15px] text-xs text-muted-foreground">No quota windows reported.</p>
                   {/if}
                   <!-- Keyed by index: a provider can report several windows with
                        the same label (two `weekly` quotas on different scopes),
                        so the label is not unique and would abort the render. -->
                   {#each sub.windows as w, wi (wi)}
                     {@const reset = w.resets_at ? new Date(w.resets_at) : null}
-                    <div class="mt-1.5">
-                      <div class="flex items-baseline justify-between font-mono text-xxs">
-                        <span class="text-muted-foreground">{w.label}</span>
-                        <span class="tabular-nums">{w.used_percent.toFixed(0)}%</span>
-                      </div>
-                      <div class="mt-0.5 h-1 overflow-hidden rounded-full bg-muted">
-                        <div
-                          class="h-full rounded-full"
-                          class:bg-success={w.used_percent < 70}
-                          class:bg-warning={w.used_percent >= 70 && w.used_percent < 90}
-                          class:bg-destructive={w.used_percent >= 90}
-                          style="width: {w.used_percent}%"
-                        ></div>
-                      </div>
-                      {#if reset && !Number.isNaN(reset.getTime())}
-                        <div
-                          class="mt-0.5 flex items-baseline justify-between gap-2 font-mono text-xxs text-muted-foreground"
-                        >
-                          <span class="tabular-nums">{resetCountdown(reset, now)}</span>
-                          <time class="tabular-nums" datetime={w.resets_at}
-                            >{resetClock(reset, now)}</time
-                          >
-                        </div>
-                      {/if}
+                    {@const used = w.used_percent}
+                    <div class="quota-row">
+                      <span class="q-label truncate text-xs">{w.label}</span>
+                      <span class="q-bar h-1.5 overflow-hidden rounded-full bg-muted">
+                        <span
+                          class="block h-full rounded-full"
+                          class:bg-success={used < 70}
+                          class:bg-warning={used >= 70 && used < 90}
+                          class:bg-destructive={used >= 90}
+                          style="width: {Math.min(100, used)}%"
+                        ></span>
+                      </span>
+                      <span
+                        class="q-pct text-right font-mono text-xs tabular-nums"
+                        class:text-warning={used >= 70 && used < 90}
+                        class:text-destructive={used >= 90}>{used > 0 && used < 1 ? "<1" : used.toFixed(0)}%</span
+                      >
+                      <span class="q-meta text-xxs text-muted-foreground">
+                        {#if w.scope}
+                          <span class="q-scope" title={w.scope}>{w.scope}</span>
+                        {/if}
+                        <span class="q-reset truncate tabular-nums">
+                          {#if reset && !Number.isNaN(reset.getTime())}
+                            {resetCountdown(reset, now)} ·
+                            <time datetime={w.resets_at}>{resetClock(reset, now)}</time>
+                          {:else}
+                            reset time unknown
+                          {/if}
+                        </span>
+                      </span>
                     </div>
                   {/each}
-                </div>
+                </li>
               {/each}
-            </div>
+            </ol>
           </section>
         {/if}
 
@@ -391,5 +404,74 @@
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--color-muted-foreground);
+  }
+
+  .quotas {
+    container-type: inline-size;
+  }
+
+  /* Phone: label, bar, and percent on one line; scope and reset share the full
+     line under them, and a long scope wraps instead of being cut. The label
+     column is wide enough for `premium` and `weekly`. */
+  .quota-row {
+    display: grid;
+    grid-template-columns: 4.25rem minmax(0, 1fr) 2.5rem;
+    grid-template-areas:
+      "label bar pct"
+      "meta meta meta";
+    column-gap: 0.5rem;
+    align-items: center;
+    margin-top: 0.375rem;
+    padding-left: 15px;
+  }
+
+  .q-label {
+    grid-area: label;
+  }
+
+  .q-bar {
+    grid-area: bar;
+  }
+
+  .q-pct {
+    grid-area: pct;
+  }
+
+  .q-meta {
+    grid-area: meta;
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 0.625rem;
+    min-width: 0;
+  }
+
+  .q-scope {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  /* Wide: one table line per window, like the monitor. */
+  @container (min-width: 34rem) {
+    .quota-row {
+      grid-template-columns: 4.25rem 7rem minmax(0, 14rem) 2.5rem minmax(0, 1fr);
+      grid-template-areas: "label scope bar pct reset";
+      margin-top: 0.25rem;
+    }
+
+    .q-meta {
+      display: contents;
+    }
+
+    .q-scope {
+      grid-area: scope;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .q-reset {
+      grid-area: reset;
+      padding-left: 0.5rem;
+    }
   }
 </style>

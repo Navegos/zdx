@@ -53,6 +53,20 @@
   --color-link: light-dark(#286bbd, #6ca0e0);
   --color-brand: #f34e3f;
 
+  /* Providers in usage charts. Dark values match the monitor's ANSI colours. */
+  --color-provider-anthropic: light-dark(#b4643c, #d7875f);
+  --color-provider-openai: light-dark(#1e8f6e, #5fd7af);
+  --color-provider-gemini: light-dark(#9a4cc4, #d787ff);
+  --color-provider-copilot: light-dark(#2f78c4, #5fafff);
+  --color-provider-grok: light-dark(#6b6f6b, #c6c6c6);
+  --color-provider-muse: light-dark(#8a8a1f, #d7d787);
+  --color-provider-spare-1: light-dark(#7a7a2e, #afaf5f);
+  --color-provider-spare-2: light-dark(#3f6f9f, #87afd7);
+  --color-provider-spare-3: light-dark(#c45f5f, #ff8787);
+  --color-provider-spare-4: light-dark(#3f7f7f, #87afaf);
+  --color-provider-spare-5: light-dark(#9a6a3a, #d7af87);
+  --color-provider-other: light-dark(#8a8a8a, #808080);
+
   /* Diffs */
   --color-diff-add-bg: light-dark(#e9f5ed, #183323);
   --color-diff-add-fg: light-dark(#2f8052, #4ba86e);

@@ -1650,28 +1650,49 @@ export const demoMonitor: MonitorResponse = {
     server_enabled: true,
     server_port: 4141,
   },
-  subscriptions: [
-    {
-      provider: "anthropic",
-      name: "Claude Max",
-      plan: "max-20x",
-      error: null,
-      windows: [
-        {
-          label: "5h",
-          used_percent: 34,
-          resets_at: new Date(Date.now() + 2 * 3_600_000 + 14 * 60_000).toISOString(),
-          scope: "session",
-        },
-        {
-          label: "7d",
-          used_percent: 78,
-          resets_at: new Date(Date.now() + 3 * 86_400_000 + 5 * 3_600_000).toISOString(),
-          scope: "weekly",
-        },
-      ],
-    },
-  ],
+  subscriptions: (() => {
+    const at = (ms: number) => new Date(Date.now() + ms).toISOString();
+    const h = 3_600_000;
+    const win = (label: string, used_percent: number, reset: number | null, scope: string | null) => ({
+      label,
+      used_percent,
+      resets_at: reset === null ? null : at(reset),
+      scope,
+    });
+    // Same shape as live quotas: two `weekly` windows on different scopes, a
+    // window without a reset time, a long label, and an account error.
+    return [
+      {
+        provider: "claude-cli",
+        name: "Claude",
+        plan: "claude_max_20x",
+        error: null,
+        windows: [win("5h", 34, 2.2 * h, null), win("weekly", 78, 52 * h, null), win("weekly", 12, 52 * h, "Fable")],
+      },
+      {
+        provider: "claude-cli",
+        name: "Claude @work",
+        plan: "claude_max_5x",
+        error: null,
+        windows: [win("5h", 0, null, null), win("weekly", 93, 62 * h, null)],
+      },
+      {
+        provider: "google-antigravity",
+        name: "Antigravity",
+        plan: null,
+        error: null,
+        windows: [win("weekly", 3.4, 114 * h, "Gemini Models"), win("weekly", 0, 167 * h, "Gemini 4 Argon")],
+      },
+      {
+        provider: "github-copilot",
+        name: "Copilot",
+        plan: "individual",
+        error: null,
+        windows: [win("premium", 3.7, 176 * h, "56 of 1500")],
+      },
+      { provider: "grok-build", name: "Grok", plan: null, error: "expired · re-login in zdx", windows: [] },
+    ];
+  })(),
   subscriptions_status: "ready",
   subscriptions_age: "12s",
 };
@@ -1747,6 +1768,17 @@ export const demoWorkspaces: WorkspacesResponse = {
   ],
 };
 
+/** Provider shares of one demo day, sorted by provider id like the server. */
+function demoProviderShares(i: number): [string, number][] {
+  const codex = 0.15 + 0.1 * Math.abs(Math.cos(i));
+  const gemini = i % 2 === 0 ? 0.06 : 0;
+  return [
+    ["claude-cli", 1 - codex - gemini] as [string, number],
+    ["gemini", gemini] as [string, number],
+    ["openai-codex", codex] as [string, number],
+  ].filter(([, part]) => part > 0);
+}
+
 /** Usage fixture: the window scales the same shape so 7d and 30d differ. */
 export function demoUsage(days: number): UsageResponse {
   const k = days / 7;
@@ -1801,10 +1833,30 @@ export function demoUsage(days: number): UsageResponse {
     threads_scanned: 14_800,
     by_provider: [],
     by_model: [],
-    daily: Array.from({ length: days }, (_, i) => ({
-      day: today - days + 1 + i,
-      tokens: Math.round((total.tokens / days) * (0.6 + 0.8 * Math.abs(Math.sin(i * 1.7)))),
-    })),
+    daily: Array.from({ length: days }, (_, i) => {
+      const day = today - days + 1 + i;
+      // One idle day per week shows how the chart draws a gap.
+      if (i % 7 === 3) return { day, requests: 0, tokens: 0, uncached_tokens: 0, by_provider: [] };
+      const tokens = Math.round((total.tokens / days) * (0.6 + 0.8 * Math.abs(Math.sin(i * 1.7))));
+      const by_provider = demoProviderShares(i).map(([provider, part]) => ({
+        provider,
+        requests: Math.round((tokens * part) / 180_000),
+        tokens: Math.round(tokens * part),
+        uncached_tokens: Math.round(tokens * part * 0.08),
+      }));
+      return {
+        day,
+        requests: by_provider.reduce((sum, p) => sum + p.requests, 0),
+        tokens: by_provider.reduce((sum, p) => sum + p.tokens, 0),
+        uncached_tokens: by_provider.reduce((sum, p) => sum + p.uncached_tokens, 0),
+        by_provider,
+      };
+    }),
+    previous: {
+      requests: Math.round(total.requests * 1.3),
+      tokens: Math.round(total.tokens * 1.3),
+      uncached_tokens: Math.round(total.tokens * 1.3 * 0.08),
+    },
     by_project,
     by_run,
     unindexed_threads: 0,
