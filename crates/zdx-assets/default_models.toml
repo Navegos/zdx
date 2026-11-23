@@ -278,7 +278,7 @@ output_limit = 128000
 id = "gpt-6.2-astra"
 provider = "openai-codex"
 display_name = "GPT-6.2 Astra"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -295,7 +295,7 @@ output_limit = 128000
 id = "gpt-6.2-sol"
 provider = "openai-codex"
 display_name = "GPT-6.2 Sol"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -312,7 +312,7 @@ output_limit = 128000
 id = "gpt-6-astra"
 provider = "openai-codex"
 display_name = "GPT-6 Astra"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -329,7 +329,7 @@ output_limit = 128000
 id = "gpt-6.1-sol"
 provider = "openai-codex"
 display_name = "GPT-6.1 Sol"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -346,7 +346,7 @@ output_limit = 128000
 id = "gpt-6.1-terra"
 provider = "openai-codex"
 display_name = "GPT-6.1 Terra"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -363,7 +363,7 @@ output_limit = 128000
 id = "gpt-6-luna"
 provider = "openai-codex"
 display_name = "GPT-6 Luna"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0
@@ -380,7 +380,7 @@ output_limit = 128000
 id = "gpt-5.6-terra"
 provider = "openai-codex"
 display_name = "GPT-5.6 Terra"
-context_limit = 1050000
+context_limit = 872000
 
 [model.pricing]
 input = 0.0

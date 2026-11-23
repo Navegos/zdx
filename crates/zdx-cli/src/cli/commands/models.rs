@@ -1310,6 +1310,22 @@ mod tests {
         assert!(written.contains("model_overrides.toml"), "{written}");
     }
 
+    /// Codex records have bare ids; the pinned Codex context cap must win
+    /// over the public API value the updater copies from the `openai` entry.
+    #[test]
+    fn codex_context_limit_override_applies_to_bare_codex_ids() {
+        let mut records = vec![ModelRecord {
+            id: "gpt-6.2-sol".to_string(),
+            provider: "openai-codex".to_string(),
+            display_name: "Model A".to_string(),
+            context_limit: 1_050_000,
+            pricing: ModelPricingRecord::default(),
+            capabilities: ModelCapabilitiesRecord::default(),
+        }];
+        apply_overrides(&mut records);
+        assert_eq!(records[0].context_limit, 872_000);
+    }
+
     #[test]
     fn test_create_default_candidate_preserves_full_id() {
         let candidate = create_default_candidate(
