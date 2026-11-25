@@ -621,7 +621,10 @@ func (s *Server) prompt(raw json.RawMessage) (func() (any, *rpcError), *rpcError
 	if sess == nil {
 		return nil, errorf(codeInvalidParams, "unknown session %q", params.SessionID)
 	}
-	text := promptText(params.Prompt, s.log)
+	text, rerr := promptText(params.Prompt, s.log)
+	if rerr != nil {
+		return nil, rerr
+	}
 	if strings.TrimSpace(text) == "" {
 		return nil, errorf(codeInvalidParams, "the prompt has no text")
 	}
@@ -775,8 +778,13 @@ func containsID(ids []uint64, id uint64) bool {
 // range, Zed's @-file mention) is sent as its path instead, like a
 // resource_link: its tools read the saved file, so the editor's copy (its
 // buffer, or an outline of a large file) is left out.
-func promptText(blocks []contentBlock, logger *log.Logger) string {
+//
+// The attached text of one prompt is at most maxContextBytes; a larger
+// prompt is refused here, before anything is sent, so the session stays as
+// it was.
+func promptText(blocks []contentBlock, logger *log.Logger) (string, *rpcError) {
 	var b strings.Builder
+	total, largest, largestRef := 0, 0, ""
 	for _, block := range blocks {
 		switch block.Type {
 		case "text":
@@ -791,9 +799,70 @@ func promptText(blocks []contentBlock, logger *log.Logger) string {
 				b.WriteString(mention(block.Resource.URI, ""))
 				continue
 			}
-			fmt.Fprintf(&b, "\n<context ref=%q>\n%s\n</context>\n", mentionTarget(block.Resource.URI), *block.Resource.Text)
+			ref, text := mentionTarget(block.Resource.URI), *block.Resource.Text
+			total += len(text)
+			if len(text) > largest {
+				largest, largestRef = len(text), ref
+			}
+			b.WriteString(contextBlock(ref, text))
 		default:
 			logger.Printf("ignoring a %s prompt block: not supported", block.Type)
+		}
+	}
+	if total > maxContextBytes {
+		return "", errorf(codeInvalidParams,
+			"the attached editor context is %s, more than the %s a prompt may attach (the largest part, %s, is %s); nothing was sent. Attach a smaller selection or diff, or mention whole files, which ZDX reads from disk with its tools",
+			byteSize(total), byteSize(maxContextBytes), largestRef, byteSize(largest))
+	}
+	return b.String(), nil
+}
+
+// maxContextBytes bounds the editor text one prompt attaches (selections,
+// terminal output, branch diffs, and the other embedded resources), in
+// bytes. 128 KiB is about 32 to 45 thousand tokens: room for a real
+// selection or feature-branch diff in a 128k-token window. The thread
+// keeps the text, so every later request of the session sends it again.
+const maxContextBytes = 128 << 10
+
+func byteSize(n int) string {
+	if n < 1<<10 {
+		return fmt.Sprintf("%d bytes", n)
+	}
+	return fmt.Sprintf("%.1f KiB (%d bytes)", float64(n)/(1<<10), n)
+}
+
+// contextBlock frames one attachment. Its tag is `context`, or
+// `context-1`, `context-2`, … when the text holds the tag already, so the
+// text can never close or open its own block; the ref is escaped, so it
+// cannot end the opening tag. The text itself stays byte for byte. This
+// framing only keeps the block's bounds clear: it does not make the text
+// any less able to carry instructions.
+func contextBlock(ref, text string) string {
+	tag := "context"
+	for n := 1; strings.Contains(text, "<"+tag) || strings.Contains(text, "</"+tag); n++ {
+		tag = fmt.Sprintf("context-%d", n)
+	}
+	return "\n<" + tag + " ref=\"" + attrValue(ref) + "\">\n" + text + "\n</" + tag + ">\n"
+}
+
+// attrValue escapes a ref for a double-quoted attribute: `&`, `<`, `>`,
+// `"`, and control characters become character references.
+func attrValue(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '&':
+			b.WriteString("&amp;")
+		case r == '<':
+			b.WriteString("&lt;")
+		case r == '>':
+			b.WriteString("&gt;")
+		case r == '"':
+			b.WriteString("&quot;")
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, "&#x%X;", r)
+		default:
+			b.WriteRune(r)
 		}
 	}
 	return b.String()
