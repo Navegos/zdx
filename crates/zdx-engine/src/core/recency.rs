@@ -6,7 +6,7 @@
 //!
 //! The half-life and floor below are unvalidated product parameters, tuned for
 //! conversation retrieval where recent work is usually the subject. They apply
-//! uniformly to threads, notes, and calendar today, even though an evergreen
+//! uniformly to threads and notes today, even though an evergreen
 //! note's mtime means something different from a thread's. Revisit them with
 //! ranking evidence rather than intuition.
 

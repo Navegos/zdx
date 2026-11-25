@@ -44,7 +44,7 @@ stream_idle_timeout_secs = 300
 
 # Memory system configuration
 # Root directory for memory storage.
-# ZDX derives NotePlan-style `Notes/`, `Calendar/`, and `Notes/MEMORY.md` paths under this root.
+# ZDX derives the `Notes/` and `Notes/MEMORY.md` paths under this root.
 # Use an absolute path or `~/...`.
 [memory]
 # root = "~/Notes"  # default: $ZDX_HOME/memory
@@ -57,7 +57,7 @@ stream_idle_timeout_secs = 300
 # [memory.embeddings]
 # provider = "openai"                # provider id (resolves API key env + endpoint)
 # model = "text-embedding-3-small"
-# sources = ["note", "calendar"]     # allowlist: thread, note, calendar
+# sources = ["note"]                 # allowlist: thread, note
 # usd_per_million_tokens = 0.02      # pricing source for cost estimates
 # max_run_tokens = 2000000           # hard per-run token budget
 # base_url = "https://api.openai.com/v1"  # optional endpoint override

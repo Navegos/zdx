@@ -3,8 +3,7 @@
 //! Acceptance thresholds encoded here (and documented in
 //! `docs/plans/drafts/integrated-memory-index-and-embeddings.md`):
 //! - success@k = 100% on the fixed judged query set (exact names, paths,
-//!   URLs, error strings, commands, broad recall, long-thread, notes,
-//!   calendar);
+//!   URLs, error strings, commands, broad recall, long-thread, notes);
 //! - warm per-query CLI wall time < 5s (coarse regression net; library-level
 //!   search is expected well under 300ms);
 //! - fixture index size < 5 MB for the ~100 KB corpus;
@@ -23,9 +22,7 @@ const MAX_INDEX_BYTES: u64 = 5 * 1024 * 1024;
 
 fn build_corpus(temp_dir: &TempDir) {
     let notes = temp_dir.path().join("memory").join("Notes");
-    let calendar = temp_dir.path().join("memory").join("Calendar");
     fs::create_dir_all(notes.join("People")).unwrap();
-    fs::create_dir_all(&calendar).unwrap();
 
     fs::write(
         notes.join("People").join("Jane Doe.md"),
@@ -58,17 +55,6 @@ fn build_corpus(temp_dir: &TempDir) {
         .unwrap();
     }
     fs::write(notes.join("Big Doc.md"), big).unwrap();
-
-    fs::write(
-        calendar.join("2026-08-01.md"),
-        "# 2026-08-01\n\nEnglish class: IPA pronunciation practice and connected speech.\n",
-    )
-    .unwrap();
-    fs::write(
-        calendar.join("2026-07-15.md"),
-        "# 2026-07-15\n\nDeployed identity backend to the staging server.\n",
-    )
-    .unwrap();
 
     write_thread(
         temp_dir,
@@ -207,13 +193,6 @@ fn judged_queries() -> &'static [(
             "quantum-flamingo deployment key",
             None,
             "long-thread.md",
-            1,
-        ),
-        (
-            "calendar",
-            "IPA pronunciation practice",
-            Some("calendar"),
-            "2026-08-01.md",
             1,
         ),
         (

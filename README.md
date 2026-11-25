@@ -100,7 +100,7 @@ Delegate scoped work to isolated child agents:
 
 ### Memory & threads
 
-- **Native memory** — SQLite-backed lexical search across notes, calendar, and exported past-thread transcripts; hits carry the canonical source path
+- **Native memory** — SQLite-backed lexical search across notes and exported past-thread transcripts; hits carry the canonical source path
 - **Threads** — resume, rename, append, export, search, and tool-call inspection
 
 ### TUI niceties

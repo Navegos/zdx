@@ -15,22 +15,21 @@ Follow the existing note structure you find in memory.
 
 - Memory root: `$ZDX_MEMORY_ROOT`
 - Notes: `$ZDX_MEMORY_ROOT/Notes`
-- Calendar: `$ZDX_MEMORY_ROOT/Calendar`
 - Memory index: `$ZDX_MEMORY_ROOT/Notes/MEMORY.md`
 
 Memory discovery is backed by ZDX's native SQLite index. Prefer memory tools before raw file searches.
 
 - Use `$ZDX_MEMORY_ROOT` directly in tool arguments.
 - Treat `$ZDX_MEMORY_ROOT` as a container directory, not a note location.
-- Do not create `.md` files directly under `$ZDX_MEMORY_ROOT`; use `Notes/` for regular notes and `Calendar/` for period notes.
+- Do not create `.md` files directly under `$ZDX_MEMORY_ROOT`; put notes under `Notes/`.
 - Ignore `@Archive/` and `@Trash/` unless the user asks.
 - Do not guess alternate memory locations; derive from `$ZDX_MEMORY_ROOT`.
 
 ## Default workflow
 
 1. Check the embedded `<memory_index>` block to find likely notes.
-2. Use `Memory_Search` for discovery across exported threads, notes, and calendar files.
-3. Open the hits you care about: `read` the `path` for notes and calendar, `Read_Thread` the `thread_id` for threads.
+2. Use `Memory_Search` for discovery across exported threads and notes.
+3. Open the hits you care about: `read` the `path` for notes, `Read_Thread` the `thread_id` for threads.
 4. Answer directly, or edit the relevant note with `apply_patch`.
 5. When saving memory, write full detail to a note first, then decide whether `MEMORY.md` needs a concise pointer.
 
@@ -42,7 +41,6 @@ Use `Memory_Search` for open-ended memory discovery. It searches the native memo
 
 - exported conversation threads
 - canonical notes under `$ZDX_MEMORY_ROOT/Notes`
-- canonical calendar files under `$ZDX_MEMORY_ROOT/Calendar`
 
 Search by names, project terms, decisions, URLs, paths, commands, errors, or distinctive phrases. Do not manually slug note paths or guess filesystem names; let search return the path.
 
@@ -75,12 +73,12 @@ Avoid weak searches:
 
 `Memory_Search` returns native results such as:
 
-- `source`: the memory source label (`thread`, `note`, or `calendar`)
-- `path`: the absolute file the hit was indexed from — canonical for notes/calendar, an export for threads
+- `source`: the memory source label (`thread` or `note`)
+- `path`: the absolute file the hit was indexed from — canonical for notes, an export for threads
 - `thread_id`: present on thread hits — pass it to `Read_Thread`
 - `snippet`, `title`, and `score`: ranking context
 
-Treat search snippets as leads, not source-of-truth evidence. The index is rebuilt periodically, so snippets and thread export paths can lag their sources. Before answering factual questions, open the note/calendar `path` or `Read_Thread` the `thread_id`, and answer from that.
+Treat search snippets as leads, not source-of-truth evidence. The index is rebuilt periodically, so snippets and thread export paths can lag their sources. Before answering factual questions, open the note `path` or `Read_Thread` the `thread_id`, and answer from that.
 
 ```text
 Memory_Search query:"service integration credentials reference" limit:10
@@ -88,11 +86,13 @@ Memory_Search query:"service integration credentials reference" limit:10
 
 If `Memory_Search` warns that exported threads changed or results may be stale, continue with the best returned hits when they work. If results clearly miss recent notes, run `zdx memory index` when command execution is allowed, then retry the search.
 
+If it warns that source files could not be read or verified, or that their deletion is held, the index kept the last readable copy of those files and never indexed files it could not read. A miss can then be a coverage gap, and a hit's `path` may no longer exist: say so, and check `zdx memory status` or the folder directly before you tell the user the note does or does not exist. Never run `zdx memory index --confirm-deletions` yourself; it removes the held documents, and only the user can say the files were deleted on purpose.
+
 ### Open what search found
 
 Search returns pointers, not content. Open the canonical source before relying on it:
 
-- notes and calendar hits: `read` the absolute `path`
+- note hits: `read` the absolute `path`
 - thread hits: `Read_Thread` with the hit's `thread_id` and a specific goal
 
 ```text
@@ -121,11 +121,10 @@ Use raw `grep`, `glob`, and `read` only when:
 - you are editing a known note path and need exact surrounding context
 - the user explicitly asks for filesystem-level note work
 
-When raw search is necessary, search `Notes/` and `Calendar/` unless the user clearly scopes the request.
+When raw search is necessary, search `Notes/` unless the user clearly scopes the request.
 
 ```text
 grep path:"$ZDX_MEMORY_ROOT/Notes" glob:"**/*.md" pattern:"deadline|reference" case_insensitive:true
-grep path:"$ZDX_MEMORY_ROOT/Calendar" glob:"*.md" pattern:"deadline|reference" case_insensitive:true
 ```
 
 Narrow by folder or pattern whenever possible.

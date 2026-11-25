@@ -939,13 +939,19 @@ enum ThreadCommands {
 enum MemoryCommands {
     /// Export saved threads and build the native memory index
     Index {
-        /// Regenerate thread exports and re-index unchanged documents
+        /// Regenerate thread exports and re-read every source file, even unchanged ones
         #[arg(long)]
         force: bool,
 
-        /// Drop and rebuild the derived native memory database
+        /// Re-read every source file and rebuild all chunks and search rows; files that
+        /// cannot be read keep their last indexed content
         #[arg(long)]
         rebuild: bool,
+
+        /// Apply deletions the mass-deletion guard held for this source (thread or note);
+        /// repeat for both. Only files confirmed gone are removed
+        #[arg(long = "confirm-deletions", value_name = "SOURCE", value_parser = ["thread", "note"])]
+        confirm_deletions: Vec<String>,
 
         /// Show what would be indexed without writing exports or databases
         #[arg(long = "dry-run")]
@@ -979,8 +985,8 @@ enum MemoryCommands {
         #[arg(long, value_parser = ["keyword", "vector", "hybrid"])]
         strategy: Option<String>,
 
-        /// Search only one memory source: thread, note, or calendar
-        #[arg(long, value_parser = ["thread", "note", "calendar"])]
+        /// Search only one memory source: thread or note
+        #[arg(long, value_parser = ["thread", "note"])]
         source: Option<String>,
 
         /// Brief disambiguating context for vector/hybrid search
@@ -2101,6 +2107,7 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
         MemoryCommands::Index {
             force,
             rebuild,
+            confirm_deletions,
             dry_run,
             embed,
             json,
@@ -2113,6 +2120,7 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
                     dry_run,
                     embed,
                     json,
+                    confirm_deletions,
                 },
             )
             .await

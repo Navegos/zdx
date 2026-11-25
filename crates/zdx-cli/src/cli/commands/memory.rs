@@ -4,18 +4,20 @@ use anyhow::{Context, Result};
 use zdx_engine::config;
 use zdx_engine::core::native_memory::{
     self, MemorySearchStrategy, MemorySource, MemoryState, NativeMemoryIndexOptions,
-    NativeMemorySearchOptions,
+    NativeMemorySearchOptions, SourceSet,
 };
 
 /// Input options for `zdx memory index`.
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct IndexCommandOptions {
     pub force: bool,
     pub rebuild: bool,
     pub dry_run: bool,
     pub embed: bool,
     pub json: bool,
+    /// Sources whose held bulk deletion this run applies (`thread`, `note`).
+    pub confirm_deletions: Vec<String>,
 }
 
 /// Input options for `zdx memory search`.
@@ -31,6 +33,10 @@ pub struct SearchCommandOptions {
 }
 
 pub async fn index(config: &config::Config, options: IndexCommandOptions) -> Result<()> {
+    let mut confirm_deletions = SourceSet::default();
+    for label in &options.confirm_deletions {
+        confirm_deletions.insert(parse_search_source(label)?);
+    }
     let mut summary = native_memory::index_memory(
         &config.memory,
         NativeMemoryIndexOptions {
@@ -38,10 +44,12 @@ pub async fn index(config: &config::Config, options: IndexCommandOptions) -> Res
             rebuild: options.rebuild,
             dry_run: options.dry_run,
             embed: options.embed,
+            confirm_deletions,
         },
     )
     .context("build native memory index")?;
 
+    let mut embed_error = None;
     if options.embed {
         if options.dry_run {
             // Keep the config-aware preflight summary when the dry-run probe
@@ -50,16 +58,33 @@ pub async fn index(config: &config::Config, options: IndexCommandOptions) -> Res
                 summary.embeddings = embeddings;
             }
         } else {
-            summary.embeddings = native_memory::embed_memory(&config.memory, false)
-                .await
-                .context("embed native memory corpus")?;
+            match native_memory::embed_memory(&config.memory, false).await {
+                Ok(embeddings) => summary.embeddings = embeddings,
+                Err(err) => {
+                    // The lexical pass is already committed: report it, then fail.
+                    summary.embeddings.state = MemoryState::Error;
+                    summary.embeddings.detail = Some(format!("{err:#}"));
+                    embed_error = Some(err);
+                }
+            }
         }
     }
 
+    print_index_summary(&summary, &options)?;
+    match embed_error {
+        Some(err) => Err(err.context("embed native memory corpus")),
+        None => Ok(()),
+    }
+}
+
+fn print_index_summary(
+    summary: &native_memory::NativeMemoryIndexSummary,
+    options: &IndexCommandOptions,
+) -> Result<()> {
     if options.json {
         println!(
             "{}",
-            serde_json::to_string_pretty(&summary)
+            serde_json::to_string_pretty(summary)
                 .context("serialize native memory index summary")?
         );
         return Ok(());
@@ -89,6 +114,25 @@ pub async fn index(config: &config::Config, options: IndexCommandOptions) -> Res
             |generation| generation.to_string()
         )
     );
+    for source in &summary.sources {
+        println!(
+            "  {}: seen={}, unchanged={}, added={}, updated={}, deleted={}, kept_unread={}, held={}, pending={}{}",
+            source.source,
+            source.files_seen,
+            source.unchanged,
+            source.added,
+            source.updated,
+            source.deleted,
+            source.stale + source.preserved + source.unverified,
+            source.held,
+            source.pending,
+            if source.root_present {
+                ""
+            } else {
+                " (root missing)"
+            }
+        );
+    }
     if options.embed || options.dry_run {
         println!(
             "Embeddings: state={}, chunks={}, pending={}, cached={}, estimated_tokens={}{}{}",
@@ -206,6 +250,8 @@ pub fn status(config: &config::Config, json: bool) -> Result<()> {
         println!("  Detail: {detail}");
     }
 
+    print_source_statuses(&status.sources);
+
     println!("\nEmbeddings:");
     println!("  State: {}", state_label(&status.embeddings.state));
     if let Some(detail) = &status.embeddings.detail {
@@ -216,6 +262,42 @@ pub fn status(config: &config::Config, json: bool) -> Result<()> {
     }
 
     Ok(())
+}
+
+fn print_source_statuses(sources: &[native_memory::SourceStatus]) {
+    println!("\nSources:");
+    for source in sources {
+        println!(
+            "  {}: {}, documents={}, chunks={}{}, stale={}, unverified={}, held={}, pending={}, preserved={}{}",
+            source.source,
+            state_label(&source.state),
+            source.documents,
+            source.chunks,
+            source
+                .embedded_chunks
+                .map_or_else(String::new, |embedded| format!(
+                    ", embedded_chunks={embedded}"
+                )),
+            source.stale,
+            source.unverified,
+            source.held,
+            source.pending,
+            source.preserved,
+            if source.root_present {
+                String::new()
+            } else {
+                format!(" (root missing: {})", source.root)
+            }
+        );
+        if let Some(scan) = &source.last_scan {
+            println!(
+                "    last scan {}: seen={}, traversal_complete={}",
+                scan.scanned_at.as_deref().unwrap_or("unknown"),
+                scan.files_seen,
+                scan.traversal_complete
+            );
+        }
+    }
 }
 
 pub async fn search(options: &SearchCommandOptions, config: &config::Config) -> Result<()> {
@@ -301,7 +383,6 @@ fn parse_search_source(value: &str) -> Result<MemorySource> {
     match value {
         "thread" => Ok(MemorySource::Thread),
         "note" => Ok(MemorySource::Note),
-        "calendar" => Ok(MemorySource::Calendar),
         _ => anyhow::bail!("invalid memory search source '{value}'"),
     }
 }

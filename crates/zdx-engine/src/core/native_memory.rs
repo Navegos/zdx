@@ -1,9 +1,9 @@
-//! Native memory index over exported threads, Notes, and Calendar Markdown.
+//! Native memory index over exported threads and Notes Markdown.
 //!
 //! Canonical sources stay on disk. This module owns only derived `SQLite` state
 //! under `$ZDX_HOME/cache/memory.sqlite`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -25,9 +25,21 @@ const CHUNKER_VERSION: &str = "md-lines-v1";
 const EXPORT_FORMAT_VERSION: &str = "thread-md-v1";
 const MAX_CHUNK_BYTES: usize = 3_500;
 const LOCK_STALE_AFTER: Duration = Duration::from_mins(30);
+/// Sources the index no longer has. Their rows are removed on the next index
+/// run, and configs that still list them keep working.
+const RETIRED_SOURCES: &[&str] = &["calendar"];
 
-const CREATE_META_SQL: &str =
-    "CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);";
+const CREATE_META_SQL: &str = "\
+CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS source_issue (
+    source TEXT NOT NULL,
+    relative_path TEXT NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    PRIMARY KEY (source, relative_path)
+);";
 
 const CREATE_DATA_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS document (
@@ -84,24 +96,31 @@ CREATE INDEX IF NOT EXISTS idx_chunk_vector_hash ON chunk_vector(input_hash, pro
 pub enum MemorySource {
     Thread,
     Note,
-    Calendar,
 }
 
 impl MemorySource {
+    pub const ALL: [Self; 2] = [Self::Thread, Self::Note];
+
     #[must_use]
     pub const fn label(self) -> &'static str {
         match self {
             Self::Thread => "thread",
             Self::Note => "note",
-            Self::Calendar => "calendar",
         }
     }
 
-    fn from_label(value: &str) -> Option<Self> {
+    const fn bit(self) -> u8 {
+        match self {
+            Self::Thread => 1,
+            Self::Note => 2,
+        }
+    }
+
+    #[must_use]
+    pub fn from_label(value: &str) -> Option<Self> {
         match value {
             "thread" => Some(Self::Thread),
             "note" => Some(Self::Note),
-            "calendar" => Some(Self::Calendar),
             _ => None,
         }
     }
@@ -154,8 +173,79 @@ pub struct NativeMemoryStatus {
     pub thread_exports: ThreadExportsStatusJson,
     pub threads_sqlite: MemoryComponentStatus,
     pub memory_sqlite: MemorySqliteStatus,
+    pub sources: Vec<SourceStatus>,
     pub embeddings: MemoryComponentStatus,
     pub warnings: Vec<String>,
+}
+
+/// Coverage of one memory source: what the index holds now, the files the
+/// last index run could not read or verify, and that run's scan counts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceStatus {
+    pub source: String,
+    pub state: MemoryState,
+    pub root: String,
+    pub root_present: bool,
+    pub documents: usize,
+    pub chunks: usize,
+    /// Chunks with a vector for the configured embedding profile; absent when
+    /// no profile is configured or the stored vectors belong to another one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub embedded_chunks: Option<usize>,
+    pub stale: usize,
+    pub preserved: usize,
+    pub unverified: usize,
+    pub pending: usize,
+    pub held: usize,
+    pub last_scan: Option<SourceCoverage>,
+}
+
+/// One source's outcome in an index run.
+///
+/// `stale`, `preserved`, and `unverified` documents keep their last indexed
+/// content: the run could not read or see the file, so it did not treat it as
+/// deleted. `pending` files were never indexed and could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceCoverage {
+    pub source: String,
+    pub root: String,
+    pub root_present: bool,
+    /// False when the root is missing or a directory could not be listed;
+    /// documents that were not seen are then kept, never deleted.
+    pub traversal_complete: bool,
+    pub files_seen: usize,
+    pub unchanged: usize,
+    pub added: usize,
+    pub updated: usize,
+    /// Changed modification time or size but the same content.
+    pub touched: usize,
+    pub deleted: usize,
+    /// The file changed but could not be read; the indexed copy may be old.
+    pub stale: usize,
+    /// The file could not be re-read on a forced read; its token is
+    /// unchanged, so the indexed copy is current.
+    pub preserved: usize,
+    /// The file was not seen and its deletion could not be confirmed.
+    pub unverified: usize,
+    /// The file was never indexed and could not be read.
+    pub pending: usize,
+    /// Confirmed deletions the mass-deletion guard kept back; the documents
+    /// stay searchable until the files return or the deletion is confirmed.
+    pub held: usize,
+    /// Why the guard held this run's deletions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_reason: Option<String>,
+    pub walk_errors: usize,
+    /// Read failures by `std::io::ErrorKind`.
+    pub read_errors: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_at: Option<String>,
+}
+
+impl SourceCoverage {
+    fn kept_without_read(&self) -> usize {
+        self.stale + self.preserved + self.unverified + self.held
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -190,6 +280,40 @@ pub struct NativeMemoryIndexOptions {
     pub rebuild: bool,
     pub dry_run: bool,
     pub embed: bool,
+    /// Sources whose held bulk deletion this run may apply. `force` and
+    /// `rebuild` never imply it.
+    pub confirm_deletions: SourceSet,
+}
+
+/// A set of memory sources (small and `Copy`, for run options).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SourceSet(u8);
+
+impl SourceSet {
+    #[must_use]
+    pub const fn contains(self, source: MemorySource) -> bool {
+        self.0 & source.bit() != 0
+    }
+
+    pub fn insert(&mut self, source: MemorySource) {
+        self.0 |= source.bit();
+    }
+}
+
+/// The mass-deletion guard holds a source's deletions in one run when they
+/// would remove every stored document of the source, or at least
+/// `HOLD_MIN_VANISHED` documents that are also at least 1/`HOLD_SHARE_DIVISOR`
+/// (20%) of it. Only files whose content did not reappear elsewhere in the
+/// source count, so moving or renaming folders never trips it.
+const HOLD_MIN_VANISHED: usize = 5;
+const HOLD_SHARE_DIVISOR: usize = 5;
+
+/// Whether `vanished` confirmed deletions out of `stored` documents look like
+/// a lost or emptied source rather than ordinary cleanup.
+const fn holds_deletions(vanished: usize, stored: usize) -> bool {
+    vanished > 0
+        && (vanished >= stored
+            || (vanished >= HOLD_MIN_VANISHED && vanished * HOLD_SHARE_DIVISOR >= stored))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -201,6 +325,7 @@ pub struct NativeMemoryIndexSummary {
     pub documents_removed: usize,
     pub chunks_indexed: usize,
     pub generation: Option<i64>,
+    pub sources: Vec<SourceCoverage>,
     pub embeddings: EmbeddingIndexSummary,
     pub warnings: Vec<String>,
 }
@@ -246,7 +371,7 @@ pub struct NativeMemorySearchOutput {
 
 /// A search hit, carrying identifiers the caller can act on directly.
 ///
-/// `path` is the indexed source file. For notes and calendar that file is
+/// `path` is the indexed source file. For notes that file is
 /// canonical, so reading it gives current content. For threads it is the
 /// Markdown export, which is only as fresh as the last index run — the
 /// canonical read there is `Read_Thread` with the hit's `thread_id`.
@@ -300,8 +425,157 @@ pub fn index_memory(
     } else {
         Some(IndexLock::acquire()?)
     };
+    let (thread_cache, export_summary) = sync_thread_exports(options)?;
 
-    let (thread_cache, export_summary) = if options.dry_run {
+    let scans: Vec<SourceScan> = source_roots(memory_config)
+        .into_iter()
+        .map(|(source, root)| scan_source(&root, source))
+        .collect();
+    let embed_profile = memory_config
+        .embeddings
+        .as_ref()
+        .and_then(|cfg| resolve_embedding_profile(cfg).ok());
+
+    if options.dry_run {
+        // Dry runs must not create the cache; an absent or incompatible one
+        // means every file counts as new.
+        let conn = open_existing_cache(&memory_db_path()).ok();
+        let retired = match &conn {
+            Some(conn) => retired_document_count(conn)?,
+            None => 0,
+        };
+        let run = index_sources(conn.as_ref(), &scans, options, embed_profile.as_ref(), None)?;
+        return Ok(NativeMemoryIndexSummary {
+            dry_run: true,
+            thread_cache,
+            thread_exports: export_summary,
+            documents_indexed: run.sources.iter().map(|s| s.added + s.updated).sum(),
+            documents_removed: run.sources.iter().map(|s| s.deleted).sum::<usize>() + retired,
+            chunks_indexed: run.chunks,
+            generation: None,
+            warnings: index_warnings(&run.sources, retired, embed_profile.as_ref()),
+            embeddings: embedding_preflight(memory_config, &run.preflight, options.embed, true),
+            sources: run.sources,
+        });
+    }
+
+    let path = memory_db_path();
+    let conn = open_cache(&path)?;
+    ensure_schema(&conn)?;
+    let generation = next_generation(&conn)?;
+    let indexed_at = now_rfc3339();
+
+    let tx = conn.unchecked_transaction()?;
+    if options.rebuild {
+        // Rebuild re-reads every file and rewrites every chunk, but keeps the
+        // document rows: they hold the only readable copy of files that cannot
+        // be read now (for example iCloud placeholders).
+        tx.execute_batch("DELETE FROM chunk_fts; DELETE FROM chunk; DELETE FROM chunk_vector;")?;
+    }
+    let retired = purge_retired_sources(&tx)?;
+    let run = index_sources(
+        Some(&tx),
+        &scans,
+        options,
+        embed_profile.as_ref(),
+        Some((generation, indexed_at.as_str())),
+    )?;
+    let chunks_changed = options.rebuild
+        || retired > 0
+        || run
+            .sources
+            .iter()
+            .any(|s| s.added + s.updated + s.deleted > 0);
+    write_meta_tx(&tx, "schema_version", SCHEMA_VERSION)?;
+    write_meta_tx(&tx, "chunker_version", CHUNKER_VERSION)?;
+    write_meta_tx(&tx, "export_format_version", EXPORT_FORMAT_VERSION)?;
+    write_meta_tx(&tx, "generation", &generation.to_string())?;
+    write_meta_tx(&tx, "last_indexed_at", &indexed_at)?;
+    refresh_embedding_complete(&tx, embed_profile.as_ref(), chunks_changed)?;
+    tx.commit()?;
+
+    Ok(NativeMemoryIndexSummary {
+        dry_run: false,
+        thread_cache,
+        thread_exports: export_summary,
+        documents_indexed: run.sources.iter().map(|s| s.added + s.updated).sum(),
+        documents_removed: run.sources.iter().map(|s| s.deleted).sum::<usize>() + retired,
+        chunks_indexed: run.chunks,
+        generation: Some(generation),
+        warnings: index_warnings(&run.sources, retired, embed_profile.as_ref()),
+        embeddings: embedding_preflight(memory_config, &run.preflight, options.embed, false),
+        sources: run.sources,
+    })
+}
+
+struct SourcesRun {
+    sources: Vec<SourceCoverage>,
+    chunks: usize,
+    preflight: PreflightTally,
+}
+
+/// Plans every scanned source against the stored documents in `conn`, and
+/// writes the plans when `write` carries `(generation, indexed_at)`. Without
+/// it (a dry run) nothing is written and `conn` may be absent.
+fn index_sources(
+    conn: Option<&Connection>,
+    scans: &[SourceScan],
+    options: NativeMemoryIndexOptions,
+    profile: Option<&ResolvedEmbeddingProfile>,
+    write: Option<(i64, &str)>,
+) -> Result<SourcesRun> {
+    let reread_all = options.force || options.rebuild;
+    let mut run = SourcesRun {
+        sources: Vec::new(),
+        chunks: 0,
+        preflight: PreflightTally::default(),
+    };
+    for scan in scans {
+        let existing = match conn {
+            Some(conn) => load_existing_documents(conn, scan.source)?,
+            None => HashMap::new(),
+        };
+        let plan = plan_source(
+            scan,
+            &existing,
+            reread_all,
+            options.rebuild,
+            options.confirm_deletions.contains(scan.source),
+        );
+        let mut planned_chunks = 0;
+        for action in &plan.actions {
+            if let Action::Upsert { doc, .. } = action {
+                let chunks = chunk_markdown(&doc.content).len();
+                planned_chunks += chunks;
+                run.preflight.add(doc, chunks, profile);
+            }
+        }
+        if let (Some(conn), Some((generation, indexed_at))) = (conn, write) {
+            let (coverage, written) = apply_plan(
+                conn,
+                scan.source,
+                plan,
+                generation,
+                indexed_at,
+                options.rebuild,
+            )?;
+            run.chunks += written;
+            run.sources.push(coverage);
+        } else {
+            run.chunks += planned_chunks;
+            run.sources.push(plan.coverage);
+        }
+    }
+    Ok(run)
+}
+
+fn sync_thread_exports(
+    options: NativeMemoryIndexOptions,
+) -> Result<(
+    thread_index::ThreadCacheSyncSummary,
+    thread_export::ThreadExportSummary,
+)> {
+    if options.dry_run {
         // Dry runs must not write caches, so export preflight uses the
         // full-reconcile path instead of the threads.sqlite dirty state.
         let export_summary = thread_export::export_threads_incremental(ThreadExportOptions {
@@ -309,99 +583,116 @@ pub fn index_memory(
             dry_run: true,
         })
         .context("preflight thread transcript export")?;
-        (
+        return Ok((
             thread_index::ThreadCacheSyncSummary::default(),
             export_summary,
+        ));
+    }
+    let (thread_cache, export_summary) =
+        thread_index::sync_and_export(options.force || options.rebuild)?;
+    tracing::debug!(
+        files_enumerated = thread_cache.files_enumerated,
+        metas_read = thread_cache.metas_read,
+        rows_upserted = thread_cache.rows_upserted,
+        rows_removed = thread_cache.rows_removed,
+        exported = export_summary.exported,
+        skipped = export_summary.skipped,
+        "native memory thread cache sync"
+    );
+    Ok((thread_cache, export_summary))
+}
+
+fn index_warnings(
+    sources: &[SourceCoverage],
+    retired_documents: usize,
+    profile: Option<&ResolvedEmbeddingProfile>,
+) -> Vec<String> {
+    let mut warnings = coverage_warnings(sources);
+    if retired_documents > 0 {
+        warnings.push(format!(
+            "removed {retired_documents} documents of retired memory sources ({})",
+            RETIRED_SOURCES.join(", ")
+        ));
+    }
+    if let Some(note) = profile.and_then(retired_sources_note) {
+        warnings.push(note);
+    }
+    warnings
+}
+
+fn retired_sources_note(profile: &ResolvedEmbeddingProfile) -> Option<String> {
+    (!profile.retired_sources.is_empty()).then(|| {
+        format!(
+            "[memory.embeddings] sources lists retired sources ({}); they are ignored",
+            profile.retired_sources.join(", ")
         )
-    } else {
-        let (thread_cache, export_summary) =
-            thread_index::sync_and_export(options.force || options.rebuild)?;
-        tracing::debug!(
-            files_enumerated = thread_cache.files_enumerated,
-            metas_read = thread_cache.metas_read,
-            rows_upserted = thread_cache.rows_upserted,
-            rows_removed = thread_cache.rows_removed,
-            exported = export_summary.exported,
-            skipped = export_summary.skipped,
-            "native memory thread cache sync"
-        );
-        (thread_cache, export_summary)
-    };
+    })
+}
 
-    let docs = collect_source_documents(memory_config)?;
-    let embedding_summary =
-        embedding_preflight(memory_config, &docs, options.embed, options.dry_run);
+fn current_sources_sql() -> String {
+    MemorySource::ALL
+        .iter()
+        .map(|source| format!("'{}'", source.label()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
-    if options.dry_run {
-        let chunks_indexed = docs
-            .iter()
-            .map(|doc| chunk_markdown(&doc.content).len())
-            .sum();
-        return Ok(NativeMemoryIndexSummary {
-            dry_run: true,
-            thread_cache,
-            thread_exports: export_summary,
-            documents_indexed: docs.len(),
-            documents_removed: 0,
-            chunks_indexed,
-            generation: None,
-            embeddings: embedding_summary,
-            warnings: Vec::new(),
-        });
+/// Stored documents of sources the index no longer has.
+fn retired_document_count(conn: &Connection) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        &format!(
+            "SELECT COUNT(*) FROM document WHERE source NOT IN ({})",
+            current_sources_sql()
+        ),
+        [],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+/// Removes every row of retired sources. Returns the documents removed.
+fn purge_retired_sources(conn: &Connection) -> Result<usize> {
+    let removed = retired_document_count(conn)?;
+    let current = current_sources_sql();
+    if removed > 0 {
+        // Full scans of the search table: only when there is something to drop.
+        conn.execute_batch(&format!(
+            "DELETE FROM chunk_fts WHERE source NOT IN ({current});
+             DELETE FROM chunk_vector WHERE chunk_id IN (SELECT chunk_id FROM chunk WHERE source NOT IN ({current}));
+             DELETE FROM chunk WHERE source NOT IN ({current});
+             DELETE FROM document WHERE source NOT IN ({current});"
+        ))?;
     }
-
-    let path = memory_db_path();
-    let conn = open_cache(&path)?;
-    ensure_schema(&conn, options.rebuild)?;
-    let generation = next_generation(&conn)?;
-    let indexed_at = now_rfc3339();
-    let existing_docs = load_existing_documents(&conn)?;
-    let mut current_docids = HashSet::new();
-    let mut documents_written = 0usize;
-    let mut chunks_indexed = 0usize;
-
-    let tx = conn.unchecked_transaction()?;
-    for doc in &docs {
-        let docid = native_docid(doc.source, &doc.root_id, &doc.relative_path);
-        current_docids.insert(docid.clone());
-        // Skip unchanged documents by their source `(mtime,size)` token:
-        // rewriting them would full-scan `chunk_fts` per doc (UNINDEXED
-        // column deletes) and made unchanged re-index runs O(N²).
-        let existed = existing_docs.get(&docid);
-        if existed == Some(&(doc.mtime_ns, doc.size)) {
-            continue;
-        }
-        let content_hash = sha256_hex(doc.content.as_bytes());
-        replace_document(&tx, &docid, doc, &content_hash, generation, &indexed_at)?;
-        let chunks = chunk_markdown(&doc.content);
-        chunks_indexed += chunks.len();
-        replace_chunks(&tx, &docid, doc, &content_hash, &chunks, existed.is_some())?;
-        documents_written += 1;
+    conn.execute(
+        &format!("DELETE FROM source_issue WHERE source NOT IN ({current})"),
+        [],
+    )?;
+    for label in RETIRED_SOURCES {
+        conn.execute(
+            "DELETE FROM cache_meta WHERE key = ?1",
+            [source_scan_key(label)],
+        )?;
     }
-    let mut removed = 0usize;
-    for docid in existing_docs.keys() {
-        if !current_docids.contains(docid) {
-            delete_document(&tx, docid)?;
-            removed += 1;
-        }
-    }
-    write_meta_tx(&tx, "schema_version", SCHEMA_VERSION)?;
-    write_meta_tx(&tx, "chunker_version", CHUNKER_VERSION)?;
-    write_meta_tx(&tx, "export_format_version", EXPORT_FORMAT_VERSION)?;
-    write_meta_tx(&tx, "generation", &generation.to_string())?;
-    write_meta_tx(&tx, "last_indexed_at", &indexed_at)?;
-    tx.commit()?;
+    Ok(removed)
+}
 
-    Ok(NativeMemoryIndexSummary {
-        dry_run: false,
-        thread_cache,
-        thread_exports: export_summary,
-        documents_indexed: documents_written,
-        documents_removed: removed,
-        chunks_indexed,
-        generation: Some(generation),
-        embeddings: embedding_summary,
-        warnings: Vec::new(),
+/// Files the index could not read or verify, by source, for search results.
+fn unverified_source_files(conn: &Connection, source: Option<MemorySource>) -> Result<usize> {
+    let count: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM source_issue
+         WHERE state IN ('stale', 'unverified', 'pending', 'held') AND (?1 IS NULL OR source = ?1)",
+        [source.map(MemorySource::label)],
+        |row| row.get(0),
+    )?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn coverage_search_warning(conn: &Connection, source: Option<MemorySource>) -> Option<String> {
+    let count = unverified_source_files(conn, source).ok()?;
+    (count > 0).then(|| {
+        format!(
+            "{count} memory source files could not be read or verified, or their deletion is held, at the last index run; results may miss them or show a copy whose file changed or is gone (see `zdx memory status`)"
+        )
     })
 }
 
@@ -414,7 +705,30 @@ pub fn memory_status(memory_config: &MemoryConfig) -> Result<NativeMemoryStatus>
     let thread_exports = thread_exports_status_json(export_status);
     let memory_sqlite = memory_sqlite_status();
     let threads_sqlite = threads_sqlite_status();
-    let embeddings = embeddings_status(memory_config);
+    let profile = memory_config
+        .embeddings
+        .as_ref()
+        .and_then(|cfg| resolve_embedding_profile(cfg).ok());
+    let conn = (memory_sqlite.state == MemoryState::Ready
+        || memory_sqlite.state == MemoryState::Partial)
+        .then(|| open_existing_cache(&memory_db_path()).ok())
+        .flatten();
+    let vector_fingerprint = match (&conn, &profile) {
+        (Some(conn), Some(profile))
+            if read_meta(conn, "embedding_fingerprint")?.as_deref()
+                == Some(profile.fingerprint.as_str()) =>
+        {
+            Some(profile.fingerprint.clone())
+        }
+        _ => None,
+    };
+    let embedded = match (&conn, &vector_fingerprint) {
+        (Some(conn), Some(fingerprint)) => Some(embedding_coverage(conn, fingerprint)?),
+        _ => None,
+    };
+    let sources = source_statuses(memory_config, conn.as_ref(), embedded.as_ref())?;
+    let embeddings = embeddings_status(memory_config, embedded.as_ref());
+
     let mut warnings = Vec::new();
     if !memory_config.effective_notes_path().exists() {
         warnings.push(format!(
@@ -422,23 +736,117 @@ pub fn memory_status(memory_config: &MemoryConfig) -> Result<NativeMemoryStatus>
             memory_config.effective_notes_path().display()
         ));
     }
-    if !memory_config.effective_daily_path().exists() {
-        warnings.push(format!(
-            "calendar directory does not exist: {}",
-            memory_config.effective_daily_path().display()
-        ));
+    warnings.extend(coverage_warnings(
+        &sources
+            .iter()
+            .filter_map(|source| source.last_scan.clone())
+            .collect::<Vec<_>>(),
+    ));
+    if let Some(conn) = &conn {
+        let retired = retired_document_count(conn)?;
+        if retired > 0 {
+            warnings.push(format!(
+                "{retired} documents of retired memory sources ({}) are excluded from search and are removed by the next `zdx memory index`",
+                RETIRED_SOURCES.join(", ")
+            ));
+        }
     }
 
-    let readiness = readiness(&thread_exports, &memory_sqlite);
+    let mut readiness = readiness(&thread_exports, &memory_sqlite);
+    if matches!(readiness, MemoryState::Ready | MemoryState::Stale)
+        && sources
+            .iter()
+            .any(|source| source.state == MemoryState::Partial)
+    {
+        readiness = MemoryState::Partial;
+    }
     Ok(NativeMemoryStatus {
         backend: "native-sqlite",
         readiness,
         thread_exports,
         threads_sqlite,
         memory_sqlite,
+        sources,
         embeddings,
         warnings,
     })
+}
+
+fn source_statuses(
+    memory_config: &MemoryConfig,
+    conn: Option<&Connection>,
+    embedded: Option<&BTreeMap<String, (usize, usize)>>,
+) -> Result<Vec<SourceStatus>> {
+    let count_by = |sql: &str| -> Result<HashMap<String, usize>> {
+        let Some(conn) = conn else {
+            return Ok(HashMap::new());
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    };
+    let documents = count_by("SELECT source, COUNT(*) FROM document GROUP BY source")?;
+    let chunks = count_by("SELECT source, COUNT(*) FROM chunk GROUP BY source")?;
+    let issues = count_by(
+        "SELECT source || ':' || state, COUNT(*) FROM source_issue GROUP BY source, state",
+    )?;
+
+    let mut statuses = Vec::new();
+    for (source, root) in source_roots(memory_config) {
+        let label = source.label();
+        let issue = |state: IssueState| {
+            issues
+                .get(&format!("{label}:{}", state.label()))
+                .copied()
+                .unwrap_or(0)
+        };
+        let last_scan = match conn {
+            Some(conn) => read_meta(conn, &source_scan_key(label))?
+                .and_then(|json| serde_json::from_str::<SourceCoverage>(&json).ok()),
+            None => None,
+        };
+        let root_present = fs::metadata(&root).is_ok_and(|metadata| metadata.is_dir());
+        let document_count = documents.get(label).copied().unwrap_or(0);
+        let stale = issue(IssueState::Stale);
+        let unverified = issue(IssueState::Unverified);
+        let pending = issue(IssueState::Pending);
+        let held = issue(IssueState::Held);
+        let incomplete = last_scan
+            .as_ref()
+            .is_some_and(|scan| !scan.traversal_complete && scan.root_present);
+        let source_state = if stale + unverified + pending + held > 0
+            || incomplete
+            || (!root_present && document_count > 0)
+        {
+            MemoryState::Partial
+        } else if document_count == 0 && (!root_present || last_scan.is_none()) {
+            MemoryState::Missing
+        } else {
+            MemoryState::Ready
+        };
+        statuses.push(SourceStatus {
+            source: label.to_string(),
+            state: source_state,
+            root: root.display().to_string(),
+            root_present,
+            documents: document_count,
+            chunks: chunks.get(label).copied().unwrap_or(0),
+            embedded_chunks: embedded
+                .map(|coverage| coverage.get(label).map_or(0, |(_, covered)| *covered)),
+            stale,
+            preserved: issue(IssueState::Preserved),
+            unverified,
+            pending,
+            held,
+            last_scan,
+        });
+    }
+    Ok(statuses)
 }
 
 /// Searches native memory with any strategy.
@@ -492,6 +900,7 @@ pub fn search_memory(options: &NativeMemorySearchOptions) -> Result<NativeMemory
     }
 
     let conn = open_existing_cache(&memory_db_path())?;
+    warnings.extend(coverage_search_warning(&conn, options.source));
     let hits = lexical_hits(&conn, query, options.source, options.limit.max(1) * 8)?;
     let mut best: BTreeMap<String, ChunkHit> = BTreeMap::new();
     for hit in hits {
@@ -628,6 +1037,7 @@ async fn semantic_search(
         .map(|hit| search_result(hit, query, memory_config))
         .collect();
     results.truncate(limit);
+    warnings.extend(coverage_search_warning(&conn, options.source));
     Ok(NativeMemorySearchOutput { results, warnings })
 }
 
@@ -676,7 +1086,9 @@ fn vector_doc_hits(
     let mut best: BTreeMap<String, ChunkHit> = BTreeMap::new();
     for row in rows {
         let (mut hit, blob) = row?;
-        if excluded_thread_hit(&hit, exclude_thread_id) {
+        if excluded_thread_hit(&hit, exclude_thread_id)
+            || MemorySource::from_label(&hit.source).is_none()
+        {
             continue;
         }
         hit.score = f64::from(dot(query_vector, &decode_vector(&blob)));
@@ -882,8 +1294,13 @@ fn memory_sqlite_status() -> MemorySqliteStatus {
     }
 }
 
-/// Embedding readiness: explicit configuration plus stored coverage state.
-fn embeddings_status(memory_config: &MemoryConfig) -> MemoryComponentStatus {
+/// Embedding readiness from the vectors actually stored, not from a flag:
+/// `embedded` is the per-source chunk coverage for the configured profile,
+/// or `None` when no vectors match it.
+fn embeddings_status(
+    memory_config: &MemoryConfig,
+    embedded: Option<&BTreeMap<String, (usize, usize)>>,
+) -> MemoryComponentStatus {
     let path = memory_db_path();
     let Some(cfg) = memory_config.embeddings.as_ref() else {
         return MemoryComponentStatus {
@@ -912,33 +1329,47 @@ fn embeddings_status(memory_config: &MemoryConfig) -> MemoryComponentStatus {
             detail: Some("run `zdx memory index --embed`".to_string()),
         };
     }
-    match open_existing_cache(&path).and_then(|conn| {
-        let fingerprint_ok = read_meta(&conn, "embedding_fingerprint")?.as_deref()
-            == Some(profile.fingerprint.as_str());
-        let complete = read_meta(&conn, "embedding_complete")?.as_deref() == Some("1");
-        Ok((fingerprint_ok, complete))
-    }) {
-        Ok((true, true)) => MemoryComponentStatus {
-            state: MemoryState::Ready,
-            path: path.display().to_string(),
-            detail: Some(format!(
-                "complete coverage for {}:{}",
-                profile.provider_id, profile.model
-            )),
-        },
-        Ok(_) => MemoryComponentStatus {
+    let Some(embedded) = embedded else {
+        let mut detail =
+            "no vectors for the configured profile; run `zdx memory index --embed`".to_string();
+        if let Some(note) = retired_sources_note(&profile) {
+            detail.push_str("; ");
+            detail.push_str(&note);
+        }
+        return MemoryComponentStatus {
             state: MemoryState::Partial,
             path: path.display().to_string(),
-            detail: Some(
-                "embedding coverage incomplete or from another profile; run `zdx memory index --embed`"
-                    .to_string(),
-            ),
+            detail: Some(detail),
+        };
+    };
+    let mut complete = true;
+    let mut parts = Vec::new();
+    for source in &profile.sources {
+        let (total, covered) = embedded.get(source.label()).copied().unwrap_or((0, 0));
+        complete &= covered >= total;
+        parts.push(format!("{} {covered}/{total} chunks", source.label()));
+    }
+    let mut detail = format!(
+        "{}:{} coverage: {}",
+        profile.provider_id,
+        profile.model,
+        parts.join(", ")
+    );
+    if !complete {
+        detail.push_str("; run `zdx memory index --embed`");
+    }
+    if let Some(note) = retired_sources_note(&profile) {
+        detail.push_str("; ");
+        detail.push_str(&note);
+    }
+    MemoryComponentStatus {
+        state: if complete {
+            MemoryState::Ready
+        } else {
+            MemoryState::Partial
         },
-        Err(err) => MemoryComponentStatus {
-            state: MemoryState::Error,
-            path: path.display().to_string(),
-            detail: Some(err.to_string()),
-        },
+        path: path.display().to_string(),
+        detail: Some(detail),
     }
 }
 
@@ -975,45 +1406,89 @@ fn thread_export_status_via_cache() -> Result<thread_export::ThreadExportStatus>
     }
 }
 
-fn collect_source_documents(memory_config: &MemoryConfig) -> Result<Vec<SourceDocument>> {
-    let mut docs = Vec::new();
-    collect_markdown_tree(
-        &config::paths::thread_exports_dir(),
-        MemorySource::Thread,
-        &mut docs,
-    )?;
-    collect_markdown_tree(
-        &memory_config.effective_notes_path(),
-        MemorySource::Note,
-        &mut docs,
-    )?;
-    collect_markdown_tree(
-        &memory_config.effective_daily_path(),
-        MemorySource::Calendar,
-        &mut docs,
-    )?;
-    Ok(docs)
+/// Every indexed source with the root directory that holds its files.
+fn source_roots(memory_config: &MemoryConfig) -> Vec<(MemorySource, PathBuf)> {
+    MemorySource::ALL
+        .iter()
+        .map(|source| (*source, source_root(*source, memory_config)))
+        .collect()
 }
 
-fn collect_markdown_tree(
-    root: &Path,
+/// One eligible Markdown file found by a scan, with its change token
+/// `(mtime_ns, size)` or the error `stat` returned.
+struct ScannedFile {
+    relative_path: String,
+    path: PathBuf,
+    token: std::io::Result<(i64, i64)>,
+}
+
+/// What a stat-only walk of one source root found. No file content is read.
+struct SourceScan {
     source: MemorySource,
-    docs: &mut Vec<SourceDocument>,
-) -> Result<()> {
-    if !root.exists() {
-        return Ok(());
+    root: PathBuf,
+    root_id: String,
+    root_present: bool,
+    files: Vec<ScannedFile>,
+    /// Relative directories the walk could not list (`""` is the whole
+    /// source). Documents under them are never treated as deleted.
+    blocked: Vec<String>,
+    walk_errors: usize,
+}
+
+impl SourceScan {
+    fn traversal_complete(&self) -> bool {
+        self.root_present && self.blocked.is_empty()
     }
+
+    fn is_blocked(&self, relative_path: &str) -> bool {
+        !self.root_present
+            || self.blocked.iter().any(|prefix| {
+                prefix.is_empty()
+                    || relative_path == prefix
+                    || relative_path
+                        .strip_prefix(prefix.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+    }
+}
+
+fn scan_source(root: &Path, source: MemorySource) -> SourceScan {
+    let root_present = fs::metadata(root).is_ok_and(|metadata| metadata.is_dir());
     let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
-    let root_id = sha256_hex(canonical_root.to_string_lossy().as_bytes());
+    let mut scan = SourceScan {
+        source,
+        root: root.to_path_buf(),
+        root_id: sha256_hex(canonical_root.to_string_lossy().as_bytes()),
+        root_present,
+        files: Vec::new(),
+        blocked: Vec::new(),
+        walk_errors: 0,
+    };
+    if !root_present {
+        return scan;
+    }
+
     let mut builder = WalkBuilder::new(root);
     builder.hidden(false).git_ignore(false).git_exclude(false);
+    if source != MemorySource::Thread {
+        builder.filter_entry(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_none_or(|name| name != "@Archive" && name != "@Trash")
+        });
+    }
     for entry in builder.build() {
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
-                // Transient errors (e.g. EINTR) or unreadable entries must not
-                // abort the whole index build; the file is picked up next run.
-                tracing::warn!(root = %root.display(), error = %err, "skipping unreadable memory source entry");
+                tracing::warn!(root = %root.display(), error = %err, "memory source directory could not be listed");
+                scan.walk_errors += 1;
+                let prefix = walk_error_path(&err)
+                    .filter(|path| *path != root)
+                    .and_then(|path| normalized_relative_path(root, path).ok())
+                    .unwrap_or_default();
+                scan.blocked.push(prefix);
                 continue;
             }
         };
@@ -1024,38 +1499,583 @@ fn collect_markdown_tree(
         if path.extension().is_none_or(|ext| ext != "md") {
             continue;
         }
-        let relative_path = normalized_relative_path(root, path)?;
+        let Ok(relative_path) = normalized_relative_path(root, path) else {
+            continue;
+        };
         if source != MemorySource::Thread && is_archive_or_trash_path(&relative_path) {
             continue;
         }
-        let (metadata, content) = match fs::metadata(path)
-            .and_then(|metadata| fs::read_to_string(path).map(|content| (metadata, content)))
-        {
-            Ok(pair) => pair,
-            Err(err) => {
-                tracing::warn!(path = %path.display(), error = %err, "skipping unreadable memory source file");
-                continue;
-            }
-        };
-        docs.push(SourceDocument {
-            source,
-            file: display_file(source, &relative_path),
-            relative_path: relative_path.clone(),
-            title: title_from_markdown(&content).or_else(|| title_from_path(&relative_path)),
-            content,
-            mtime_ns: mtime_nanos(metadata.modified().ok()),
-            size: i64::try_from(metadata.len()).unwrap_or(i64::MAX),
-            root_id: root_id.clone(),
+        let token = fs::metadata(path).map(|metadata| {
+            (
+                mtime_nanos(metadata.modified().ok()),
+                i64::try_from(metadata.len()).unwrap_or(i64::MAX),
+            )
+        });
+        scan.files.push(ScannedFile {
+            relative_path,
+            path: path.to_path_buf(),
+            token,
         });
     }
+    scan
+}
+
+fn walk_error_path(err: &ignore::Error) -> Option<&Path> {
+    match err {
+        ignore::Error::WithPath { path, .. } => Some(path),
+        ignore::Error::Loop { child, .. } => Some(child),
+        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+            walk_error_path(err)
+        }
+        _ => None,
+    }
+}
+
+/// A stored document's identity and change token (no content).
+struct ExistingDoc {
+    relative_path: String,
+    token: (i64, i64),
+    content_hash: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IssueState {
+    Stale,
+    Preserved,
+    Unverified,
+    Pending,
+    Held,
+}
+
+impl IssueState {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Stale => "stale",
+            Self::Preserved => "preserved",
+            Self::Unverified => "unverified",
+            Self::Pending => "pending",
+            Self::Held => "held",
+        }
+    }
+}
+
+enum Action {
+    /// Same content under a new token: update the token only.
+    Touch {
+        docid: String,
+        token: (i64, i64),
+    },
+    Upsert {
+        docid: String,
+        doc: SourceDocument,
+        content_hash: String,
+        existed: bool,
+    },
+    /// Keep the stored row as it is, and record why.
+    Keep {
+        docid: String,
+        relative_path: String,
+        state: IssueState,
+        reason: String,
+    },
+    Pending {
+        relative_path: String,
+        reason: String,
+    },
+    Delete {
+        docid: String,
+    },
+}
+
+struct SourcePlan {
+    actions: Vec<Action>,
+    coverage: SourceCoverage,
+}
+
+/// Decides what to do with every scanned file and every stored document of
+/// one source. Content is read only for new or changed files (or all files
+/// when `reread_all`). A stored document is deleted only when its file is
+/// confirmed gone: the walk was complete for its directory and the path no
+/// longer exists. Unreadable or unseen files keep their last indexed content.
+fn plan_source(
+    scan: &SourceScan,
+    existing: &HashMap<String, ExistingDoc>,
+    reread_all: bool,
+    rebuild: bool,
+    confirm_deletions: bool,
+) -> SourcePlan {
+    let mut coverage = SourceCoverage {
+        source: scan.source.label().to_string(),
+        root: scan.root.display().to_string(),
+        root_present: scan.root_present,
+        traversal_complete: scan.traversal_complete(),
+        files_seen: scan.files.len(),
+        walk_errors: scan.walk_errors,
+        ..SourceCoverage::default()
+    };
+    let mut actions = Vec::new();
+    let mut seen_docids = HashSet::new();
+    let mut seen_paths = HashSet::new();
+
+    for file in &scan.files {
+        let docid = native_docid(scan.source, &scan.root_id, &file.relative_path);
+        seen_docids.insert(docid.clone());
+        seen_paths.insert(file.relative_path.as_str());
+        let prior = existing.get(&docid);
+        if let Some(action) =
+            plan_file(scan, file, docid, prior, reread_all, rebuild, &mut coverage)
+        {
+            actions.push(action);
+        }
+    }
+
+    let mut unseen: Vec<(&String, &ExistingDoc)> = existing
+        .iter()
+        .filter(|(docid, _)| !seen_docids.contains(*docid))
+        .collect();
+    unseen.sort_by(|a, b| a.0.cmp(b.0));
+    let mut confirmed = Vec::new();
+    for (docid, prior) in unseen {
+        let reason = if seen_paths.contains(prior.relative_path.as_str()) {
+            // The same file is now indexed under another root identity.
+            None
+        } else {
+            unconfirmed_deletion(scan, &prior.relative_path)
+        };
+        if let Some(reason) = reason {
+            coverage.unverified += 1;
+            actions.push(Action::Keep {
+                docid: docid.clone(),
+                relative_path: prior.relative_path.clone(),
+                state: IssueState::Unverified,
+                reason,
+            });
+        } else {
+            confirmed.push((docid, prior));
+        }
+    }
+
+    // Content that reappears under another path in this run was moved, not
+    // lost: it never counts toward the guard.
+    let added_hashes: HashSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Upsert {
+                content_hash,
+                existed: false,
+                ..
+            } => Some(content_hash.clone()),
+            _ => None,
+        })
+        .collect();
+    let vanished = confirmed
+        .iter()
+        .filter(|(_, prior)| !added_hashes.contains(&prior.content_hash))
+        .count();
+    let hold = !confirm_deletions && holds_deletions(vanished, existing.len());
+    if hold {
+        let reason = format!(
+            "{vanished} of {} indexed {} documents disappeared in one run",
+            existing.len(),
+            scan.source.label()
+        );
+        coverage.held_reason = Some(reason.clone());
+        for (docid, prior) in confirmed {
+            if added_hashes.contains(&prior.content_hash) {
+                coverage.deleted += 1;
+                actions.push(Action::Delete {
+                    docid: docid.clone(),
+                });
+            } else {
+                coverage.held += 1;
+                actions.push(Action::Keep {
+                    docid: docid.clone(),
+                    relative_path: prior.relative_path.clone(),
+                    state: IssueState::Held,
+                    reason: reason.clone(),
+                });
+            }
+        }
+    } else {
+        coverage.deleted += confirmed.len();
+        actions.extend(confirmed.into_iter().map(|(docid, _)| Action::Delete {
+            docid: docid.clone(),
+        }));
+    }
+
+    SourcePlan { actions, coverage }
+}
+
+/// The action for one listed file, or `None` when nothing changes.
+fn plan_file(
+    scan: &SourceScan,
+    file: &ScannedFile,
+    docid: String,
+    prior: Option<&ExistingDoc>,
+    reread_all: bool,
+    rebuild: bool,
+    coverage: &mut SourceCoverage,
+) -> Option<Action> {
+    let relative_path = file.relative_path.clone();
+    let token = match &file.token {
+        Ok(token) => *token,
+        Err(err) => {
+            count_read_error(coverage, err);
+            let reason = format!("could not stat file: {err}");
+            return Some(if prior.is_some() {
+                coverage.unverified += 1;
+                Action::Keep {
+                    docid,
+                    relative_path,
+                    state: IssueState::Unverified,
+                    reason,
+                }
+            } else {
+                coverage.pending += 1;
+                Action::Pending {
+                    relative_path,
+                    reason,
+                }
+            });
+        }
+    };
+
+    if !reread_all && prior.is_some_and(|prior| prior.token == token) {
+        coverage.unchanged += 1;
+        return None;
+    }
+
+    let content = match fs::read_to_string(&file.path) {
+        Ok(content) => content,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Removed between the walk and the read: confirm next run.
+            coverage.unverified += usize::from(prior.is_some());
+            return prior.map(|_| Action::Keep {
+                docid,
+                relative_path,
+                state: IssueState::Unverified,
+                reason: "file disappeared during the scan".to_string(),
+            });
+        }
+        Err(err) => {
+            tracing::warn!(path = %file.path.display(), error = %err, "memory source file could not be read; keeping indexed content");
+            count_read_error(coverage, &err);
+            let reason = format!("could not read file: {err}");
+            let Some(prior) = prior else {
+                coverage.pending += 1;
+                return Some(Action::Pending {
+                    relative_path,
+                    reason,
+                });
+            };
+            let state = if prior.token == token {
+                coverage.preserved += 1;
+                IssueState::Preserved
+            } else {
+                coverage.stale += 1;
+                IssueState::Stale
+            };
+            return Some(Action::Keep {
+                docid,
+                relative_path,
+                state,
+                reason,
+            });
+        }
+    };
+
+    let content_hash = sha256_hex(content.as_bytes());
+    if !rebuild && let Some(prior) = prior.filter(|p| p.content_hash == content_hash) {
+        if prior.token == token {
+            coverage.unchanged += 1;
+            return None;
+        }
+        coverage.touched += 1;
+        return Some(Action::Touch { docid, token });
+    }
+    if prior.is_some() {
+        coverage.updated += 1;
+    } else {
+        coverage.added += 1;
+    }
+    Some(Action::Upsert {
+        docid,
+        doc: SourceDocument {
+            source: scan.source,
+            file: display_file(scan.source, &relative_path),
+            title: title_from_markdown(&content).or_else(|| title_from_path(&relative_path)),
+            relative_path,
+            content,
+            mtime_ns: token.0,
+            size: token.1,
+            root_id: scan.root_id.clone(),
+        },
+        content_hash,
+        existed: prior.is_some(),
+    })
+}
+
+/// Why a stored document that the scan did not list cannot be deleted, or
+/// `None` when its file is confirmed gone.
+fn unconfirmed_deletion(scan: &SourceScan, relative_path: &str) -> Option<String> {
+    if !scan.root_present {
+        return Some("source root is missing".to_string());
+    }
+    if scan.is_blocked(relative_path) {
+        return Some("its directory could not be listed".to_string());
+    }
+    match fs::symlink_metadata(scan.root.join(relative_path)) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Ok(_) => Some("file exists but was not listed".to_string()),
+        Err(err) => Some(format!("could not confirm deletion: {err}")),
+    }
+}
+
+fn count_read_error(coverage: &mut SourceCoverage, err: &std::io::Error) {
+    *coverage
+        .read_errors
+        .entry(format!("{:?}", err.kind()))
+        .or_default() += 1;
+}
+
+/// Writes one source's plan. Returns its coverage and the chunks written.
+fn apply_plan(
+    conn: &Connection,
+    source: MemorySource,
+    plan: SourcePlan,
+    generation: i64,
+    indexed_at: &str,
+    rebuild: bool,
+) -> Result<(SourceCoverage, usize)> {
+    let SourcePlan {
+        actions,
+        mut coverage,
+    } = plan;
+    // One pass over the search table for every removed or replaced document:
+    // `chunk_fts.docid` is not indexed, so a delete per document would scan
+    // the whole table each time.
+    let mut cleared = Vec::new();
+    let mut deleted = Vec::new();
+    for action in &actions {
+        match action {
+            Action::Upsert {
+                docid,
+                existed: true,
+                ..
+            } if !rebuild => cleared.push(docid.as_str()),
+            Action::Delete { docid } => {
+                cleared.push(docid.as_str());
+                deleted.push(docid.as_str());
+            }
+            _ => {}
+        }
+    }
+    clear_documents(conn, &cleared, &deleted)?;
+
+    let mut chunks_written = 0usize;
+    let mut issues = Vec::new();
+    for action in actions {
+        match action {
+            Action::Touch { docid, token } => {
+                conn.execute(
+                    "UPDATE document SET source_mtime_ns = ?2, source_size = ?3, generation = ?4, indexed_at = ?5
+                     WHERE docid = ?1",
+                    params![docid, token.0, token.1, generation, indexed_at],
+                )?;
+            }
+            Action::Upsert {
+                docid,
+                doc,
+                content_hash,
+                ..
+            } => {
+                replace_document(conn, &docid, &doc, &content_hash, generation, indexed_at)?;
+                let chunks = chunk_markdown(&doc.content);
+                chunks_written += chunks.len();
+                // Old chunks were cleared above (or by the rebuild).
+                insert_chunks(conn, &docid, &doc, &content_hash, &chunks)?;
+            }
+            Action::Keep {
+                docid,
+                relative_path,
+                state,
+                reason,
+            } => {
+                if rebuild {
+                    chunks_written += rechunk_stored_document(conn, &docid)?;
+                }
+                issues.push((relative_path, state, reason));
+            }
+            Action::Pending {
+                relative_path,
+                reason,
+            } => issues.push((relative_path, IssueState::Pending, reason)),
+            Action::Delete { .. } => {}
+        }
+    }
+    write_source_issues(conn, source, &issues, indexed_at)?;
+    coverage.scanned_at = Some(indexed_at.to_string());
+    write_meta(
+        conn,
+        &source_scan_key(source.label()),
+        &serde_json::to_string(&coverage).context("serialize source coverage")?,
+    )?;
+    Ok((coverage, chunks_written))
+}
+
+/// Removes the chunks, search rows, and vector links of `cleared`, then the
+/// document rows of `deleted`, in a few set-based statements.
+fn clear_documents(conn: &Connection, cleared: &[&str], deleted: &[&str]) -> Result<()> {
+    if cleared.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS cleared_doc(docid TEXT PRIMARY KEY, remove INTEGER NOT NULL);
+         DELETE FROM cleared_doc;",
+    )?;
+    {
+        let mut stmt = conn
+            .prepare_cached("INSERT OR REPLACE INTO cleared_doc(docid, remove) VALUES(?1, ?2)")?;
+        for docid in cleared {
+            stmt.execute(params![docid, deleted.contains(docid)])?;
+        }
+    }
+    conn.execute_batch(
+        "DELETE FROM chunk_fts WHERE docid IN (SELECT docid FROM cleared_doc);
+         DELETE FROM chunk_vector WHERE chunk_id IN
+           (SELECT chunk_id FROM chunk WHERE docid IN (SELECT docid FROM cleared_doc));
+         DELETE FROM chunk WHERE docid IN (SELECT docid FROM cleared_doc);
+         DELETE FROM document WHERE docid IN (SELECT docid FROM cleared_doc WHERE remove = 1);
+         DELETE FROM cleared_doc;",
+    )?;
     Ok(())
+}
+
+fn source_scan_key(source: &str) -> String {
+    format!("source_scan:{source}")
+}
+
+/// Rebuilds the chunks of a stored document from its stored content.
+fn rechunk_stored_document(conn: &Connection, docid: &str) -> Result<usize> {
+    let doc = conn
+        .query_row(
+            "SELECT source, file, relative_path, title, content, content_hash, source_mtime_ns, source_size, root_id
+             FROM document WHERE docid = ?1",
+            [docid],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    SourceDocument {
+                        source: MemorySource::Thread,
+                        file: row.get(1)?,
+                        relative_path: row.get(2)?,
+                        title: row.get(3)?,
+                        content: row.get(4)?,
+                        mtime_ns: row.get(6)?,
+                        size: row.get(7)?,
+                        root_id: row.get(8)?,
+                    },
+                    row.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((label, mut doc, content_hash)) = doc else {
+        return Ok(0);
+    };
+    let Some(source) = MemorySource::from_label(&label) else {
+        return Ok(0);
+    };
+    doc.source = source;
+    let chunks = chunk_markdown(&doc.content);
+    insert_chunks(conn, docid, &doc, &content_hash, &chunks)?;
+    Ok(chunks.len())
+}
+
+fn write_source_issues(
+    conn: &Connection,
+    source: MemorySource,
+    issues: &[(String, IssueState, String)],
+    now: &str,
+) -> Result<()> {
+    let first_seen: HashMap<String, String> = {
+        let mut stmt = conn
+            .prepare("SELECT relative_path, first_seen_at FROM source_issue WHERE source = ?1")?;
+        let rows = stmt.query_map([source.label()], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    conn.execute(
+        "DELETE FROM source_issue WHERE source = ?1",
+        [source.label()],
+    )?;
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO source_issue(source, relative_path, state, reason, first_seen_at, last_seen_at)
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for (relative_path, state, reason) in issues {
+        let first = first_seen.get(relative_path).map_or(now, String::as_str);
+        stmt.execute(params![
+            source.label(),
+            relative_path,
+            state.label(),
+            reason,
+            first,
+            now
+        ])?;
+    }
+    Ok(())
+}
+
+/// Warnings for sources whose last scan could not read or see every file.
+fn coverage_warnings(sources: &[SourceCoverage]) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for coverage in sources {
+        let kept = coverage.kept_without_read();
+        if !coverage.root_present && kept > 0 {
+            warnings.push(format!(
+                "{} root is missing ({}); kept {kept} indexed documents unchanged",
+                coverage.source, coverage.root
+            ));
+            continue;
+        }
+        if coverage.walk_errors > 0 {
+            warnings.push(format!(
+                "{}: {} directories could not be listed; documents under them were kept",
+                coverage.source, coverage.walk_errors
+            ));
+        }
+        let unread = coverage.stale + coverage.preserved + coverage.pending;
+        if unread > 0 {
+            let kinds = coverage
+                .read_errors
+                .iter()
+                .map(|(kind, count)| format!("{kind}={count}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            warnings.push(format!(
+                "{}: {unread} files could not be read ({kinds}); kept the last indexed copy of {}, {} not indexed yet",
+                coverage.source,
+                coverage.stale + coverage.preserved,
+                coverage.pending
+            ));
+        }
+        if coverage.held > 0 {
+            warnings.push(format!(
+                "{}: mass-deletion guard kept {} documents whose files are gone ({}); they stay searchable. If the files come back, the next run clears this. If you removed them on purpose, run `zdx memory index --confirm-deletions {}`",
+                coverage.source,
+                coverage.held,
+                coverage.held_reason.as_deref().unwrap_or("bulk deletion"),
+                coverage.source
+            ));
+        }
+    }
+    warnings
 }
 
 fn display_file(source: MemorySource, relative_path: &str) -> String {
     match source {
         MemorySource::Thread => format!("thread://{relative_path}"),
         MemorySource::Note => format!("note://{relative_path}"),
-        MemorySource::Calendar => format!("calendar://{relative_path}"),
     }
 }
 
@@ -1064,7 +2084,6 @@ fn source_root(source: MemorySource, memory_config: &MemoryConfig) -> PathBuf {
     match source {
         MemorySource::Thread => config::paths::thread_exports_dir(),
         MemorySource::Note => memory_config.effective_notes_path(),
-        MemorySource::Calendar => memory_config.effective_daily_path(),
     }
 }
 
@@ -1195,10 +2214,12 @@ fn lexical_hits(
     overfetch: usize,
 ) -> Result<Vec<ChunkHit>> {
     let mut hits = fts_hits(conn, query, source, overfetch).unwrap_or_default();
+    // Rows of a retired source stay until the next index run removes them.
+    hits.retain(|hit| MemorySource::from_label(&hit.source).is_some());
     if hits.len() < overfetch {
         let mut seen: HashSet<String> = hits.iter().map(|hit| hit.docid.clone()).collect();
         for hit in like_hits(conn, query, source, overfetch)? {
-            if seen.insert(hit.docid.clone()) {
+            if MemorySource::from_label(&hit.source).is_some() && seen.insert(hit.docid.clone()) {
                 hits.push(hit);
             }
             if hits.len() >= overfetch {
@@ -1380,18 +2401,15 @@ fn replace_document(
     Ok(())
 }
 
-fn replace_chunks(
+/// Inserts a document's chunks. Callers clear old chunks first
+/// (`clear_documents`).
+fn insert_chunks(
     conn: &Connection,
     docid: &str,
     doc: &SourceDocument,
     content_hash: &str,
     chunks: &[String],
-    existed: bool,
 ) -> Result<()> {
-    if existed {
-        conn.execute("DELETE FROM chunk WHERE docid = ?1", [docid])?;
-        conn.execute("DELETE FROM chunk_fts WHERE docid = ?1", [docid])?;
-    }
     let mut chunk_stmt = conn.prepare_cached(
         "INSERT INTO chunk(chunk_id, docid, source, ordinal, text, content_hash) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
@@ -1418,13 +2436,6 @@ fn replace_chunks(
             text,
         ])?;
     }
-    Ok(())
-}
-
-fn delete_document(conn: &Connection, docid: &str) -> Result<()> {
-    conn.execute("DELETE FROM chunk_fts WHERE docid = ?1", [docid])?;
-    conn.execute("DELETE FROM chunk WHERE docid = ?1", [docid])?;
-    conn.execute("DELETE FROM document WHERE docid = ?1", [docid])?;
     Ok(())
 }
 
@@ -1480,16 +2491,20 @@ fn is_cache_corruption(err: &anyhow::Error) -> bool {
     })
 }
 
-fn ensure_schema(conn: &Connection, rebuild: bool) -> Result<()> {
+/// Creates missing tables. Only a schema version change drops data: that
+/// would also drop the last readable copy of files that cannot be read now,
+/// so add tables and columns in place instead of bumping `SCHEMA_VERSION`.
+fn ensure_schema(conn: &Connection) -> Result<()> {
     let version_ok = read_meta(conn, "schema_version")?.as_deref() == Some(SCHEMA_VERSION);
-    if rebuild || !version_ok {
+    if !version_ok {
         conn.execute_batch(
             "DROP TABLE IF EXISTS chunk_fts;
              DROP TABLE IF EXISTS chunk;
              DROP TABLE IF EXISTS document;
              DROP TABLE IF EXISTS embedding_profile;
              DROP TABLE IF EXISTS embedding_vector;
-             DROP TABLE IF EXISTS chunk_vector;",
+             DROP TABLE IF EXISTS chunk_vector;
+             DELETE FROM source_issue;",
         )?;
     }
     conn.execute_batch(CREATE_DATA_SQL)?;
@@ -1524,13 +2539,23 @@ fn write_meta_tx(conn: &Connection, key: &str, value: &str) -> Result<()> {
     write_meta(conn, key, value)
 }
 
-/// Existing document tokens: docid → `(source_mtime_ns, source_size)`.
-fn load_existing_documents(conn: &Connection) -> Result<HashMap<String, (i64, i64)>> {
-    let mut stmt = conn.prepare("SELECT docid, source_mtime_ns, source_size FROM document")?;
-    let rows = stmt.query_map([], |row| {
+/// Stored documents of one source, keyed by docid (no content).
+fn load_existing_documents(
+    conn: &Connection,
+    source: MemorySource,
+) -> Result<HashMap<String, ExistingDoc>> {
+    let mut stmt = conn.prepare(
+        "SELECT docid, relative_path, source_mtime_ns, source_size, content_hash
+         FROM document WHERE source = ?1",
+    )?;
+    let rows = stmt.query_map([source.label()], |row| {
         Ok((
             row.get::<_, String>(0)?,
-            (row.get::<_, i64>(1)?, row.get::<_, i64>(2)?),
+            ExistingDoc {
+                relative_path: row.get(1)?,
+                token: (row.get(2)?, row.get(3)?),
+                content_hash: row.get(4)?,
+            },
         ))
     })?;
     rows.collect::<rusqlite::Result<HashMap<_, _>>>()
@@ -1598,9 +2623,33 @@ fn is_stale_lock(path: &Path) -> bool {
         .is_some_and(|age| age > LOCK_STALE_AFTER)
 }
 
+/// Size of the documents an index run (re)writes, for the embedding preflight.
+#[derive(Default)]
+struct PreflightTally {
+    chunks: usize,
+    estimated_tokens: u64,
+    sources: BTreeSet<&'static str>,
+}
+
+impl PreflightTally {
+    fn add(
+        &mut self,
+        doc: &SourceDocument,
+        chunks: usize,
+        profile: Option<&ResolvedEmbeddingProfile>,
+    ) {
+        if profile.is_some_and(|profile| !profile.sources.contains(&doc.source)) {
+            return;
+        }
+        self.chunks += chunks;
+        self.estimated_tokens += estimate_tokens(&doc.content);
+        self.sources.insert(doc.source.label());
+    }
+}
+
 fn embedding_preflight(
     memory_config: &MemoryConfig,
-    docs: &[SourceDocument],
+    tally: &PreflightTally,
     requested: bool,
     dry_run: bool,
 ) -> EmbeddingIndexSummary {
@@ -1608,28 +2657,14 @@ fn embedding_preflight(
         .embeddings
         .as_ref()
         .and_then(|cfg| resolve_embedding_profile(cfg).ok());
-    let scoped_docs: Vec<&SourceDocument> = match &profile {
-        Some(profile) => docs
-            .iter()
-            .filter(|doc| profile.sources.contains(&doc.source))
-            .collect(),
-        None => docs.iter().collect(),
-    };
-    let chunks = scoped_docs
-        .iter()
-        .map(|doc| chunk_markdown(&doc.content).len())
-        .sum();
-    let estimated_tokens: u64 = scoped_docs
-        .iter()
-        .map(|doc| estimate_tokens(&doc.content))
-        .sum();
+    let chunks = tally.chunks;
+    let estimated_tokens = tally.estimated_tokens;
     let sources = profile.as_ref().map_or_else(
         || {
-            scoped_docs
+            tally
+                .sources
                 .iter()
-                .map(|doc| doc.source.label().to_string())
-                .collect::<HashSet<_>>()
-                .into_iter()
+                .map(|label| (*label).to_string())
                 .collect()
         },
         |profile| {
@@ -1696,6 +2731,8 @@ struct ResolvedEmbeddingProfile {
     api_key_env: &'static str,
     dimensions: Option<u32>,
     sources: Vec<MemorySource>,
+    /// Labels of removed sources still listed in the config; ignored.
+    retired_sources: Vec<String>,
     usd_per_million_tokens: f64,
     max_run_tokens: u64,
     /// Fingerprint over every input-affecting profile field; vectors are keyed
@@ -1744,7 +2781,12 @@ fn resolve_embedding_profile(
         bail!("[memory.embeddings] model must not be blank");
     }
     let mut sources = Vec::new();
+    let mut retired_sources = Vec::new();
     for label in &cfg.sources {
+        if RETIRED_SOURCES.contains(&label.as_str()) {
+            retired_sources.push(label.clone());
+            continue;
+        }
         let source = MemorySource::from_label(label)
             .with_context(|| format!("invalid [memory.embeddings] source '{label}'"))?;
         if !sources.contains(&source) {
@@ -1752,7 +2794,7 @@ fn resolve_embedding_profile(
         }
     }
     if sources.is_empty() {
-        bail!("[memory.embeddings] sources must list at least one of thread, note, calendar");
+        bail!("[memory.embeddings] sources must list at least one of thread, note");
     }
     if cfg.usd_per_million_tokens <= 0.0 {
         bail!("[memory.embeddings] usd_per_million_tokens must be positive");
@@ -1780,6 +2822,7 @@ fn resolve_embedding_profile(
         api_key_env,
         dimensions: cfg.dimensions,
         sources,
+        retired_sources,
         usd_per_million_tokens: cfg.usd_per_million_tokens,
         max_run_tokens: cfg.max_run_tokens,
         fingerprint,
@@ -2027,11 +3070,68 @@ async fn embed_batch_with_retry(
 }
 
 fn is_transient_embed_error(err: &anyhow::Error) -> bool {
-    let message = err.to_string();
-    ["with 500", "with 502", "with 503", "with 504", "with 429"]
+    let message = format!("{err:#}");
+    if message.contains("send embeddings request") {
+        return true;
+    }
+    let has_status = ["with 500", "with 502", "with 503", "with 504", "with 429"]
         .iter()
-        .any(|status| message.contains(status))
-        || message.contains("send embeddings request")
+        .any(|status| message.contains(status));
+    // A 429 for an exhausted account or billing problem never clears on retry.
+    has_status
+        && crate::providers::ProviderError::new(
+            crate::providers::ProviderErrorKind::HttpStatus,
+            message,
+        )
+        .is_retryable()
+}
+
+/// Chunks per source, and how many have a vector for `fingerprint`.
+fn embedding_coverage(
+    conn: &Connection,
+    fingerprint: &str,
+) -> Result<BTreeMap<String, (usize, usize)>> {
+    let mut stmt = conn.prepare(
+        "SELECT c.source, COUNT(*), COALESCE(SUM(v.input_hash IS NOT NULL), 0)
+         FROM chunk c
+         LEFT JOIN chunk_vector cv ON cv.chunk_id = c.chunk_id AND cv.profile_fingerprint = ?1
+         LEFT JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
+         GROUP BY c.source",
+    )?;
+    let rows = stmt.query_map([fingerprint], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            (
+                usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
+            ),
+        ))
+    })?;
+    rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+}
+
+/// Keeps `embedding_complete` true only while every allowlisted chunk has a
+/// vector for the stored profile. Lexical runs that change chunks clear it;
+/// with a matching profile configured it is recomputed exactly.
+fn refresh_embedding_complete(
+    conn: &Connection,
+    profile: Option<&ResolvedEmbeddingProfile>,
+    chunks_changed: bool,
+) -> Result<()> {
+    let stored = read_meta(conn, "embedding_fingerprint")?;
+    match profile.filter(|profile| stored.as_deref() == Some(profile.fingerprint.as_str())) {
+        Some(profile) => {
+            let coverage = embedding_coverage(conn, &profile.fingerprint)?;
+            let complete = profile.sources.iter().all(|source| {
+                coverage
+                    .get(source.label())
+                    .is_none_or(|(total, covered)| covered >= total)
+            });
+            write_meta(conn, "embedding_complete", if complete { "1" } else { "0" })
+        }
+        None if chunks_changed => write_meta(conn, "embedding_complete", "0"),
+        None => Ok(()),
+    }
 }
 
 /// Refreshes chunk-to-vector mappings, drops stale rows/orphan vectors, and/// records coverage state. Returns whether allowlisted coverage is complete.
@@ -2155,5 +3255,144 @@ mod tests {
         assert!(is_archive_or_trash_path("Foo/@Archive/Bar.md"));
         assert!(is_archive_or_trash_path("@Trash/Bar.md"));
         assert!(!is_archive_or_trash_path("Foo/Bar.md"));
+    }
+
+    #[test]
+    fn mass_deletion_guard_boundaries() {
+        // Nothing vanished.
+        assert!(!holds_deletions(0, 0));
+        assert!(!holds_deletions(0, 10));
+        // Every stored document vanished: held at any size.
+        assert!(holds_deletions(1, 1));
+        assert!(holds_deletions(3, 3));
+        // Small sources: fewer than five and not all is ordinary cleanup.
+        assert!(!holds_deletions(2, 3));
+        assert!(!holds_deletions(4, 5));
+        assert!(!holds_deletions(4, 18));
+        // Five or more and at least 20%.
+        assert!(holds_deletions(5, 6));
+        assert!(holds_deletions(5, 18));
+        assert!(holds_deletions(5, 25));
+        assert!(!holds_deletions(5, 26));
+        assert!(!holds_deletions(19, 100));
+        assert!(holds_deletions(20, 100));
+        assert!(!holds_deletions(66, 333));
+        assert!(holds_deletions(67, 333));
+        assert!(!holds_deletions(2473, 12_369));
+        assert!(holds_deletions(2474, 12_369));
+    }
+
+    fn embeddings_config(sources: &[&str]) -> crate::config::MemoryEmbeddingsConfig {
+        crate::config::MemoryEmbeddingsConfig {
+            provider: "openai".to_string(),
+            model: "test-embed".to_string(),
+            base_url: None,
+            dimensions: None,
+            sources: sources.iter().map(ToString::to_string).collect(),
+            usd_per_million_tokens: 0.02,
+            max_run_tokens: 1_000,
+        }
+    }
+
+    #[test]
+    fn retired_calendar_source_in_embedding_config_is_ignored() {
+        let profile = resolve_embedding_profile(&embeddings_config(&["note", "calendar"])).unwrap();
+        assert_eq!(profile.sources, vec![MemorySource::Note]);
+        assert_eq!(profile.retired_sources, vec!["calendar".to_string()]);
+        assert!(retired_sources_note(&profile).unwrap().contains("calendar"));
+
+        assert!(resolve_embedding_profile(&embeddings_config(&["calendar"])).is_err());
+        assert!(resolve_embedding_profile(&embeddings_config(&["bogus"])).is_err());
+    }
+
+    /// A store written before `calendar` was removed keeps working: its rows
+    /// are hidden from search at once and removed by the next index run,
+    /// without a rebuild and without touching notes or threads.
+    #[test]
+    fn retired_calendar_rows_are_hidden_then_purged() {
+        let home = crate::test_support::temp_zdx_home();
+        let notes = home.path().join("memory").join("Notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("Tern.md"), "# Tern\n\nsandwich tern colony\n").unwrap();
+        let memory_config = MemoryConfig::default();
+        index_memory(&memory_config, NativeMemoryIndexOptions::default()).unwrap();
+
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        let legacy = SourceDocument {
+            source: MemorySource::Note,
+            file: "calendar://2026-08-01.md".to_string(),
+            relative_path: "2026-08-01.md".to_string(),
+            title: Some("2026-08-01".to_string()),
+            content: "tern sighting in the daily log".to_string(),
+            mtime_ns: 1,
+            size: 1,
+            root_id: "legacy".to_string(),
+        };
+        // Every calendar row at once: purging a retired source is not a
+        // disappearance, so the mass-deletion guard never holds it.
+        for index in 0..8 {
+            let docid = format!("zdxmem:v1:calendar:{index:016}");
+            replace_document(&conn, &docid, &legacy, "hash", 1, "2026-08-01T00:00:00Z").unwrap();
+            insert_chunks(
+                &conn,
+                &docid,
+                &legacy,
+                "hash",
+                &chunk_markdown(&legacy.content),
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE document SET source = 'calendar' WHERE docid LIKE 'zdxmem:v1:calendar:%';
+             UPDATE chunk SET source = 'calendar' WHERE docid LIKE 'zdxmem:v1:calendar:%';
+             UPDATE chunk_fts SET source = 'calendar' WHERE docid LIKE 'zdxmem:v1:calendar:%';",
+        )
+        .unwrap();
+        drop(conn);
+
+        let search = |query: &str| {
+            search_memory(&NativeMemorySearchOptions {
+                query: query.to_string(),
+                limit: 10,
+                strategy: None,
+                source: None,
+                intent: None,
+                candidate_limit: None,
+                exclude_thread_id: None,
+            })
+            .unwrap()
+        };
+        let before = search("tern");
+        assert_eq!(before.results.len(), 1);
+        assert_eq!(before.results[0].source, "note");
+        assert!(
+            memory_status(&memory_config)
+                .unwrap()
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("retired memory sources"))
+        );
+
+        let summary = index_memory(&memory_config, NativeMemoryIndexOptions::default()).unwrap();
+        assert_eq!(summary.documents_removed, 8);
+        assert!(summary.sources.iter().all(|source| source.held == 0));
+        assert!(
+            summary
+                .warnings
+                .iter()
+                .any(|w| w.contains("removed 8 documents"))
+        );
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        assert_eq!(retired_document_count(&conn).unwrap(), 0);
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM chunk WHERE source = 'calendar')
+                      + (SELECT COUNT(*) FROM chunk_fts WHERE source = 'calendar')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0);
+        assert_eq!(search("tern").results.len(), 1);
     }
 }

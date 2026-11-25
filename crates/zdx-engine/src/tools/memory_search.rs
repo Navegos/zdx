@@ -17,7 +17,7 @@ const DEFAULT_LIMIT: usize = 10;
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "Memory_Search".to_string(),
-        description: "Search saved ZDX memory in the native SQLite index across Notes, Calendar, and exported conversation threads. Each hit returns the `path` it was indexed from, plus `thread_id` for threads. Read the best few before rephrasing the query: `Read` the path for notes and calendar, and `Read_Thread` the thread_id for threads, whose path is an export that only refreshes when the index runs. Set `source` to target one collection — use `note` for the user's Notes/Second Brain. To find a past conversation prefer Thread_Search; use `source: \"thread\"` here only to search threads alongside the other collections. Omit `strategy` for lexical search; `vector` and `hybrid` require a configured embedding profile and fail clearly without one. `intent` is not a filter and applies only to vector/hybrid. When the thread_id is known, call Read_Thread directly."
+        description: "Search saved ZDX memory in the native SQLite index across Notes and exported conversation threads. Each hit returns the `path` it was indexed from, plus `thread_id` for threads. Read the best few before rephrasing the query: `Read` the path for notes, and `Read_Thread` the thread_id for threads, whose path is an export that only refreshes when the index runs. Set `source` to target one collection — use `note` for the user's Notes/Second Brain. To find a past conversation prefer Thread_Search; use `source: \"thread\"` here only to search threads alongside notes. Omit `strategy` for lexical search; `vector` and `hybrid` require a configured embedding profile and fail clearly without one. `intent` is not a filter and applies only to vector/hybrid. When the thread_id is known, call Read_Thread directly."
             .to_string(),
         input_schema: json!({
             "type": "object",
@@ -39,8 +39,8 @@ pub fn definition() -> ToolDefinition {
                 },
                 "source": {
                     "type": "string",
-                    "description": "Optional memory source filter. Use `note` when the user asks to search/find in their notes or Second Brain; use `calendar` for calendar/daily notes; use `thread` for saved conversation transcripts. Omit to search all indexed memory sources.",
-                    "enum": ["thread", "note", "calendar"]
+                    "description": "Optional memory source filter. Use `note` when the user asks to search/find in their notes or Second Brain; use `thread` for saved conversation transcripts. Omit to search all indexed memory sources.",
+                    "enum": ["thread", "note"]
                 },
                 "intent": {
                     "type": "string",

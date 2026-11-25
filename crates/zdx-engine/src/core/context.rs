@@ -846,19 +846,12 @@ fn prompt_template_memory_collections() -> Vec<PromptTemplateMemoryCollection> {
             source: "saved ZDX threads".to_string(),
             contains: "exported user/assistant chat transcripts from saved ZDX conversation threads; each search result includes a native `zdxmem:v1:thread:*` docid".to_string(),
             search_tool: "Thread_Search".to_string(),
-            read_after: "Discover these with `Thread_Search`, not `Memory_Search`. Every thread hit carries a `thread_id`; pass it to `Read_Thread` with a specific goal. `Memory_Search` with `source: \"thread\"` is for searching threads alongside notes/calendar in one pass.".to_string(),
+            read_after: "Discover these with `Thread_Search`, not `Memory_Search`. Every thread hit carries a `thread_id`; pass it to `Read_Thread` with a specific goal. `Memory_Search` with `source: \"thread\"` is for searching threads alongside notes in one pass.".to_string(),
         },
         PromptTemplateMemoryCollection {
             name: "native-notes".to_string(),
             source: "Second Brain notes".to_string(),
             contains: "canonical Markdown notes under `$ZDX_MEMORY_ROOT/Notes`; each search result includes a native `zdxmem:v1:note:*` docid".to_string(),
-            search_tool: "Memory_Search".to_string(),
-            read_after: "Each hit returns the canonical `path`; open or edit that file with `Read`/`Edit` rather than trusting the snippet.".to_string(),
-        },
-        PromptTemplateMemoryCollection {
-            name: "native-calendar".to_string(),
-            source: "calendar notes".to_string(),
-            contains: "canonical Markdown calendar and daily notes under `$ZDX_MEMORY_ROOT/Calendar`; each search result includes a native `zdxmem:v1:calendar:*` docid".to_string(),
             search_tool: "Memory_Search".to_string(),
             read_after: "Each hit returns the canonical `path`; open or edit that file with `Read`/`Edit` rather than trusting the snippet.".to_string(),
         },
@@ -2571,9 +2564,7 @@ mod tests {
         assert!(runtime_context.contains("Loaded from configured memory root"));
         assert!(runtime_context.contains("<memory_index>"));
         assert!(!prompt.contains("Loaded from configured memory root"));
-        assert!(prompt.contains(
-            "Derive `Notes/`, `Calendar/`, and `Notes/MEMORY.md` paths under this root."
-        ));
+        assert!(prompt.contains("Derive `Notes/` and `Notes/MEMORY.md` paths under this root."));
         assert!(!prompt.contains("<memory_index>"));
     }
 
@@ -2899,11 +2890,10 @@ mod tests {
         assert!(rendered.contains("# Searchable Memory Collections"));
         assert!(rendered.contains("`native-threads`"));
         assert!(rendered.contains("`native-notes`"));
-        assert!(rendered.contains("`native-calendar`"));
+        assert!(!rendered.contains("native-calendar"));
         assert!(rendered.contains("zdxmem:v1:thread:"));
         assert!(rendered.contains("exported user/assistant chat transcripts"));
         assert!(rendered.contains("canonical Markdown notes"));
-        assert!(rendered.contains("calendar and daily notes"));
         assert!(rendered.contains("canonical `path`"));
         assert!(rendered.contains("`Read_Thread`"));
         assert!(rendered.contains("`thread_id`"));
@@ -3103,7 +3093,7 @@ mod tests {
         ));
         assert!(prompt.contains("`ZDX_THREAD_ID`: Identifier for the current thread/session."));
         assert!(prompt.contains(
-            "`ZDX_MEMORY_ROOT`: Root directory for memory storage. Derive `Notes/`, `Calendar/`, and `Notes/MEMORY.md` paths under this root."
+            "`ZDX_MEMORY_ROOT`: Root directory for memory storage. Derive `Notes/` and `Notes/MEMORY.md` paths under this root."
         ));
         assert!(prompt.contains("Tool arguments expand `$VAR` directly."));
         assert!(prompt.contains(

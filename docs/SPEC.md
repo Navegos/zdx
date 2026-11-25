@@ -676,18 +676,25 @@ ZDX loads project/user context inputs in this order before template rendering:
 
 - The configured memory root supports `~` expansion.
 - `memory.root` must be an absolute path or use `~/...`; other relative values are rejected.
-- Defaults place memory under `$ZDX_HOME/memory/`, with notes in `Notes/`, calendar notes in `Calendar/`, and the index at `Notes/MEMORY.md`.
-- The configured memory root is a container directory. Notes should live under `Notes/` or `Calendar/`; tools/skills should not create ad-hoc markdown files directly under the root.
+- Defaults place memory under `$ZDX_HOME/memory/`, with notes in `Notes/` and the index at `Notes/MEMORY.md`.
+- The configured memory root is a container directory. Notes should live under `Notes/`; tools/skills should not create ad-hoc markdown files directly under the root.
 - The `memory` skill provides full guidelines for working with memory notes (NotePlan-compatible conventions).
 
 ### Native memory search/index contracts
 
-- `zdx memory index` exports changed top-level thread transcripts to Markdown, refreshes derived thread metadata in `$ZDX_HOME/cache/threads.sqlite`, and builds `$ZDX_HOME/cache/memory.sqlite` over exported thread Markdown, `Notes/**/*.md`, and `Calendar/**/*.md`.
-- `threads.sqlite` and `memory.sqlite` are disposable caches. Canonical sources remain thread JSONL, exported thread Markdown, Notes Markdown, and Calendar Markdown.
-- Native memory docids use the disjoint grammar `zdxmem:v1:<source>:<hex16>`, where `<source>` is `thread`, `note`, or `calendar`. They are internal index identity and are not returned to callers.
+- `zdx memory index` exports changed top-level thread transcripts to Markdown, refreshes derived thread metadata in `$ZDX_HOME/cache/threads.sqlite`, and builds `$ZDX_HOME/cache/memory.sqlite` over exported thread Markdown and `Notes/**/*.md`. ZDX does not index a `Calendar/` folder: the former `calendar` source was removed. A store that still holds `calendar` rows keeps working: search hides them, and the next index run deletes them. `calendar` in `[memory.embeddings] sources` is ignored with a warning.
+- Canonical sources remain thread JSONL, exported thread Markdown, and Notes Markdown. `threads.sqlite` is a disposable cache. `memory.sqlite` is derived, but it also holds the last readable copy of source files that cannot be read now (for example iCloud placeholders), so no index run or `--rebuild` drops it.
+- Index runs are incremental and stat-first: a file whose `(mtime, size)` token matches the stored one is not read. New or changed files are read; same content under a new token updates only the token.
+- An index run deletes a document only when its file is confirmed gone: the source root exists, the walk listed its directory without error, and the path no longer exists. A missing root, a directory that cannot be listed, or a file that cannot be read never deletes anything. A changed file that cannot be read keeps its last indexed content (`stale`); a file that was never indexed and cannot be read is `pending`; a document whose file was not seen and not confirmed gone is `unverified`.
+- Mass-deletion guard: when one run's confirmed deletions in a source would remove every stored document of that source, or at least 5 documents that are also at least 20% of it, the run applies none of them. Those documents stay searchable and are reported as `held`, with the reason, on every run until their files return (the hold then clears with no re-read) or `zdx memory index --confirm-deletions <thread|note>` applies them. Only deletions whose content does not reappear under another path in the same run count, so moving or renaming folders is never held. `--force` and `--rebuild` do not bypass the guard, and removing rows of a retired source is not a deletion it counts.
+- `--force` re-reads every file; `--rebuild` also rewrites every chunk and search row. Both keep the indexed copy of files they cannot read (`preserved` when the file's token is unchanged). Stored vectors are kept and reused by content hash.
+- Each index run reports, per source, the files seen and the documents unchanged, added, updated, touched, deleted, stale, preserved, unverified, held, and pending (with the hold reason), plus walk and read errors by kind. The JSON summary is printed even when the `--embed` step fails, and the command then exits non-zero. A billing or exhausted-quota error from the embedding provider is not retried.
+- `zdx memory status` reports each source's state, root, documents, chunks, open issues, and last scan, and computes embedding coverage per source from the stored vectors. A lexical run that changes chunks clears the complete-coverage flag that vector/hybrid search requires.
+- Search results carry a warning when the last index run could not read or verify some source files, or held their deletion.
+- Native memory docids use the disjoint grammar `zdxmem:v1:<source>:<hex16>`, where `<source>` is `thread` or `note`. They are internal index identity and are not returned to callers.
 - `Memory_Search` and `zdx memory search` default to native lexical search when `strategy` is omitted; explicit `keyword` is also lexical. Explicit `vector`/`hybrid` require a complete configured embedding profile and fail clearly when embeddings are unavailable or coverage is incomplete. Agent searches never trigger corpus embedding; vector/hybrid queries embed only the query (plus optional intent) text and surface a warning that it was sent to the configured provider.
-- Every search hit carries the absolute canonical `path` of its source file, plus `thread_id` for thread hits. Callers read current canonical content — `Read` for notes/calendar paths, `Read_Thread` for thread IDs — rather than an indexed snapshot, which lags its sources between index runs.
-- Notes and Calendar indexing excludes `@Archive` and `@Trash` by default and rejects paths that escape the configured memory roots.
+- Every search hit carries the absolute canonical `path` of its source file, plus `thread_id` for thread hits. Callers read current canonical content — `Read` for note paths, `Read_Thread` for thread IDs — rather than an indexed snapshot, which lags its sources between index runs.
+- Notes indexing excludes `@Archive` and `@Trash` by default and rejects paths that escape the configured memory root.
 - Hosted corpus embedding is opt-in only through `zdx memory index --embed` with a complete `[memory.embeddings]` profile (provider, model, source allowlist, `usd_per_million_tokens` pricing source, hard `max_run_tokens` budget); `--dry-run` preflights pending/cached inputs, token estimate, and cost without provider calls or writes. Runs whose conservative estimate exceeds the token budget refuse to upload. Vectors are stored per `(input_hash, profile_fingerprint)` so unchanged inputs are never re-purchased and interrupted runs resume; estimated cost is always reported and actual tokens/cost when the provider reports usage.
 
 ### Contracts
@@ -700,7 +707,7 @@ ZDX loads project/user context inputs in this order before template rendering:
 - Memory is optional. Missing `MEMORY.md` does not fail startup and does not inject memory blocks.
 - `MEMORY.md` load failures are warnings (non-fatal).
 - `MEMORY.md` content is capped at 16 KiB with truncation warning.
-- Only `MEMORY.md` index content is injected. Detailed memory lives under the configured memory root (`Notes/` + `Calendar/`) and is accessed on-demand via the `memory` skill.
+- Only `MEMORY.md` index content is injected. Detailed memory lives under the configured memory root (`Notes/`) and is accessed on-demand via the `memory` skill.
 - Runtime exposes the configured memory root to tools/skills via `ZDX_MEMORY_ROOT`.
 - Built-in template emits a `## Memory` section (with `<memory_contract>` and `<memory_index>` blocks) only when memory index content is present.
 - The shared prompt has no separate memory-save suggestion block. The TUI and Telegram instruction layers put memory-save offers in their `<followups>` suggested replies; other surfaces make no proactive offer.

@@ -20,6 +20,7 @@ mod imagine;
 mod jobs_go;
 mod jobs_run;
 mod login_logout;
+mod memory_coverage;
 mod memory_embed;
 mod memory_relevance;
 mod model_selection;

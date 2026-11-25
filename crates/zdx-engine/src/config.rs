@@ -735,7 +735,7 @@ impl Default for ExternalWorkerConfig {
 /// Memory system configuration.
 ///
 /// Configures the root directory for memory storage.
-/// ZDX derives notes, calendar, and index paths under this root.
+/// ZDX derives the notes and index paths under this root.
 /// Defaults to `$ZDX_HOME/memory/` when unconfigured.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
@@ -780,8 +780,8 @@ pub struct MemoryEmbeddingsConfig {
     #[serde(default)]
     pub dimensions: Option<u32>,
     /// Source allowlist: which memory sources may be uploaded for corpus
-    /// embedding. Valid values: `thread`, `note`, `calendar`. Must be
-    /// non-empty.
+    /// embedding. Valid values: `thread`, `note`. Must be non-empty. The
+    /// retired `calendar` value is accepted and ignored.
     pub sources: Vec<String>,
     /// Pricing used for cost estimates, in USD per million input tokens.
     /// This config value is the pricing source of record for cost reporting.
@@ -808,11 +808,6 @@ impl MemoryConfig {
     /// Returns the effective notes path derived from the memory root.
     pub fn effective_notes_path(&self) -> std::path::PathBuf {
         self.effective_root_path().join("Notes")
-    }
-
-    /// Returns the effective daily notes path derived from the memory root.
-    pub fn effective_daily_path(&self) -> std::path::PathBuf {
-        self.effective_root_path().join("Calendar")
     }
 
     /// Returns the effective memory index file path derived from the memory root.
@@ -1068,7 +1063,7 @@ pub struct Config {
     #[serde(default)]
     pub prompt_template: PromptTemplateConfig,
 
-    /// Memory system configuration (root directory with derived notes/calendar/index paths)
+    /// Memory system configuration (root directory with derived notes/index paths)
     #[serde(default)]
     pub memory: MemoryConfig,
 
@@ -3678,10 +3673,6 @@ language = "pt"
         assert_eq!(
             config.memory.effective_notes_path(),
             dir.path().join("memory-root").join("Notes")
-        );
-        assert_eq!(
-            config.memory.effective_daily_path(),
-            dir.path().join("memory-root").join("Calendar")
         );
         assert_eq!(
             config.memory.effective_index_file(),
