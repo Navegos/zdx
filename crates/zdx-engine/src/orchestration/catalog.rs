@@ -469,13 +469,90 @@ pub fn resumable_threads(
     root: &Path,
     managed_workers: &[String],
 ) -> Vec<thread_persistence::ThreadSummary> {
-    let root = root.display().to_string();
     all.into_iter()
-        .filter(|thread| !thread.id.starts_with("telegram-"))
-        .filter(|thread| !managed_workers.contains(&thread.id))
-        .filter(|thread| thread.root_path.as_deref() == Some(root.as_str()))
+        .filter(|thread| resumable_in(thread, root, managed_workers))
         .take(RESUMABLE_CAP)
         .collect()
+}
+
+/// One thread under the [`resumable`] rule: no `telegram-*` thread, no
+/// managed worker, stored root equal to `root`.
+fn resumable_in(
+    thread: &thread_persistence::ThreadSummary,
+    root: &Path,
+    managed_workers: &[String],
+) -> bool {
+    !thread.id.starts_with("telegram-")
+        && !managed_workers.contains(&thread.id)
+        && thread.root_path.as_deref() == Some(root.display().to_string().as_str())
+}
+
+/// `{reply:"catalog"}` body of `{kind:"reopen"}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReopenThread {
+    pub id: String,
+    /// The stored title; `None` when the thread has none yet.
+    pub title: Option<String>,
+    /// The thread's stored root, which its turns run in.
+    pub root: PathBuf,
+}
+
+/// Checks that an interactive client in `root` may reopen `thread_id` and
+/// continue it (the ACP agent's `session/load`): the [`resumable`] rule
+/// (no Telegram conversation, no managed worker, the same project root),
+/// and a top-level ordinary thread of its own: no subagent or helper run,
+/// no worker, no persistent profile, no alias. It reads only metadata.
+///
+/// # Errors
+/// `not_found` for a missing thread, `invalid` for a bad id or root or a
+/// thread outside the rule, with the reason.
+pub fn reopen(root: &Path, thread_id: &str, managed_workers: &[String]) -> Result<ReopenThread> {
+    validate_thread_id(thread_id)?;
+    let missing = || {
+        coded(
+            ErrorCode::NotFound,
+            format!("no thread {thread_id} to reopen"),
+        )
+    };
+    if !thread_persistence::thread_exists(thread_id) {
+        return Err(missing());
+    }
+    let summary = thread_persistence::read_thread_summary_cached(thread_id)?.ok_or_else(missing)?;
+    let refuse = |why: &str| {
+        Err(coded(
+            ErrorCode::Invalid,
+            format!("thread {thread_id} cannot be reopened here: {why}"),
+        ))
+    };
+    if summary.id.starts_with("telegram-") {
+        return refuse("it is a Telegram conversation");
+    }
+    if summary.is_child_run() {
+        return refuse("it is a subagent or helper run");
+    }
+    if summary.is_worker() || managed_workers.contains(&summary.id) {
+        return refuse("it is a worker thread");
+    }
+    if summary.subagent_name.is_some() {
+        return refuse("it runs a persistent profile");
+    }
+    if summary.alias_to.is_some() || summary.worker_topic {
+        return refuse("it points to another thread");
+    }
+    let root = root.canonicalize().map_err(|err| {
+        coded(
+            ErrorCode::Invalid,
+            format!("root {} cannot be used: {err}", root.display()),
+        )
+    })?;
+    if !resumable_in(&summary, &root, managed_workers) {
+        return refuse("it belongs to another project directory");
+    }
+    Ok(ReopenThread {
+        title: summary.title,
+        id: summary.id,
+        root,
+    })
 }
 
 /// Checks that `source` can be resumed in a new topic (exists, is no
@@ -867,8 +944,25 @@ pub enum CatalogQuery {
     ResumeSource {
         thread_id: String,
     },
+    /// A thread an interactive client may reopen ([`reopen`]).
+    Reopen {
+        root: PathBuf,
+        thread_id: String,
+    },
     ThreadStatus(StatusQuery),
     CustomCommands(CommandsQuery),
+}
+
+fn managed_workers(workers: Option<&WorkerManager>) -> Vec<String> {
+    workers
+        .map(|manager| {
+            manager
+                .list_all()
+                .into_iter()
+                .map(|worker| worker.thread_id)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Answers one catalog query. `workers` is the service's manager (managed
@@ -894,16 +988,10 @@ pub fn catalog(query: CatalogQuery, workers: Option<&WorkerManager>) -> Result<s
             serde_json::to_value(launcher(&root, orchestrator))?
         }
         CatalogQuery::Resumable { root } => {
-            let managed: Vec<String> = workers
-                .map(|manager| {
-                    manager
-                        .list_all()
-                        .into_iter()
-                        .map(|worker| worker.thread_id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            serde_json::json!({ "threads": resumable(&root, &managed)? })
+            serde_json::json!({ "threads": resumable(&root, &managed_workers(workers))? })
+        }
+        CatalogQuery::Reopen { root, thread_id } => {
+            serde_json::to_value(reopen(&root, &thread_id, &managed_workers(workers))?)?
         }
         CatalogQuery::ResumeSource { thread_id } => {
             serde_json::json!({ "title": resume_source(&thread_id)? })
@@ -978,6 +1066,70 @@ mod tests {
         let mut plain = thread_persistence::Thread::with_id("plain".to_string()).unwrap();
         plain.set_title(Some("Release".to_string())).unwrap();
         assert_eq!(resume_source("plain").unwrap().as_deref(), Some("Release"));
+    }
+
+    #[test]
+    fn reopen_allows_only_top_level_ordinary_threads_of_the_root() {
+        let home = crate::test_support::temp_zdx_home();
+        let root = home.path().join("project");
+        let other = home.path().join("other");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let root = root.canonicalize().unwrap();
+        let write = |id: &str, root: &Path| {
+            let mut thread = thread_persistence::Thread::with_id(id.to_string()).unwrap();
+            thread.set_root_path(root).unwrap();
+            thread
+        };
+        let child = |id: &str, parent: Option<&str>, origin: Option<&str>| {
+            let mut thread = thread_persistence::Thread::with_id(id.to_string()).unwrap();
+            thread.set_origin(
+                origin.map(str::to_string),
+                parent.map(str::to_string),
+                origin.map(|_| "explorer".to_string()),
+            );
+            thread.set_root_path(&root).unwrap();
+        };
+        let mut plain = write("plain", &root);
+        plain.set_title(Some("Fix the parser".to_string())).unwrap();
+        write("telegram-1-topic-2", &root);
+        write("elsewhere", &other);
+        write("managed", &root);
+        write("profile", &root)
+            .set_persistent_profile("orchestrator")
+            .unwrap();
+        write("alias", &root)
+            .set_alias(Some("plain".to_string()))
+            .unwrap();
+        child("child", Some("plain"), Some("subagent"));
+        child("worker", Some("plain"), None);
+
+        let managed = ["managed".to_string()];
+        let code = |id: &str| {
+            super::super::thread_ops::error_code(&reopen(&root, id, &managed).unwrap_err())
+        };
+        let ok = reopen(&root, "plain", &managed).unwrap();
+        assert_eq!(
+            ok,
+            ReopenThread {
+                id: "plain".to_string(),
+                title: Some("Fix the parser".to_string()),
+                root: root.clone(),
+            }
+        );
+        assert_eq!(code("missing"), Some(ErrorCode::NotFound));
+        assert_eq!(code("../plain"), Some(ErrorCode::Invalid));
+        for refused in [
+            "telegram-1-topic-2",
+            "elsewhere",
+            "managed",
+            "profile",
+            "alias",
+            "child",
+            "worker",
+        ] {
+            assert_eq!(code(refused), Some(ErrorCode::Invalid), "{refused}");
+        }
     }
 
     #[test]

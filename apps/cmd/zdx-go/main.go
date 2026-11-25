@@ -11,6 +11,7 @@
 //	quota    live subscription quotas (`zdx quota`)
 //	jobs     the jobs program (`zdx jobs`, and the scheduler service)
 //	git      the Git views as JSON (`zdx git`)
+//	acp      the Agent Client Protocol agent for editors (`zdx acp`)
 //	version  print the zdx version this binary was built with
 package main
 
@@ -19,6 +20,7 @@ import (
 	"io"
 	"os"
 
+	acp "github.com/tallesborges/zdx/apps/acp/cli"
 	gateway "github.com/tallesborges/zdx/apps/gateway/cli"
 	monitor "github.com/tallesborges/zdx/apps/monitor/cli"
 	git "github.com/tallesborges/zdx/apps/shared/gitview/cli"
@@ -36,6 +38,7 @@ const usage = `usage: zdx-go <command> ARGS
   quota    live subscription quotas (zdx quota)
   jobs     the jobs program (zdx jobs, and the scheduler service)
   git      the Git views as JSON (zdx git)
+  acp      the Agent Client Protocol agent for editors (zdx acp)
   version  print the zdx version this binary was built with
 
 Run these through zdx; it passes --root, ZDX_HOME, and ZDX_BIN.`
@@ -47,6 +50,7 @@ var commands = map[string]func([]string) int{
 	"quota":   quota.Main,
 	"jobs":    jobs.Main,
 	"git":     git.Main,
+	"acp":     acp.Main,
 }
 
 func main() {

@@ -123,6 +123,8 @@ pub enum OrdinaryLayer {
     Telegram,
     /// An interactive terminal chat ([`super::protocol::Submit::chat`]).
     Chat,
+    /// An editor's agent panel ([`super::protocol::Submit::acp`]).
+    Acp,
     /// Non-interactive: nobody answers while it runs.
     Exec,
 }
@@ -140,6 +142,7 @@ pub fn prepare_ordinary_turn(
     let layer = match layer {
         OrdinaryLayer::Telegram => crate::prompts::TELEGRAM_INSTRUCTION_LAYER,
         OrdinaryLayer::Chat => crate::prompts::CHAT_INSTRUCTION_LAYER,
+        OrdinaryLayer::Acp => crate::prompts::ACP_INSTRUCTION_LAYER,
         OrdinaryLayer::Exec => crate::prompts::EXEC_INSTRUCTION_LAYER,
     }
     .trim();

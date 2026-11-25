@@ -18,7 +18,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"github.com/tallesborges/zdx/apps/tui/internal/engine"
+	engine "github.com/tallesborges/zdx/apps/shared/chat"
 	"github.com/tallesborges/zdx/apps/tui/internal/ui"
 )
 

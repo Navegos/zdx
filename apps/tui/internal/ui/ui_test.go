@@ -12,9 +12,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	engine "github.com/tallesborges/zdx/apps/shared/chat"
 	"github.com/tallesborges/zdx/apps/shared/sandbox"
 	"github.com/tallesborges/zdx/apps/shared/transcript"
-	"github.com/tallesborges/zdx/apps/tui/internal/engine"
 )
 
 func TestMain(m *testing.M) { os.Exit(sandbox.Main(m.Run)) }
@@ -128,7 +128,7 @@ func (f *fakeBackend) UpdateThread(_ context.Context, u engine.Update) (engine.U
 	f.updates = append(f.updates, u)
 	return engine.Updated{}, nil
 }
-func (f *fakeBackend) GenerateTitle(context.Context, string, string) (string, error) {
+func (f *fakeBackend) AutoTitle(context.Context, string, string) (string, error) {
 	return "A title", nil
 }
 func (f *fakeBackend) Picker(context.Context, string) (engine.Picker, error) {

@@ -342,6 +342,7 @@ impl Engine {
                     ordinary: kind == ThreadKind::Ordinary,
                     rerun: false,
                     chat: false,
+                    acp: false,
                     model: None,
                     route: Some(route),
                     text,

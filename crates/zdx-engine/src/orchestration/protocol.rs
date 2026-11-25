@@ -86,6 +86,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_CATALOG,
     CAPABILITY_SET_CHAT_MODEL,
     CAPABILITY_CHAT_SUBMIT,
+    CAPABILITY_ACP_SUBMIT,
+    CAPABILITY_REOPEN_THREAD,
     CAPABILITY_SUBSCRIBE_THREAD,
 ];
 
@@ -93,6 +95,11 @@ pub const CAPABILITIES: &[&str] = &[
 pub const CAPABILITY_ORDINARY_SUBMIT: &str = "ordinary_submit";
 /// `Submit::chat`: an ordinary turn of an interactive terminal chat.
 pub const CAPABILITY_CHAT_SUBMIT: &str = "chat_submit";
+/// [`Submit::acp`].
+pub const CAPABILITY_ACP_SUBMIT: &str = "acp_submit";
+/// `catalog` `{kind:"reopen"}`: whether an interactive client may reopen a
+/// thread ([`super::catalog::reopen`]).
+pub const CAPABILITY_REOPEN_THREAD: &str = "reopen_thread";
 /// `Request::Subscribe::thread_id`: one thread's events only.
 pub const CAPABILITY_SUBSCRIBE_THREAD: &str = "subscribe_thread";
 /// [`Request::UpdateThread`].
@@ -183,6 +190,11 @@ pub struct Submit {
     /// surface and activity kind `chat`. Needs `ordinary` and no `route`.
     #[serde(default)]
     pub chat: bool,
+    /// Run the ordinary turn for an editor's agent panel (the Go ACP agent):
+    /// the ACP instruction layer, and surface and activity kind `acp`. Needs
+    /// `ordinary` and no `route`; excludes `chat`.
+    #[serde(default)]
+    pub acp: bool,
     /// Model spec stored on a new thread, so every later turn keeps it.
     #[serde(default)]
     pub model: Option<String>,

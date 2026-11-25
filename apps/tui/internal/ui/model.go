@@ -6,7 +6,6 @@ package ui
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"os"
@@ -20,9 +19,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	engine "github.com/tallesborges/zdx/apps/shared/chat"
 	"github.com/tallesborges/zdx/apps/shared/protocol"
 	"github.com/tallesborges/zdx/apps/shared/transcript"
-	"github.com/tallesborges/zdx/apps/tui/internal/engine"
 )
 
 var (
@@ -58,7 +57,7 @@ type Backend interface {
 	Subscribe(ctx context.Context, threadID string) (*engine.Subscription, error)
 	Cancel(ctx context.Context, threadID string, clearQueue bool) error
 	UpdateThread(ctx context.Context, u engine.Update) (engine.Updated, error)
-	GenerateTitle(ctx context.Context, threadID, text string) (string, error)
+	AutoTitle(ctx context.Context, threadID, text string) (string, error)
 	Picker(ctx context.Context, threadID string) (engine.Picker, error)
 	Status(ctx context.Context, threadID string) (engine.ThreadStatus, error)
 	Threads(ctx context.Context) ([]transcript.ThreadListItem, error)
@@ -198,13 +197,7 @@ func New(ctx context.Context, be Backend, opts Options) *Model {
 	return m
 }
 
-func newThreadID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = b[6]&0x0f | 0x40
-	b[8] = b[8]&0x3f | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
+func newThreadID() string { return engine.NewThreadID() }
 
 // Messages.
 type (
@@ -817,13 +810,9 @@ func (m *Model) loadFollowups(finalText string) tea.Cmd {
 func (m *Model) autoTitle(text string) tea.Cmd {
 	ctx, be, id, gen := m.threadCtx, m.be, m.threadID, m.gen
 	return func() tea.Msg {
-		t, err := be.GenerateTitle(ctx, id, text)
-		if err != nil || strings.TrimSpace(t) == "" {
+		t, err := be.AutoTitle(ctx, id, text)
+		if err != nil || t == "" {
 			return nil
-		}
-		t = strings.TrimSpace(t)
-		if _, err := be.UpdateThread(ctx, engine.Update{ThreadID: id, Title: ptrPtr(t)}); err != nil {
-			return noticeMsg{text: "title: " + errText(err)}
 		}
 		return titledMsg{gen: gen, title: t}
 	}

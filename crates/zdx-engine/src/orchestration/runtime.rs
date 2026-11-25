@@ -51,6 +51,35 @@ pub const ACTIVITY_KIND: &str = "orchestrator";
 /// Surface and activity kind of an interactive terminal chat's turns
 /// ([`Submit::chat`]).
 pub const CHAT_ACTIVITY_KIND: &str = "chat";
+/// Surface and activity kind of an editor agent panel's turns
+/// ([`Submit::acp`]).
+pub const ACP_ACTIVITY_KIND: &str = "acp";
+
+/// The client an unrouted ordinary turn is for, from its submit
+/// ([`Submit::chat`], [`Submit::acp`]); it picks the instruction layer and
+/// the surface. A routed turn is the bot's whatever this says.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum OrdinaryClient {
+    /// No interactive client: the non-interactive layer.
+    #[default]
+    Service,
+    /// The terminal chat.
+    Chat,
+    /// An editor's agent panel.
+    Acp,
+}
+
+impl OrdinaryClient {
+    fn of(submit: &Submit) -> Self {
+        if submit.acp {
+            Self::Acp
+        } else if submit.chat {
+            Self::Chat
+        } else {
+            Self::Service
+        }
+    }
+}
 
 /// Longest a renderer may hold a thread after a turn before it continues.
 const RELEASE_TIMEOUT: Duration = Duration::from_mins(10);
@@ -72,8 +101,9 @@ pub struct TurnRequest {
     /// An ordinary agent thread ([`Submit::ordinary`]), not a persistent
     /// profile.
     pub ordinary: bool,
-    /// An ordinary turn of an interactive terminal chat ([`Submit::chat`]).
-    pub chat: bool,
+    /// The interactive client of an ordinary turn ([`Submit::chat`],
+    /// [`Submit::acp`]).
+    pub client: OrdinaryClient,
     /// Run on the persisted history without recording a user message
     /// ([`Submit::rerun`]); `text` and `images` are empty.
     pub rerun: bool,
@@ -159,7 +189,7 @@ struct TurnSetup {
     route: Option<Route>,
     config_root: PathBuf,
     ordinary: bool,
-    chat: bool,
+    client: OrdinaryClient,
     run_lease: Option<Arc<ThreadRunLease>>,
 }
 
@@ -219,9 +249,9 @@ struct Running {
 struct ThreadEntry {
     /// Runs as an ordinary agent thread ([`Submit::ordinary`]).
     ordinary: bool,
-    /// Its ordinary turns are an interactive chat's ([`Submit::chat`]); the
-    /// latest submit decides.
-    chat: bool,
+    /// The interactive client of its ordinary turns ([`Submit::chat`],
+    /// [`Submit::acp`]); the latest submit decides.
+    client: OrdinaryClient,
     config_root: PathBuf,
     route: Option<Route>,
     queue: VecDeque<Input>,
@@ -237,7 +267,7 @@ impl ThreadEntry {
     fn new(config_root: PathBuf) -> Self {
         Self {
             ordinary: false,
-            chat: false,
+            client: OrdinaryClient::Service,
             config_root,
             route: None,
             queue: VecDeque::new(),
@@ -510,10 +540,20 @@ impl Engine {
         } else if submit.text.trim().is_empty() && submit.images.is_empty() {
             return Err(coded(ErrorCode::Invalid, "message is empty"));
         }
-        if submit.chat && (!submit.ordinary || submit.route.is_some()) {
+        if submit.chat && submit.acp {
             return Err(coded(
                 ErrorCode::Invalid,
-                "`chat` applies only to an ordinary thread without a route",
+                "`chat` and `acp` name different clients; send one",
+            ));
+        }
+        let client = OrdinaryClient::of(&submit);
+        if client != OrdinaryClient::Service && (!submit.ordinary || submit.route.is_some()) {
+            return Err(coded(
+                ErrorCode::Invalid,
+                format!(
+                    "`{}` applies only to an ordinary thread without a route",
+                    if submit.acp { "acp" } else { "chat" }
+                ),
             ));
         }
         let root = submit
@@ -544,9 +584,9 @@ impl Engine {
                 ),
             ));
         }
-        // A chat turn must not take the route a Telegram submit left on the
-        // thread: its reply would be held for the bot.
-        if submit.chat
+        // A chat or editor turn must not take the route a Telegram submit
+        // left on the thread: its reply would be held for the bot.
+        if client != OrdinaryClient::Service
             && let Some(id) = submit.thread_id.as_deref()
             && threads.get(id).is_some_and(|entry| entry.route.is_some())
         {
@@ -592,7 +632,7 @@ impl Engine {
             });
         }
         entry.ordinary = submit.ordinary;
-        entry.chat = submit.chat;
+        entry.client = client;
         entry.config_root = root;
         if submit.route.is_some() {
             entry.route = submit.route;
@@ -1104,12 +1144,12 @@ impl Engine {
                             entry.route,
                             entry.config_root.clone(),
                             entry.ordinary,
-                            entry.chat,
+                            entry.client,
                         ))
                     }
                 }
             };
-            let Some((turn_id, cancel, steer, batch, route, config_root, ordinary, chat)) = next
+            let Some((turn_id, cancel, steer, batch, route, config_root, ordinary, client)) = next
             else {
                 let _ = self.control.send(Control::ThreadIdle(thread_id));
                 return;
@@ -1147,7 +1187,7 @@ impl Engine {
                         route,
                         config_root,
                         ordinary,
-                        chat,
+                        client,
                         run_lease: Some(run_lease),
                     },
                 )
@@ -1389,7 +1429,7 @@ impl Engine {
             route,
             config_root,
             ordinary,
-            chat,
+            client,
             run_lease,
         } = setup;
         let kind = if batch.iter().all(Input::is_worker_update) {
@@ -1432,7 +1472,7 @@ impl Engine {
         let run = (self.runner)(TurnRequest {
             thread_id: thread_id.to_string(),
             ordinary,
-            chat,
+            client,
             rerun,
             config_root,
             route,
@@ -1971,7 +2011,7 @@ async fn run_profile_turn(request: TurnRequest) {
     let TurnRequest {
         thread_id,
         ordinary: _,
-        chat: _,
+        client: _,
         rerun: _,
         config_root,
         route,
@@ -2091,7 +2131,7 @@ async fn run_ordinary_turn(request: TurnRequest) {
     let TurnRequest {
         thread_id,
         ordinary: _,
-        chat,
+        client,
         rerun,
         config_root,
         route,
@@ -2105,12 +2145,11 @@ async fn run_ordinary_turn(request: TurnRequest) {
         run_lease,
     } = request;
     let input = (!rerun).then_some((text, images.as_slice()));
-    let layer = if route.is_some() {
-        OrdinaryLayer::Telegram
-    } else if chat {
-        OrdinaryLayer::Chat
-    } else {
-        OrdinaryLayer::Exec
+    let layer = match (route, client) {
+        (Some(_), _) => OrdinaryLayer::Telegram,
+        (None, OrdinaryClient::Chat) => OrdinaryLayer::Chat,
+        (None, OrdinaryClient::Acp) => OrdinaryLayer::Acp,
+        (None, OrdinaryClient::Service) => OrdinaryLayer::Exec,
     };
     let prepared = match prepare_ordinary_turn(&thread_id, &config_root, layer, input, run_lease) {
         Ok(prepared) => prepared,
@@ -2121,10 +2160,12 @@ async fn run_ordinary_turn(request: TurnRequest) {
         }
     };
     // Routed turns are the bot's topics and keep its surface and activity
-    // kind, chat turns the terminal chat's; others run as this service's.
+    // kind, chat and editor turns their client's; others run as this
+    // service's.
     let surface = match layer {
         OrdinaryLayer::Telegram => "telegram",
         OrdinaryLayer::Chat => CHAT_ACTIVITY_KIND,
+        OrdinaryLayer::Acp => ACP_ACTIVITY_KIND,
         OrdinaryLayer::Exec => ACTIVITY_KIND,
     };
     let options = AgentOptions {
@@ -2558,6 +2599,7 @@ mod tests {
             ordinary: false,
             rerun: false,
             chat: false,
+            acp: false,
             model: None,
             route,
             text: text.to_string(),
@@ -2692,16 +2734,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_submits_reach_the_runner_only_as_unrouted_ordinary_turns() {
+    #[allow(clippy::too_many_lines)]
+    async fn chat_and_acp_submits_reach_the_runner_only_as_unrouted_ordinary_turns() {
         let _home = crate::test_support::temp_zdx_home();
         let root = tempfile::tempdir().unwrap();
         let (workers, events) = instant_workers();
-        let chats: Arc<StdMutex<Vec<bool>>> = Arc::default();
+        let chats: Arc<StdMutex<Vec<OrdinaryClient>>> = Arc::default();
         let recorded = Arc::clone(&chats);
         let runner: TurnRunner = Arc::new(move |request: TurnRequest| {
             let recorded = Arc::clone(&recorded);
             Box::pin(async move {
-                recorded.lock().unwrap().push(request.chat);
+                recorded.lock().unwrap().push(request.client);
                 let _ = request.events.send(Arc::new(AgentEvent::TurnFinished {
                     status: TurnStatus::Completed,
                     final_text: String::new(),
@@ -2748,7 +2791,27 @@ mod tests {
             })
             .unwrap();
         while !matches!(next_event(&mut subscription).await, Event::TurnEnded { .. }) {}
-        assert_eq!(*chats.lock().unwrap(), vec![true, false]);
+        // An editor submit runs as the editor's; it names one client only.
+        invalid(Submit {
+            acp: true,
+            ..chat("chat-a")
+        });
+        orchestrator
+            .submit(Submit {
+                chat: false,
+                acp: true,
+                ..chat("chat-a")
+            })
+            .unwrap();
+        while !matches!(next_event(&mut subscription).await, Event::TurnEnded { .. }) {}
+        assert_eq!(
+            *chats.lock().unwrap(),
+            vec![
+                OrdinaryClient::Chat,
+                OrdinaryClient::Service,
+                OrdinaryClient::Acp
+            ]
+        );
 
         // A thread a Telegram submit routed refuses chat turns.
         let mut routed = orchestrator
@@ -2766,6 +2829,17 @@ mod tests {
             .unwrap();
         while !matches!(next_event(&mut routed).await, Event::TurnEnded { .. }) {}
         let err = orchestrator.submit(chat("chat-b")).unwrap_err();
+        assert_eq!(
+            super::super::thread_ops::error_code(&err),
+            Some(ErrorCode::Conflict)
+        );
+        let err = orchestrator
+            .submit(Submit {
+                chat: false,
+                acp: true,
+                ..chat("chat-b")
+            })
+            .unwrap_err();
         assert_eq!(
             super::super::thread_ops::error_code(&err),
             Some(ErrorCode::Conflict)

@@ -1,18 +1,22 @@
-// Package engine is the chat TUI's side of the engine socket: the
-// requests an interactive terminal chat sends (submit, cancel,
-// update_thread, catalog, generate, transcribe_audio, prepare_image) and the
-// thread subscription it reads every event from. crates/zdx-engine/src/orchestration/protocol.rs is
-// the source of truth; apps/shared/socket moves the lines and never drops,
-// merges, or reorders them, and neither does this package: every event line
-// of the subscription reaches the channel in order.
-package engine
+// Package chat is the chat surfaces' side of the engine socket (the Go chat
+// TUI and the ACP adapter): the requests an interactive chat sends (submit,
+// cancel, update_thread, catalog, generate, transcribe_audio, prepare_image)
+// and the thread subscription it reads every event from.
+// crates/zdx-engine/src/orchestration/protocol.rs is the source of truth;
+// apps/shared/socket moves the lines and never drops, merges, or reorders
+// them, and neither does this package: every event line of the subscription
+// reaches the channel in order.
+package chat
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/shared/protocol"
@@ -24,6 +28,16 @@ import (
 var Required = []string{
 	protocol.CapOrdinarySubmit, protocol.CapChatSubmit, protocol.CapSubscribeThread,
 	protocol.CapUpdateThread, protocol.CapCatalog, protocol.CapThreadViews,
+}
+
+// NewThreadID is a new random (version 4) UUID. A chat picks its thread id
+// itself, so its subscription exists before the thread does.
+func NewThreadID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
 // Client talks to the service at one socket for one project root.
@@ -172,6 +186,13 @@ func (c *Client) Cancel(ctx context.Context, threadID string, clearQueue bool) e
 	return err
 }
 
+// CancelInput stops only the work of one submitted input: the running turn
+// that holds it, or the input itself while it waits in the queue.
+func (c *Client) CancelInput(ctx context.Context, threadID string, inputID uint64) error {
+	_, err := c.call(ctx, "cancel", map[string]any{"thread_id": threadID, "input_id": inputID}, "cancelled", 0)
+	return err
+}
+
 // Update is update_thread: each set field changes the thread. A pointer to
 // nil clears the model or thinking level.
 type Update struct {
@@ -221,12 +242,74 @@ func (c *Client) GenerateTitle(ctx context.Context, threadID, text string) (stri
 	return r.Text, nil
 }
 
+// AutoTitle names a thread from its first message: the service generates
+// the title (generate, kind title) and update_thread stores it. It returns
+// the stored title; an empty one means none was generated.
+func (c *Client) AutoTitle(ctx context.Context, threadID, text string) (string, error) {
+	t, err := c.GenerateTitle(ctx, threadID, text)
+	if err != nil {
+		return "", err
+	}
+	t = strings.TrimSpace(t)
+	if t == "" {
+		return "", nil
+	}
+	title := &t
+	u, err := c.UpdateThread(ctx, Update{ThreadID: threadID, Title: &title})
+	if err != nil {
+		return "", err
+	}
+	if u.Title != "" {
+		return u.Title, nil
+	}
+	return t, nil
+}
+
 // PickerModel is one model of the picker: its id and the spec to pick per
 // thinking level display name.
 type PickerModel struct {
 	ID    string            `json:"id"`
 	Name  string            `json:"name"`
 	Specs map[string]string `json:"specs"`
+}
+
+// Matches reports whether spec selects this model: its id, its name, or
+// one of its per-level specs.
+func (p PickerModel) Matches(spec string) bool {
+	if spec == p.ID || spec == p.Name {
+		return true
+	}
+	for _, s := range p.Specs {
+		if s == spec {
+			return true
+		}
+	}
+	return false
+}
+
+// levelOrder is the display order of thinking levels; unknown names sort
+// last, by name.
+var levelOrder = map[string]int{"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
+
+// Levels are the model's thinking level names in display order.
+func (p PickerModel) Levels() []string {
+	names := make([]string, 0, len(p.Specs))
+	for name := range p.Specs {
+		names = append(names, name)
+	}
+	rank := func(s string) int {
+		if r, ok := levelOrder[strings.ToLower(s)]; ok {
+			return r
+		}
+		return 100
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if ri, rj := rank(names[i]), rank(names[j]); ri != rj {
+			return ri < rj
+		}
+		return names[i] < names[j]
+	})
+	return names
 }
 
 // PickerMode is a configured mode and the selection a pick keeps.
@@ -240,7 +323,10 @@ type Picker struct {
 	ConfigError *string       `json:"config_error"`
 	Models      []PickerModel `json:"models"`
 	Modes       []PickerMode  `json:"modes"`
-	Label       string        `json:"label"`
+	// ProviderLabels is the display name per provider key (the part of a
+	// model id before its first `:`).
+	ProviderLabels map[string]string `json:"provider_labels"`
+	Label          string            `json:"label"`
 	// Override is the thread's stored selection (a spec or `mode:<name>`).
 	Override string `json:"override"`
 	Model    string `json:"model"`
@@ -290,6 +376,27 @@ func (c *Client) Picker(ctx context.Context, threadID string) (Picker, error) {
 	var p Picker
 	err := c.catalog(ctx, map[string]any{"kind": "picker", "root": c.Root, "scope": "topic", "thread_id": threadID}, &p)
 	return p, err
+}
+
+// Reopened is a thread an interactive client may reopen (catalog reopen):
+// its stored title (empty when it has none) and the root its turns run in.
+type Reopened struct {
+	ID    string  `json:"id"`
+	Title *string `json:"title"`
+	Root  string  `json:"root"`
+}
+
+// Reopen asks whether the thread may be reopened in the client's root: a
+// top-level ordinary thread of that project, no Telegram conversation,
+// worker, child run, persistent profile, or alias. A refusal is a
+// *protocol.ServiceError (code not_found or invalid).
+func (c *Client) Reopen(ctx context.Context, threadID string) (Reopened, error) {
+	if err := c.Require(ctx, protocol.CapReopenThread); err != nil {
+		return Reopened{}, err
+	}
+	var r Reopened
+	err := c.catalog(ctx, map[string]any{"kind": "reopen", "root": c.Root, "thread_id": threadID}, &r)
+	return r, err
 }
 
 // Status is the thread's status card.
@@ -375,10 +482,12 @@ type AgentEvent struct {
 	Chunk string          `json:"chunk"`
 	// tool_completed: the ToolOutput envelope ({ok, data} or {ok, error}).
 	Result *struct {
-		OK    bool `json:"ok"`
+		OK    bool            `json:"ok"`
+		Data  json.RawMessage `json:"data"`
 		Error *struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Code    string  `json:"code"`
+			Message string  `json:"message"`
+			Details *string `json:"details"`
 		} `json:"error"`
 	} `json:"result"`
 	DurationMS *uint64 `json:"duration_ms"`
@@ -425,6 +534,10 @@ type SubmitRequest struct {
 	Steer bool
 	// Rerun runs the saved history again without a new message.
 	Rerun bool
+	// ACP runs the turn for an editor's agent panel (capability
+	// acp_submit: the ACP instruction layer, surface `acp`) instead of the
+	// terminal chat.
+	ACP bool
 }
 
 type submitBody struct {
@@ -432,6 +545,7 @@ type submitBody struct {
 	Root     string  `json:"root"`
 	Ordinary bool    `json:"ordinary"`
 	Chat     bool    `json:"chat"`
+	ACP      bool    `json:"acp,omitempty"`
 	Rerun    bool    `json:"rerun,omitempty"`
 	Text     string  `json:"text"`
 	Images   []Image `json:"images"`
@@ -439,12 +553,16 @@ type submitBody struct {
 	Delivery string  `json:"delivery"`
 }
 
-// Submit sends one message as an ordinary chat turn. Its events arrive on
-// the thread's subscription (Subscribe), which must be open first. It
-// checks the chat capability first: an older service ignores `chat` and
-// would run the non-interactive layer.
+// Submit sends one message as an ordinary chat turn (with req.ACP, an
+// editor's). Its events arrive on the thread's subscription (Subscribe),
+// which must be open first. It checks the client's capability first: an
+// older service ignores `chat` and `acp` and would run the non-interactive
+// layer.
 func (c *Client) Submit(ctx context.Context, req SubmitRequest) (Submitted, error) {
 	caps := []string{protocol.CapOrdinarySubmit, protocol.CapChatSubmit}
+	if req.ACP {
+		caps[1] = protocol.CapAcpSubmit
+	}
 	if req.Rerun {
 		caps = append(caps, protocol.CapRerun)
 	}
@@ -452,7 +570,7 @@ func (c *Client) Submit(ctx context.Context, req SubmitRequest) (Submitted, erro
 		return Submitted{}, err
 	}
 	body := submitBody{
-		ThreadID: req.ThreadID, Root: c.Root, Ordinary: true, Chat: true, Rerun: req.Rerun,
+		ThreadID: req.ThreadID, Root: c.Root, Ordinary: true, Chat: !req.ACP, ACP: req.ACP, Rerun: req.Rerun,
 		Text: req.Text, Images: req.Images, Follow: "none", Delivery: "queue",
 	}
 	if body.Images == nil {

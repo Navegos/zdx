@@ -6,6 +6,7 @@
 
 mod fixtures;
 
+mod acp_go;
 mod ask_media_audio;
 mod background_subagent;
 mod bot_gateway;

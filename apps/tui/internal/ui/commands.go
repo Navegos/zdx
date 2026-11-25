@@ -10,8 +10,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	engine "github.com/tallesborges/zdx/apps/shared/chat"
 	"github.com/tallesborges/zdx/apps/shared/transcript"
-	"github.com/tallesborges/zdx/apps/tui/internal/engine"
 )
 
 // openPicker shows p; with load, p shows loading until load's data comes
@@ -68,53 +68,19 @@ func (m *Model) openModelPicker() tea.Cmd {
 	})
 }
 
-// isCurrent reports the picker's current model: its id, or one of its
-// per-level specs.
-func isCurrent(md engine.PickerModel, pk engine.Picker) bool {
-	if md.ID == pk.Model || md.Name == pk.Model {
-		return true
-	}
-	for _, spec := range md.Specs {
-		if spec == pk.Model {
-			return true
-		}
-	}
-	return false
-}
+// isCurrent reports the picker's current model.
+func isCurrent(md engine.PickerModel, pk engine.Picker) bool { return md.Matches(pk.Model) }
 
 func levels(md engine.PickerModel) string {
 	if len(md.Specs) <= 1 {
 		return ""
 	}
-	return strings.Join(levelNames(md), " ")
-}
-
-// levelOrder is the display order of thinking levels; unknown names sort
-// last, by name.
-var levelOrder = map[string]int{"off": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4, "xhigh": 5, "max": 6}
-
-func levelNames(md engine.PickerModel) []string {
-	var names []string
-	for name := range md.Specs {
-		names = append(names, name)
-	}
-	rank := func(s string) int {
-		if r, ok := levelOrder[strings.ToLower(s)]; ok {
-			return r
-		}
-		return 100
-	}
-	for i := 1; i < len(names); i++ {
-		for j := i; j > 0 && (rank(names[j]) < rank(names[j-1]) || rank(names[j]) == rank(names[j-1]) && names[j] < names[j-1]); j-- {
-			names[j], names[j-1] = names[j-1], names[j]
-		}
-	}
-	return names
+	return strings.Join(md.Levels(), " ")
 }
 
 func levelItems(md engine.PickerModel, current string) []pickItem {
 	var items []pickItem
-	for _, name := range levelNames(md) {
+	for _, name := range md.Levels() {
 		items = append(items, pickItem{label: name, detail: md.Specs[name], value: md.Specs[name], current: strings.EqualFold(name, current)})
 	}
 	return items

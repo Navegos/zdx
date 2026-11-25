@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	engine "github.com/tallesborges/zdx/apps/shared/chat"
 	"github.com/tallesborges/zdx/apps/shared/transcript"
-	"github.com/tallesborges/zdx/apps/tui/internal/engine"
 )
 
 // liveBase keeps live items' sequences apart from persisted ones, so the

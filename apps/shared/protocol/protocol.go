@@ -92,6 +92,12 @@ const (
 	// CapChatSubmit: submit.chat, an ordinary turn of an interactive
 	// terminal chat (the chat instruction layer).
 	CapChatSubmit = "chat_submit"
+	// CapAcpSubmit: submit.acp, an ordinary turn of an editor's agent panel
+	// (the ACP instruction layer).
+	CapAcpSubmit = "acp_submit"
+	// CapReopenThread: catalog reopen, whether an interactive client may
+	// reopen a thread in a root.
+	CapReopenThread = "reopen_thread"
 	// CapSubscribeThread: subscribe.thread_id, one thread's events only.
 	CapSubscribeThread = "subscribe_thread"
 )

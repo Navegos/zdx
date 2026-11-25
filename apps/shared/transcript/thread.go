@@ -99,6 +99,9 @@ type Activity struct {
 	ToolUseID  string  `json:"tool_use_id,omitempty"`
 	OK         *bool   `json:"ok,omitempty"`
 	DurationMS *uint64 `json:"duration_ms,omitempty"`
+	// Output is a tool_result's raw ToolOutput envelope ({ok, data} or
+	// {ok: false, error}).
+	Output json.RawMessage `json:"output,omitempty"`
 
 	InputTokens      uint64  `json:"input_tokens,omitempty"`
 	OutputTokens     uint64  `json:"output_tokens,omitempty"`

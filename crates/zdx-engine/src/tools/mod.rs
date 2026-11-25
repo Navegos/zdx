@@ -201,10 +201,10 @@ impl BackgroundExecution {
 /// process must not exit while the job is still running. A surface qualifies in
 /// one of two ways:
 ///
-/// - it outlives the run: the interactive TUI (`chat`), the bot service
-///   (`telegram`), and the engine service (`orchestrator`, which also
-///   runs Telegram-routed turns as `telegram`) keep running and can poll or
-///   kill the job afterwards;
+/// - it outlives the run: the engine service, which runs the interactive
+///   TUI's turns (`chat`), an editor agent panel's (`acp`), Telegram-routed
+///   turns (`telegram`), and its own (`orchestrator`), keeps running and can
+///   poll or kill the job afterwards;
 /// - it drains before exiting: `zdx exec` — which is also how orchestrator
 ///   workers and the `invoke_subagent` children that opt into background
 ///   commands run — waits for adopted jobs to finish at the end of the
@@ -215,7 +215,10 @@ impl BackgroundExecution {
 /// direction stays "wait in the foreground like before".
 #[must_use]
 pub fn surface_keeps_background_jobs(surface: Option<&str>) -> bool {
-    matches!(surface, Some("chat" | "telegram" | "exec" | "orchestrator"))
+    matches!(
+        surface,
+        Some("chat" | "acp" | "telegram" | "exec" | "orchestrator")
+    )
 }
 
 impl ToolContext {

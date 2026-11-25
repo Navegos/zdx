@@ -17,8 +17,9 @@ This monorepo now uses scoped `AGENTS.md` files per crate.
 - `apps/web/AGENTS.md`: Svelte Mini App frontend (design system + views, consumes the gateway's Mini App HTTP API)
 - `apps/tui/AGENTS.md`: Go chat TUI `zdx-go tui` (every turn runs in the engine service over its socket)
 - `apps/monitor/AGENTS.md`: Go monitor `zdx-go monitor`: the read-only dashboard `zdx monitor` runs (reads the engine socket views and read-only CLI JSON)
+- `apps/acp/AGENTS.md`: Go ACP agent `zdx-go acp`: ZDX as an Agent Client Protocol v1 agent for editors such as Zed (`zdx acp`; a client of the engine socket, like the chat TUI)
 - `apps/gateway/AGENTS.md`: Go gateway `zdx-go gateway`: the Telegram bot and Mini App server (talks to Rust only through the engine socket and CLI)
-- `apps/shared/AGENTS.md`: shared Go packages the gateway, the monitor, and the chat TUI import (socket transport, wire types, transcript layout, quota, jobs, Git views, version), and the `zdx-go` commands `quota`, `jobs`, and `git` that `zdx quota`, `zdx jobs` (all but `history`), and `zdx git` exec
+- `apps/shared/AGENTS.md`: shared Go packages the gateway, the monitor, the chat TUI, and the ACP agent import (socket transport, wire types, chat client, transcript layout, quota, jobs, Git views, version), and the `zdx-go` commands `quota`, `jobs`, and `git` that `zdx quota`, `zdx jobs` (all but `history`), and `zdx git` exec
 
 ### Scope and precedence
 
@@ -33,10 +34,11 @@ This monorepo now uses scoped `AGENTS.md` files per crate.
 - `docs/SPEC.md`: behavior contracts
 - `docs/ARCHITECTURE.md`: architecture and data flow
 - `docs/plans/`: commit-sized implementation plans, staged by lifecycle: `drafts/` (exploratory) → `active/` (building) → `done/` + `archived/`
-- `apps/go.mod`, `apps/cmd/zdx-go/`, `apps/build.sh`: the one Go module and its one binary `zdx-go`, with a command per Go program (`gateway`, `monitor`, `tui`, `quota`, `jobs`, `git`). Rust `zdx` stays the command people type and execs `zdx-go <command> --root ROOT` (`crates/zdx-cli/src/cli/commands/go_program.rs`); the bot service runs `zdx-go gateway` directly. `apps/build.sh` builds it into `apps/bin/zdx-go` (gitignored) with the Mini App embedded (needs `bun`), or without it (`--no-web`)
+- `apps/go.mod`, `apps/cmd/zdx-go/`, `apps/build.sh`: the one Go module and its one binary `zdx-go`, with a command per Go program (`gateway`, `monitor`, `tui`, `quota`, `jobs`, `git`, `acp`). Rust `zdx` stays the command people type and execs `zdx-go <command> --root ROOT` (`crates/zdx-cli/src/cli/commands/go_program.rs`); the bot service runs `zdx-go gateway` directly. `apps/build.sh` builds it into `apps/bin/zdx-go` (gitignored) with the Mini App embedded (needs `bun`), or without it (`--no-web`)
 - `apps/web/`: Svelte Mini App frontend, embedded into `zdx-go` by `apps/build.sh` (see `apps/web/AGENTS.md`)
 - `apps/gateway/`: Go Telegram + Mini App gateway (see `apps/gateway/AGENTS.md`)
 - `apps/monitor/`, `apps/tui/`: Go monitor and chat TUI (see their `AGENTS.md`)
+- `apps/acp/`: Go ACP agent for editors (`zdx acp`, see `apps/acp/AGENTS.md`)
 - `apps/shared/`: shared Go packages and the `quota`, `jobs`, and `git` commands (see `apps/shared/AGENTS.md`)
 - `.github/workflows/`: CI/release workflows
 - `.cargo/config.toml`: cargo aliases, lld linker, and incremental builds for workspace crates (overrides a global `incremental = false`; works with a global sccache wrapper, which still caches dependencies)
@@ -66,7 +68,7 @@ All common tasks are available via `just` (see `justfile`). Run `just` to list a
 - `just codebase` (generate codebase.txt for entire workspace)
 - `just codebase crates/zdx-engine` (generate codebase.txt for specific crate)
 - `just build-release` (build the release `zdx` binary, not incremental; Rust only: it needs neither Go nor the Mini App build. The engine and the `zdx` CLI crate build at `opt-level = 1` in release, see `Cargo.toml`)
-- `just go-check` (whole Go module: `gofmt`, `go vet`, `go test -race`) / `just gateway-check` / `just monitor-check` / `just tui-check` / `just shared-check` (the same for one part)
+- `just go-check` (whole Go module: `gofmt`, `go vet`, `go test -race`) / `just gateway-check` / `just monitor-check` / `just tui-check` / `just acp-check` / `just shared-check` (the same for one part)
 - `just go-build [OUT]` (`zdx-go` with the Mini App embedded; runs the cached web build) / `just go-build-dev [OUT]` (no Mini App, no `bun`) / `just go-install` (build and sign it into `~/.local/bin/zdx-go`, what `zdx` and the bot service run). Builds pass `-ldflags "$(apps/shared/ldflags.sh)"` for the zdx version
 - `just web-demo` / `just web-dev` / `just web-check` / `just web-build` (Svelte Mini App in `apps/web`; requires `bun`)
 - `bun test apps/web/build-cached.test.mjs` (web-build cache/invalidation regression tests)

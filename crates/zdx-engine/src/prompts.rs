@@ -1,5 +1,7 @@
 //! Prompt file helpers (re-exports from `zdx-assets`).
 
+/// Instruction layer for an editor's agent panel (ACP).
+pub use zdx_assets::ACP_INSTRUCTION_LAYER;
 /// Instruction layer for interactive TUI chat.
 pub use zdx_assets::CHAT_INSTRUCTION_LAYER;
 /// Instruction layer for non-interactive exec mode.
