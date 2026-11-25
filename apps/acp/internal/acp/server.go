@@ -7,7 +7,8 @@
 //
 // Supported: initialize, session/new, session/load (a saved thread of the
 // same project, its history replayed), session/prompt (text and
-// resource_link blocks; resource text as context), session/cancel, the
+// resource_link blocks; resource text as context, advertised as
+// embeddedContext), session/cancel, the
 // model and thinking pickers as config options (session/set_config_option),
 // the thread's title as session_info_update, and the context window as
 // usage_update. Not supported, and not advertised: session/resume,
@@ -277,7 +278,7 @@ func (s *Server) initialize(raw json.RawMessage) (any, *rpcError) {
 	}
 	return initializeResult{
 		ProtocolVersion:   protocolVersion,
-		AgentCapabilities: agentCapabilities{LoadSession: true},
+		AgentCapabilities: agentCapabilities{LoadSession: true, PromptCapabilities: promptCapabilities{EmbeddedContext: true}},
 		AuthMethods:       []struct{}{},
 		AgentInfo:         implementation{Name: "zdx", Title: "ZDX", Version: version},
 	}, nil
@@ -767,7 +768,13 @@ func containsID(ids []uint64, id uint64) bool {
 }
 
 // promptText is the user message of a prompt: text blocks as they are,
-// links as their file path, and embedded resource text as context.
+// links as their file path, and embedded resource text as context. The
+// text of a resource is the editor's own (a selection with unsaved lines,
+// terminal output, a branch diff): it is passed on as sent, never read
+// again from disk or Git. A whole local file (a file URI without a line
+// range, Zed's @-file mention) is sent as its path instead, like a
+// resource_link: its tools read the saved file, so the editor's copy (its
+// buffer, or an outline of a large file) is left out.
 func promptText(blocks []contentBlock, logger *log.Logger) string {
 	var b strings.Builder
 	for _, block := range blocks {
@@ -780,7 +787,7 @@ func promptText(blocks []contentBlock, logger *log.Logger) string {
 			if block.Resource == nil {
 				continue
 			}
-			if block.Resource.Text == nil {
+			if block.Resource.Text == nil || isWholeFile(block.Resource.URI) {
 				b.WriteString(mention(block.Resource.URI, ""))
 				continue
 			}
@@ -792,17 +799,69 @@ func promptText(blocks []contentBlock, logger *log.Logger) string {
 	return b.String()
 }
 
-// mentionTarget is a file URI's path (with its fragment, such as a line
-// range), or the URI itself.
-func mentionTarget(uri string) string {
+// localFile parses a file URI on this machine (no host, or localhost); its
+// Path is decoded, so `%20` or `%23` in a name is a space or `#`.
+func localFile(uri string) (*url.URL, bool) {
 	u, err := url.Parse(uri)
-	if err != nil || u.Scheme != "file" || u.Path == "" {
+	if err != nil || u.Scheme != "file" || u.Path == "" || u.Host != "" && u.Host != "localhost" {
+		return nil, false
+	}
+	return u, true
+}
+
+// isWholeFile reports a local file URI with no fragment. Zed 1.29.3 writes
+// a file (or directory) mention as `file:///path`, and a selection or a
+// symbol with its lines as `#L5:15`.
+func isWholeFile(uri string) bool {
+	u, ok := localFile(uri)
+	return ok && u.Fragment == ""
+}
+
+// mentionTarget is a local file URI's decoded path (with its line range as
+// `:5-15`, or another fragment as `#…`), or the URI itself.
+func mentionTarget(uri string) string {
+	u, ok := localFile(uri)
+	if !ok {
 		return uri
 	}
 	if u.Fragment != "" {
-		return u.Path + "#" + u.Fragment
+		return u.Path + lineRange(u.Fragment)
 	}
 	return u.Path
+}
+
+// lineRange writes a line fragment (`L5:15`, Zed's form, or `L5-15`,
+// `L5-L15`, `L5`; 1-based and inclusive) as `:5-15` or `:5`, so it does not
+// read as a line and a column. Any other fragment stays `#…`.
+func lineRange(fragment string) string {
+	rest, ok := strings.CutPrefix(fragment, "L")
+	if !ok {
+		return "#" + fragment
+	}
+	start, end, hasEnd := strings.Cut(rest, ":")
+	if !hasEnd {
+		start, end, hasEnd = strings.Cut(rest, "-")
+		end = strings.TrimPrefix(end, "L")
+	}
+	if !isLine(start) || hasEnd && !isLine(end) {
+		return "#" + fragment
+	}
+	if !hasEnd || start == end {
+		return ":" + start
+	}
+	return ":" + start + "-" + end
+}
+
+func isLine(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func mention(uri, name string) string {

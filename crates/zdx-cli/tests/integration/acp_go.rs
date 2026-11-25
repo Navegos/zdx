@@ -319,6 +319,10 @@ impl Harness {
             .await;
         let (_, init) = editor.until(id).await;
         assert_eq!(init["result"]["protocolVersion"], 1, "{init}");
+        assert_eq!(
+            init["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"], true,
+            "{init}"
+        );
         let id = editor
             .request("session/new", json!({"cwd": root, "mcpServers": []}))
             .await;
@@ -762,6 +766,69 @@ async fn test_real_acp_turns_get_the_acp_layer_and_chat_turns_keep_theirs() {
             .any(|l| l.contains("Turn started") && l.contains(&format!("kind=\"{kind}\"")))
     };
     assert!(started("acp") && started("chat"), "{logs}");
+    h.finish().await;
+}
+
+/// Opt-in: Zed's embedded context reaches the provider through a real
+/// engine. A whole-file mention of a file on disk becomes its path only:
+/// neither the editor's copy nor the file's saved text is in the request.
+/// A line selection with an unsaved line, a terminal selection, and Branch
+/// Diff arrive as the editor's exact text (the root is no Git repository,
+/// so the diff cannot come from Git), and a `resource_link` as its path.
+#[tokio::test]
+async fn test_real_acp_sends_editor_context_and_whole_files_as_paths() {
+    let Some(bin) = go_bin() else { return };
+    let mut h = Harness::start(&bin).await;
+    std::fs::write(h.root.join("My Notes #1.md"), "SAVED-NOTES-BODY\n").unwrap();
+    let file = |name: &str| {
+        format!("file://{}/{name}", h.root.display())
+            .replace(' ', "%20")
+            .replace('#', "%23")
+    };
+    let a_txt = file("a.txt");
+    let notes = file("My Notes #1.md");
+    let selection = "hello UNSAVED-SELECTION-LINE";
+    let diff = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-DIFF-REMOVED-LINE\n+DIFF-ADDED-LINE\n";
+    let params = json!({"sessionId": h.session, "prompt": [
+        {"type": "text", "text": "PROMPT-CONTEXT "},
+        {"type": "resource", "resource": {"uri": a_txt, "text": "EDITOR-BUFFER-COPY of a.txt"}},
+        {"type": "text", "text": " "},
+        {"type": "resource", "resource": {"uri": notes, "text": "EDITOR-OUTLINE-COPY"}},
+        {"type": "resource", "resource": {"uri": format!("{a_txt}#L1:1"), "text": selection}},
+        {"type": "resource", "resource": {"uri": "zed:///agent/terminal-selection?lines=1", "text": "TERMINAL-SELECTION-LINE"}},
+        {"type": "resource", "resource": {"uri": "zed:///agent/git-diff?base=main", "text": diff}},
+        {"type": "resource_link", "name": "a.txt", "uri": a_txt},
+    ]});
+    let id = h.editor.request("session/prompt", params).await;
+    let (_, done) = h.editor.until(id).await;
+    assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
+
+    let messages = h.seen.lock().unwrap().agent_messages.clone();
+    let sent = messages
+        .iter()
+        .map(messages_text)
+        .find(|text| text.contains("PROMPT-CONTEXT"))
+        .expect("no request carried the prompt");
+    let root = h.root.display();
+    for want in [
+        format!("PROMPT-CONTEXT `{root}/a.txt` `{root}/My Notes #1.md`"),
+        format!("<context ref=\"{root}/a.txt:1\">\n{selection}\n</context>"),
+        "<context ref=\"zed:///agent/terminal-selection?lines=1\">\nTERMINAL-SELECTION-LINE\n</context>".to_string(),
+        format!("<context ref=\"zed:///agent/git-diff?base=main\">\n{diff}\n</context>\n`{root}/a.txt`"),
+    ] {
+        assert!(sent.contains(&want), "missing {want:?} in {sent:?}");
+    }
+    for absent in [
+        "EDITOR-BUFFER-COPY",
+        "EDITOR-OUTLINE-COPY",
+        "SAVED-NOTES-BODY",
+        "hello world",
+    ] {
+        assert!(
+            !sent.contains(absent),
+            "{absent} reached the provider: {sent:?}"
+        );
+    }
     h.finish().await;
 }
 

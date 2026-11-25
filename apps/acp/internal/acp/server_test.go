@@ -453,9 +453,13 @@ func TestInitializeAdvertisesOnlyWhatIsSupported(t *testing.T) {
 	if caps["loadSession"] != true {
 		t.Errorf("loadSession %v", caps["loadSession"])
 	}
+	want := map[string]any{"embeddedContext": true}
+	if pc := caps["promptCapabilities"].(map[string]any); pc["embeddedContext"] != true {
+		t.Errorf("promptCapabilities %v", pc)
+	}
 	for _, group := range []string{"promptCapabilities", "mcpCapabilities"} {
 		for k, v := range caps[group].(map[string]any) {
-			if v != false {
+			if v != (want[k] == true) {
 				t.Errorf("%s.%s = %v", group, k, v)
 			}
 		}
@@ -537,6 +541,117 @@ func TestPromptStreamsAChatTurn(t *testing.T) {
 		if sub[k] != v {
 			t.Errorf("submit %s = %v, want %v", k, sub[k], v)
 		}
+	}
+}
+
+// Embedded context arrives in the shapes Zed 1.29.3 sends (an editor
+// selection, Branch Diff, a terminal selection, an untitled buffer) and
+// reaches the engine as the editor's text, byte for byte: the files named
+// do not exist and the session root is no repository, so nothing could be
+// read from disk or Git. Without embedded text, a resource_link (and a
+// resource without text) is still sent as its path.
+func TestEmbeddedContextKeepsTheEditorsText(t *testing.T) {
+	e := startEngine(t, endTurn)
+	ed := startServer(t, e)
+	session := ed.newSession(t.TempDir())
+
+	selection := "func a() int {\n\treturn 2 // unsaved\n}"
+	diff := "diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -1 +1 @@\n-old\n+new\n"
+	resp := ed.call("session/prompt", map[string]any{"sessionId": session, "prompt": []any{
+		map[string]any{"type": "text", "text": "Why does "},
+		map[string]any{"type": "resource", "resource": map[string]any{"uri": "file:///nowhere/src/a.go#L5:7", "text": selection}},
+		map[string]any{"type": "text", "text": " differ from "},
+		map[string]any{"type": "resource", "resource": map[string]any{"uri": "zed:///agent/git-diff?base=main", "text": diff}},
+		map[string]any{"type": "resource", "resource": map[string]any{"uri": "zed:///agent/terminal-selection?lines=2", "text": "$ go test\nFAIL"}},
+		map[string]any{"type": "resource", "resource": map[string]any{"uri": "zed:///agent/untitled-buffer#L1:1", "text": "scratch"}},
+		map[string]any{"type": "text", "text": "? See "},
+		map[string]any{"type": "resource_link", "name": "b.go", "uri": "file:///nowhere/src/b.go#L3:3"},
+		map[string]any{"type": "text", "text": " and "},
+		map[string]any{"type": "resource", "resource": map[string]any{"uri": "file:///nowhere/logo.png", "blob": "AAAA"}},
+	}})
+	if got := result(t, resp)["stopReason"]; got != "end_turn" {
+		t.Fatalf("stopReason %v", got)
+	}
+	want := "Why does " +
+		"\n<context ref=\"/nowhere/src/a.go:5-7\">\n" + selection + "\n</context>\n" +
+		" differ from " +
+		"\n<context ref=\"zed:///agent/git-diff?base=main\">\n" + diff + "\n</context>\n" +
+		"\n<context ref=\"zed:///agent/terminal-selection?lines=2\">\n$ go test\nFAIL\n</context>\n" +
+		"\n<context ref=\"zed:///agent/untitled-buffer#L1:1\">\nscratch\n</context>\n" +
+		"? See `/nowhere/src/b.go:3` and `/nowhere/logo.png`"
+	if got := e.requests("submit")[0]["text"]; got != want {
+		t.Fatalf("submit text\n%q\nwant\n%q", got, want)
+	}
+}
+
+func TestMentionTargetLineRanges(t *testing.T) {
+	for uri, want := range map[string]string{
+		"file:///p/a.go":              "/p/a.go",
+		"file:///p/a.go#L5:15":        "/p/a.go:5-15",
+		"file:///p/a.go#L10-L20":      "/p/a.go:10-20",
+		"file:///p/a.go#L10-20":       "/p/a.go:10-20",
+		"file:///p/a.go#L42":          "/p/a.go:42",
+		"file:///p/a.go#intro":        "/p/a.go#intro",
+		"file:///p/a.go#L5:x":         "/p/a.go#L5:x",
+		"https://example.com/#L1":     "https://example.com/#L1",
+		"file:///p/a%20b.go#L1:2":     "/p/a b.go:1-2",
+		"file:///p/a.go?column=3#L4":  "/p/a.go:4",
+		"file:///p/a%23b%3Fc.go#L2:3": "/p/a#b?c.go:2-3",
+		"file:///p/%C3%A9t%C3%A9.md":  "/p/été.md",
+		"file://localhost/p/a.go":     "/p/a.go",
+		"file://host/p/a.go":          "file://host/p/a.go",
+	} {
+		if got := mentionTarget(uri); got != want {
+			t.Errorf("mentionTarget(%q) = %q, want %q", uri, got, want)
+		}
+	}
+}
+
+// An @-file mention arrives, with embeddedContext, as a resource holding
+// the editor's copy of the whole file (its buffer, or an outline of a large
+// file). It reaches the engine as the file's decoded path, like a
+// resource_link; the supplied text never does, and nothing is read from
+// disk (the files do not exist). A selection, a single line, a symbol, and
+// Branch Diff next to it keep their text.
+func TestWholeFileMentionIsAPath(t *testing.T) {
+	e := startEngine(t, endTurn)
+	ed := startServer(t, e)
+	session := ed.newSession(t.TempDir())
+
+	const wholeFile = "WHOLE-FILE-BODY package main // unsaved"
+	const outline = "OUTLINE-OF-A-LARGE-FILE fn main [L1-900]"
+	resource := func(uri, text string) map[string]any {
+		return map[string]any{"type": "resource", "resource": map[string]any{"uri": uri, "text": text}}
+	}
+	resp := ed.call("session/prompt", map[string]any{"sessionId": session, "prompt": []any{
+		map[string]any{"type": "text", "text": "Compare "},
+		resource("file:///nowhere/src/main.go", wholeFile),
+		map[string]any{"type": "text", "text": ", "},
+		resource("file:///nowhere/My%20Notes%20%231.md", outline),
+		map[string]any{"type": "text", "text": ", "},
+		resource("file://localhost/nowhere/big.rs", outline),
+		map[string]any{"type": "text", "text": " and "},
+		resource("file:///nowhere/src/", wholeFile),
+		map[string]any{"type": "text", "text": " with "},
+		resource("file:///nowhere/src/a%20b.go#L4:4", "\tx := 2 // unsaved"),
+		resource("file:///nowhere/src/a.go?symbol=run#L2:3", "func run() {\n}"),
+		resource("zed:///agent/git-diff?base=main", "+new\n"),
+	}})
+	if got := result(t, resp)["stopReason"]; got != "end_turn" {
+		t.Fatalf("stopReason %v", got)
+	}
+	got := e.requests("submit")[0]["text"].(string)
+	for _, leaked := range []string{"WHOLE-FILE-BODY", "OUTLINE-OF-A-LARGE-FILE"} {
+		if strings.Contains(got, leaked) {
+			t.Fatalf("whole-file text reached the engine: %q", got)
+		}
+	}
+	want := "Compare `/nowhere/src/main.go`, `/nowhere/My Notes #1.md`, `/nowhere/big.rs` and `/nowhere/src/` with " +
+		"\n<context ref=\"/nowhere/src/a b.go:4\">\n\tx := 2 // unsaved\n</context>\n" +
+		"\n<context ref=\"/nowhere/src/a.go:2-3\">\nfunc run() {\n}\n</context>\n" +
+		"\n<context ref=\"zed:///agent/git-diff?base=main\">\n+new\n\n</context>\n"
+	if got != want {
+		t.Fatalf("submit text\n%q\nwant\n%q", got, want)
 	}
 }
 
