@@ -474,9 +474,15 @@ impl ToolOutput {
 
     /// Converts the tool output to a JSON string for sending to the model.
     pub fn to_json_string(&self) -> String {
-        serde_json::to_string(self).unwrap_or_else(|_| {
-            r#"{"ok":false,"error":{"code":"serialize_error","message":"Failed to serialize tool output"}}"#.to_string()
-        })
+        // Thread persistence stores this text as a `Value` and replay writes it
+        // back from that `Value`. Serializing through `Value` here as well keeps
+        // the live and replayed text byte-identical, which provider prompt
+        // caches require.
+        serde_json::to_value(self)
+            .and_then(|value| serde_json::to_string(&value))
+            .unwrap_or_else(|_| {
+                r#"{"error":{"code":"serialize_error","message":"Failed to serialize tool output"},"ok":false}"#.to_string()
+            })
     }
 }
 

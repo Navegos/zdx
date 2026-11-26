@@ -3544,3 +3544,150 @@ fn a_turn_failed_notice_is_not_replayed() {
             .all(|m| !format!("{:?}", m.content).contains("denied"))
     );
 }
+
+fn responses_body(history: &[crate::providers::ChatMessage]) -> serde_json::Value {
+    use crate::providers::openai::responses::{ResponsesConfig, build_request_body};
+
+    let config = ResponsesConfig {
+        base_url: "https://example.invalid".to_string(),
+        path: "/responses".to_string(),
+        model: "model-a".to_string(),
+        max_output_tokens: None,
+        reasoning_effort: None,
+        reasoning_summary: None,
+        text_verbosity: None,
+        store: Some(false),
+        include: None,
+        stream_options: None,
+        prompt_cache_key: Some("thread-a".to_string()),
+        parallel_tool_calls: None,
+        tool_choice: None,
+        truncation: None,
+        service_tier: None,
+    };
+    serde_json::to_value(build_request_body(&config, history, &[], Some("system")).unwrap())
+        .unwrap()
+}
+
+fn function_call_outputs(body: &serde_json::Value) -> Vec<String> {
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["output"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn sample_tool_outputs() -> Vec<(&'static str, crate::core::events::ToolOutput)> {
+    use crate::core::events::ToolOutput;
+
+    vec![
+        (
+            "call_ok|fc_ok",
+            ToolOutput::success(json!({
+                "stdout": "a.txt\n", "stderr": "", "exit_code": 0, "timed_out": false
+            })),
+        ),
+        (
+            "call_err|fc_err",
+            ToolOutput::failure("not_found", "No such file", Some("detail".to_string())),
+        ),
+        (
+            "call_cancel|fc_cancel",
+            ToolOutput::canceled("Interrupted by user"),
+        ),
+    ]
+}
+
+/// A reloaded thread must send each tool result with the exact text the live
+/// request sent, or every later turn misses the provider's cached prefix.
+#[tokio::test]
+async fn tool_results_replay_with_the_live_request_text() {
+    use crate::providers::{ChatContentBlock, ChatMessage};
+    use crate::tools::ToolResult;
+
+    let _temp = setup_temp_zdx_home();
+    let thread_id = unique_thread_id("tool-replay");
+    let thread = Thread::with_id(thread_id.clone()).unwrap();
+
+    let mut live = vec![ChatMessage::user("list the files")];
+    for (id, output) in sample_tool_outputs() {
+        live.push(ChatMessage::assistant_blocks(vec![
+            ChatContentBlock::tool_use(id, "bash", json!({"command": "ls"})),
+        ]));
+        live.push(ChatMessage::tool_results(vec![ToolResult::from_output(
+            id.to_string(),
+            &output,
+        )]));
+    }
+    live.push(ChatMessage::assistant_blocks(vec![ChatContentBlock::text(
+        "done",
+    )]));
+
+    let (tx, rx) = create_event_channel();
+    let handle = spawn_thread_persist_task(thread, rx);
+    tx.send(Arc::new(AgentEvent::TurnFinished {
+        status: TurnStatus::Completed,
+        final_text: "done".to_string(),
+        messages: live.clone(),
+        prior_message_count: 0,
+    }))
+    .unwrap();
+    drop(tx);
+    handle.await.unwrap();
+
+    let reloaded = load_thread_replay(&thread_id).unwrap().messages;
+    assert_eq!(reloaded, live, "reloaded history must equal the live one");
+
+    let live_body = responses_body(&live);
+    assert_eq!(function_call_outputs(&live_body).len(), 3);
+    assert_eq!(responses_body(&reloaded), live_body);
+}
+
+/// Threads saved before this fix stored tool results the same way, so their
+/// replayed text must equal what a live request sends for the same output.
+#[test]
+fn tool_results_saved_before_the_fix_replay_with_the_live_text() {
+    use crate::tools::ToolResult;
+
+    let _temp = setup_temp_zdx_home();
+    let thread_id = unique_thread_id("tool-replay-legacy");
+    let dir = threads_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let mut lines = vec![
+        r#"{"type":"message","role":"user","text":"list the files","ts":"2026-11-20T10:00:00Z"}"#
+            .to_string(),
+    ];
+    let mut expected = Vec::new();
+    for (id, output) in sample_tool_outputs() {
+        // The pre-fix live text, stored the way persistence stores it.
+        let stored: serde_json::Value =
+            serde_json::from_str(&serde_json::to_string(&output).unwrap()).unwrap();
+        lines.push(
+            json!({"type": "tool_use", "id": id, "name": "bash", "input": {"command": "ls"},
+                   "id_origin": "synthesized", "ts": "2026-11-20T10:00:01Z"})
+            .to_string(),
+        );
+        lines.push(
+            json!({"type": "tool_result", "tool_use_id": id, "output": stored,
+                   "ok": output.is_ok(), "ts": "2026-11-20T10:00:02Z"})
+            .to_string(),
+        );
+        expected.push(
+            ToolResult::from_output(id.to_string(), &output)
+                .content
+                .as_text()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    fs::write(
+        dir.join(format!("{thread_id}.jsonl")),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+
+    let reloaded = load_thread_replay(&thread_id).unwrap().messages;
+    assert_eq!(function_call_outputs(&responses_body(&reloaded)), expected);
+}

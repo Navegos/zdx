@@ -502,6 +502,7 @@ Error:
 ### Semantics
 
 - Tool results are deterministic and correspond to the correct `tool_use_id`.
+- A tool result's envelope text is serialized from the same JSON value that thread replay rebuilds from the saved thread, so a reloaded thread sends the model the same text the live request sent.
 - Relative paths resolve against `--root` (default `.`).
 - `--root` is a working directory context, not a security boundary (YOLO).
 - `Glob` accepts one pattern or an OR-array, can match full paths or entry names case-insensitively, returns files and directories by default (narrowed by `entry_type`), can bound the walk with `max_depth` so a single level is listable on its own, and can explicitly include ignored entries. `Grep` can likewise include ignored files. Both keep their shared traversal deadline and report `truncated: true` with a warning when absence was not proven; continuation is by narrowing or splitting `path`, not an unstable cursor over a partial parallel walk.
