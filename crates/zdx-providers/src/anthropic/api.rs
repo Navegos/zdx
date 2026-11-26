@@ -248,9 +248,9 @@ impl AnthropicClient {
         tools: &[ToolDefinition],
         system: Option<&str>,
     ) -> Result<u64> {
-        let api_messages = build_api_messages_with_cache_control(messages);
+        let api_messages = build_api_messages_with_cache_control(messages, None);
         let tool_defs = build_tool_defs(tools);
-        let system_blocks = build_system_blocks(system, None);
+        let system_blocks = build_system_blocks(system, None, None);
 
         let request = CountTokensRequest {
             model: &self.config.model,
@@ -291,11 +291,11 @@ impl AnthropicClient {
         // Convert messages to API format.
         // Only the last content block of the last user message gets cache_control
         // to respect Anthropic's limit of 4 cache_control blocks total.
-        let api_messages = build_api_messages_with_cache_control(messages);
+        let api_messages = build_api_messages_with_cache_control(messages, None);
 
         let tool_defs = build_tool_defs(tools);
 
-        let system_blocks = build_system_blocks(system, None);
+        let system_blocks = build_system_blocks(system, None, None);
 
         let (mut thinking, output_config) = build_thinking_and_output_config(
             &self.config.model,

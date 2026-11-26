@@ -18,10 +18,44 @@ pub const API_GOOGLE_GENERATIVE_AI: &str = "google-generative-ai";
 /// Registry `api` value for `OpenAI`-compatible Chat Completions.
 pub const API_OPENAI_COMPLETIONS: &str = "openai-completions";
 
-/// Anthropic's default lifetime for an `ephemeral` cache breakpoint. ZDX sends
-/// `cache_control: {"type": "ephemeral"}` without a `ttl`, so this default
-/// applies to every Anthropic Messages route.
+/// Anthropic's default lifetime for an `ephemeral` cache breakpoint, which
+/// applies when `cache_control` has no `ttl`: every Anthropic Messages request
+/// except those [`requested_cache_ttl`] extends.
 pub const ANTHROPIC_EPHEMERAL_TTL_SECS: u64 = 300;
+
+/// An explicit prompt-cache lifetime a request asks for instead of the
+/// route's default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptCacheTtl {
+    /// Anthropic `cache_control.ttl = "1h"`.
+    OneHour,
+}
+
+impl PromptCacheTtl {
+    #[must_use]
+    pub fn secs(self) -> u64 {
+        match self {
+            Self::OneHour => 3_600,
+        }
+    }
+}
+
+/// The explicit prompt-cache TTL a request on `kind` asks for, or `None` for
+/// the route default.
+///
+/// Only the Claude subscription route (`claude-cli`) asks for one hour, and
+/// only for runs whose role keeps a thread busy with long gaps between
+/// requests (`long_lived_role`: orchestrator and worker threads, decided by
+/// the engine). Anthropic bills a 1-hour cache write at 2x the input price
+/// against 1.25x for 5 minutes, so API-key routes keep the default.
+/// `long_lived_role` is only evaluated for that route.
+#[must_use]
+pub fn requested_cache_ttl(
+    kind: ProviderKind,
+    long_lived_role: impl FnOnce() -> bool,
+) -> Option<PromptCacheTtl> {
+    (kind == ProviderKind::ClaudeCli && long_lived_role()).then_some(PromptCacheTtl::OneHour)
+}
 
 /// What a route reports about prompt-cache usage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -172,6 +206,27 @@ mod tests {
             assert_eq!(profile.reporting, CacheReporting::ReadsAndWrites);
             assert_eq!(profile.ttl_secs, Some(ANTHROPIC_EPHEMERAL_TTL_SECS));
         }
+    }
+
+    #[test]
+    fn only_long_lived_claude_subscription_runs_request_one_hour() {
+        assert_eq!(
+            requested_cache_ttl(ProviderKind::ClaudeCli, || true),
+            Some(PromptCacheTtl::OneHour)
+        );
+        assert_eq!(requested_cache_ttl(ProviderKind::ClaudeCli, || false), None);
+        for kind in [
+            ProviderKind::Anthropic,
+            ProviderKind::GithubCopilot,
+            ProviderKind::OpencodeGo,
+            ProviderKind::OpenAI,
+        ] {
+            assert_eq!(
+                requested_cache_ttl(kind, || panic!("role read for {kind:?}")),
+                None
+            );
+        }
+        assert_eq!(PromptCacheTtl::OneHour.secs(), 3_600);
     }
 
     #[test]

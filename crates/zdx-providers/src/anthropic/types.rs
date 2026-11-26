@@ -3,6 +3,7 @@ use serde_json::Value;
 use zdx_types::config::ThinkingLevel;
 use zdx_types::{ToolDefinition, ToolResultBlock, ToolResultContent};
 
+use crate::cache::PromptCacheTtl;
 use crate::shared::{ChatContentBlock, ChatMessage, MessageContent, ReasoningBlock, ReplayToken};
 
 // === API Request Types ===
@@ -164,11 +165,11 @@ pub(crate) struct SystemBlock {
 }
 
 impl SystemBlock {
-    pub(crate) fn with_cache_control(text: impl Into<String>) -> Self {
+    pub(crate) fn with_cache_control(text: impl Into<String>, ttl: Option<PromptCacheTtl>) -> Self {
         Self {
             block_type: "text",
             text: text.into(),
-            cache_control: Some(CacheControl::ephemeral()),
+            cache_control: Some(CacheControl::ephemeral_with_ttl(ttl)),
         }
     }
 }
@@ -178,12 +179,22 @@ impl SystemBlock {
 pub(crate) struct CacheControl {
     #[serde(rename = "type")]
     cache_type: &'static str,
+    /// Absent: Anthropic's 5-minute default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<&'static str>,
 }
 
 impl CacheControl {
     pub(crate) fn ephemeral() -> Self {
+        Self::ephemeral_with_ttl(None)
+    }
+
+    pub(crate) fn ephemeral_with_ttl(ttl: Option<PromptCacheTtl>) -> Self {
         Self {
             cache_type: "ephemeral",
+            ttl: ttl.map(|ttl| match ttl {
+                PromptCacheTtl::OneHour => "1h",
+            }),
         }
     }
 }

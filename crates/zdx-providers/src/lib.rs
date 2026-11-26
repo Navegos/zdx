@@ -154,6 +154,9 @@ pub struct ProviderBuildContext<'a> {
     pub api_hint: Option<String>,
     /// Named OAuth account for multi-account providers (`None` = default).
     pub account: Option<&'a str>,
+    /// Explicit prompt-cache TTL, from `cache::requested_cache_ttl`
+    /// (`None`: the route default). Only `ClaudeCli` can receive one.
+    pub cache_ttl: Option<cache::PromptCacheTtl>,
 }
 
 /// Provider selection based on model naming.

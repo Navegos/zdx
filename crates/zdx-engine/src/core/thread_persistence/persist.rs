@@ -67,6 +67,9 @@ pub(crate) struct UsagePersistor {
     /// Request prefix fingerprint of the buffered `pending` usage, kept with
     /// it so a flush never attaches the next request's key.
     pending_prefix_key: Option<String>,
+    /// Explicit prompt-cache TTL of the buffered `pending` usage's request,
+    /// kept with it like `pending_prefix_key`.
+    pending_cache_ttl_secs: Option<u64>,
     /// Whether the provider reported the buffered `pending` usage's cache
     /// read, kept with it like `pending_prefix_key`.
     pending_cache_read_reported: Option<bool>,
@@ -104,6 +107,7 @@ impl UsagePersistor {
                 started_at,
                 completed_at,
                 prefix_key,
+                cache_ttl_secs,
                 cache_read_reported,
             } => {
                 self.current_model = (!model.is_empty()).then(|| model.clone());
@@ -121,6 +125,7 @@ impl UsagePersistor {
                         *cache_creation_input_tokens,
                     ));
                     self.pending_prefix_key.clone_from(prefix_key);
+                    self.pending_cache_ttl_secs = *cache_ttl_secs;
                     self.pending_cache_read_reported = *cache_read_reported;
                 } else if self.pending.is_some() {
                     self.pending_cache_read_reported = merge_cache_read_reported(
@@ -136,6 +141,7 @@ impl UsagePersistor {
                             .pending_prefix_key
                             .take()
                             .or_else(|| prefix_key.clone());
+                        let ttl = self.pending_cache_ttl_secs.take().or(*cache_ttl_secs);
                         let reported = self.pending_cache_read_reported.take();
                         events.push(
                             self.usage_event(
@@ -146,6 +152,7 @@ impl UsagePersistor {
                                 completed_at.clone(),
                             )
                             .with_prefix_key(key)
+                            .with_cache_ttl_secs(ttl)
                             .with_cache_read_reported(reported),
                         );
                     } else {
@@ -158,6 +165,7 @@ impl UsagePersistor {
                                 completed_at.clone(),
                             )
                             .with_prefix_key(prefix_key.clone())
+                            .with_cache_ttl_secs(*cache_ttl_secs)
                             .with_cache_read_reported(*cache_read_reported),
                         );
                     }
@@ -168,6 +176,7 @@ impl UsagePersistor {
                         .pending_prefix_key
                         .take()
                         .or_else(|| prefix_key.clone());
+                    let ttl = self.pending_cache_ttl_secs.take().or(*cache_ttl_secs);
                     let reported = merge_cache_read_reported(
                         self.pending_cache_read_reported.take(),
                         *cache_read_reported,
@@ -181,6 +190,7 @@ impl UsagePersistor {
                             completed_at.clone(),
                         )
                         .with_prefix_key(key)
+                        .with_cache_ttl_secs(ttl)
                         .with_cache_read_reported(reported),
                     );
                 }
@@ -276,6 +286,7 @@ impl UsagePersistor {
 
     fn flush_pending(&mut self, events: &mut Vec<ThreadEvent>) {
         let key = self.pending_prefix_key.take();
+        let ttl = self.pending_cache_ttl_secs.take();
         let reported = self.pending_cache_read_reported.take();
         if let Some(usage) = self.pending.take()
             && usage.total() > 0
@@ -283,6 +294,7 @@ impl UsagePersistor {
             events.push(
                 self.usage_event(usage, None, None, None, None)
                     .with_prefix_key(key)
+                    .with_cache_ttl_secs(ttl)
                     .with_cache_read_reported(reported),
             );
         }
@@ -335,6 +347,7 @@ mod tests {
             started_at: None,
             completed_at: None,
             prefix_key: key.map(str::to_string),
+            cache_ttl_secs: None,
         }
     }
 
@@ -369,6 +382,38 @@ mod tests {
         persistor.handle_event(&update(100, 0, false, None));
         let terminal = persistor.handle_event(&update(0, 5, true, None));
         assert_eq!(keys(&terminal), vec![None]);
+    }
+
+    fn with_ttl(mut event: AgentEvent, ttl: Option<u64>) -> AgentEvent {
+        if let AgentEvent::UsageUpdate { cache_ttl_secs, .. } = &mut event {
+            *cache_ttl_secs = ttl;
+        }
+        event
+    }
+
+    fn ttls(events: &[ThreadEvent]) -> Vec<Option<u64>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::Usage { cache_ttl_secs, .. } => Some(*cache_ttl_secs),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_keeps_the_cache_ttl_of_its_own_request() {
+        let mut persistor = UsagePersistor::new();
+        persistor.handle_event(&with_ttl(update(100, 0, false, None), Some(3_600)));
+        // The next request uses the default TTL; its input flushes request 1.
+        let flushed = persistor.handle_event(&update(200, 0, false, None));
+        assert_eq!(ttls(&flushed), vec![Some(3_600)]);
+        let line = serde_json::to_value(&flushed[0]).unwrap();
+        assert_eq!(line["cache_ttl_secs"], serde_json::json!(3_600));
+        let terminal = persistor.handle_event(&update(0, 5, true, None));
+        assert_eq!(ttls(&terminal), vec![None]);
+        let line = serde_json::to_value(&terminal[0]).unwrap();
+        assert!(line.get("cache_ttl_secs").is_none());
     }
 
     fn reported(mut event: AgentEvent, flag: Option<bool>) -> AgentEvent {

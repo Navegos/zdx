@@ -253,6 +253,11 @@ pub enum ThreadEvent {
         /// older transcripts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix_key: Option<String>,
+        /// Explicit prompt-cache TTL the request asked for, in seconds (see
+        /// `AgentEvent::UsageUpdate`). `None` when it used the route default,
+        /// and on older transcripts, whose requests never asked for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Whether the provider reported this request's cache-read count.
         /// `Some(false)`: `cache_read_tokens` is 0 but unknown, not a
         /// confirmed 0. `None` on routes that do not record it and on older
@@ -508,6 +513,7 @@ impl ThreadEvent {
             started_at,
             completed_at,
             prefix_key: None,
+            cache_ttl_secs: None,
             cache_read_reported: None,
             ts: chrono_timestamp(),
         }
@@ -519,6 +525,16 @@ impl ThreadEvent {
     pub fn with_prefix_key(mut self, key: Option<String>) -> Self {
         if let Self::Usage { prefix_key, .. } = &mut self {
             *prefix_key = key;
+        }
+        self
+    }
+
+    /// Sets the explicit prompt-cache TTL of a usage event (see
+    /// [`ThreadEvent::Usage`]'s `cache_ttl_secs`). Other events are unchanged.
+    #[must_use]
+    pub fn with_cache_ttl_secs(mut self, ttl_secs: Option<u64>) -> Self {
+        if let Self::Usage { cache_ttl_secs, .. } = &mut self {
+            *cache_ttl_secs = ttl_secs;
         }
         self
     }

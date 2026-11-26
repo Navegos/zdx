@@ -266,6 +266,7 @@ struct PendingUsage {
     started_at: Option<String>,
     completed_at: Option<String>,
     prefix_key: Option<String>,
+    cache_ttl_secs: Option<u64>,
     cache_read_reported: Option<bool>,
 }
 
@@ -287,6 +288,7 @@ impl PendingUsage {
             started_at,
             completed_at,
             prefix_key,
+            cache_ttl_secs,
             cache_read_reported,
             ..
         } = event
@@ -324,6 +326,9 @@ impl PendingUsage {
         }
         if prefix_key.is_some() {
             self.prefix_key.clone_from(prefix_key);
+        }
+        if cache_ttl_secs.is_some() {
+            self.cache_ttl_secs = *cache_ttl_secs;
         }
         self.cache_read_reported = crate::providers::merge_cache_read_reported(
             self.cache_read_reported,
@@ -753,6 +758,7 @@ fn flush_pending_usage(
         live_output_tail: None,
         cache: Some(RequestCache::seed(
             pending.prefix_key,
+            pending.cache_ttl_secs,
             pending.cache_read_reported,
         )),
         cost: None,
@@ -1317,6 +1323,7 @@ mod tests {
             started_at: started_at.map(str::to_string),
             completed_at: completed_at.map(str::to_string),
             prefix_key: None,
+            cache_ttl_secs: None,
             cache_read_reported: None,
             ts: completed_at.unwrap_or("2026-01-01T00:00:01Z").to_string(),
         }
@@ -1434,6 +1441,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_ttl_secs: None,
                 cache_read_reported: None,
                 ts: "2026-01-01T10:00:00.100Z".to_string(),
             },
@@ -1449,6 +1457,7 @@ mod tests {
                 started_at: Some("2026-01-01T10:00:00.100Z".to_string()),
                 completed_at: Some("2026-01-01T10:00:05.266Z".to_string()),
                 prefix_key: None,
+                cache_ttl_secs: None,
                 cache_read_reported: None,
                 ts: "2026-01-01T10:00:05.266Z".to_string(),
             },

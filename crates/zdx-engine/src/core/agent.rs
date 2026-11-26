@@ -1734,6 +1734,7 @@ async fn run_turn_inner(
                                 request_start,
                                 stream_idle_timeout,
                                 Some(prefix_key),
+                                setup.cache_ttl_secs,
                             )
                             .await
                             {
@@ -2007,6 +2008,9 @@ struct RunTurnSetup {
     account: Option<String>,
     /// Thinking/reasoning level effectively used for this run.
     thinking_level: ThinkingLevel,
+    /// Explicit prompt-cache TTL every request of this run asks for, recorded
+    /// on its usage events. `None`: the route default.
+    cache_ttl_secs: Option<u64>,
     client: Box<dyn StreamingProvider>,
     tools: Vec<ToolDefinition>,
     enabled_tools: HashSet<String>,
@@ -2052,6 +2056,9 @@ fn build_run_turn_setup(
         thinking_override.unwrap_or(config.thinking_level),
     );
     let provider_config = config.providers.get(provider);
+    let cache_ttl = crate::providers::cache::requested_cache_ttl(provider, || {
+        thread_id.is_some_and(thread_is_orchestration_role)
+    });
     let provider_ctx = ProviderBuildContext {
         model: &selection.model,
         provider,
@@ -2089,6 +2096,7 @@ fn build_run_turn_setup(
             None
         },
         account: selection.account.as_deref(),
+        cache_ttl,
     };
     let client = provider.build_client(&provider_ctx)?;
     let tool_ctx = turn_tool_context(
@@ -2112,11 +2120,22 @@ fn build_run_turn_setup(
         provider: provider.id().to_string(),
         account: selection.account,
         thinking_level,
+        cache_ttl_secs: cache_ttl.map(crate::providers::cache::PromptCacheTtl::secs),
         client,
         tools,
         enabled_tools,
         tool_ctx,
         tool_registry,
+    })
+}
+
+/// Whether the run's own thread is an orchestrator or worker thread, read
+/// from its meta line. A read failure counts as neither: the request keeps
+/// the route's default cache TTL.
+fn thread_is_orchestration_role(thread_id: &str) -> bool {
+    crate::core::thread_persistence::read_is_orchestration_role(thread_id).unwrap_or_else(|err| {
+        tracing::debug!(thread = %thread_id, err = %format!("{err:#}"), "Failed to read thread role");
+        false
     })
 }
 
@@ -2219,6 +2238,7 @@ fn build_custom_run_turn_setup(
         provider: provider_name,
         account: None,
         thinking_level,
+        cache_ttl_secs: None,
         client,
         tools,
         enabled_tools,
@@ -2436,6 +2456,9 @@ struct StreamState {
     /// `UsageUpdate` events so a trajectory can tell a changed prompt prefix
     /// from other cache losses. `None` in unit tests.
     prefix_key: Option<String>,
+    /// Explicit prompt-cache TTL this attempt's request asked for
+    /// (`RunTurnSetup::cache_ttl_secs`), attached to emitted `UsageUpdate`s.
+    cache_ttl_secs: Option<u64>,
 }
 
 /// Why the output-loop guard stopped a turn.
@@ -2507,6 +2530,7 @@ impl StreamState {
             first_token_at: None,
             output_loop: None,
             prefix_key: None,
+            cache_ttl_secs: None,
         }
     }
 
@@ -2646,6 +2670,7 @@ impl StreamState {
             started_at,
             completed_at,
             prefix_key: self.prefix_key.clone(),
+            cache_ttl_secs: self.cache_ttl_secs,
             cache_read_reported: usage.cache_read_reported,
         });
     }
@@ -2761,6 +2786,7 @@ async fn consume_stream_with_start(
     request_start: RequestSpanStart,
     idle_timeout: Option<Duration>,
     prefix_key: Option<String>,
+    cache_ttl_secs: Option<u64>,
 ) -> std::result::Result<StreamState, (TurnError, StreamState)> {
     let RequestSpanStart {
         instant: request_started_at,
@@ -2771,6 +2797,7 @@ async fn consume_stream_with_start(
     state.request_started_at = request_started_at;
     state.request_started_at_wall = request_started_at_wall;
     state.prefix_key = prefix_key;
+    state.cache_ttl_secs = cache_ttl_secs;
     // One no-progress budget per request: the wait for the stream to open
     // counts against it. Tokio's clock, so paused-time tests can drive it.
     let now = tokio::time::Instant::now();
@@ -2870,6 +2897,7 @@ async fn consume_stream(
             instant: request_started_at,
             wall: crate::core::thread_persistence::chrono_timestamp(),
         },
+        None,
         None,
         None,
     )
@@ -5918,6 +5946,7 @@ mod tests {
             },
             Some(idle),
             None,
+            None,
         )
         .await
     }
@@ -7416,6 +7445,7 @@ mod tests {
             provider: "gemini".to_string(),
             account: None,
             thinking_level: ThinkingLevel::Off,
+            cache_ttl_secs: None,
             client: Box::new(GeminiClient::new(GeminiConfig {
                 api_key: "x".to_string(),
                 base_url: "https://example.invalid".to_string(),
@@ -7498,6 +7528,7 @@ mod tests {
             provider: "gemini".to_string(),
             account: None,
             thinking_level: ThinkingLevel::Off,
+            cache_ttl_secs: None,
             client: Box::new(GeminiClient::new(GeminiConfig {
                 api_key: "x".to_string(),
                 base_url: "https://example.invalid".to_string(),

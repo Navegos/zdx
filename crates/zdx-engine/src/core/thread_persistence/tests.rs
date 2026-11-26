@@ -1483,6 +1483,7 @@ async fn test_persist_task_records_latency_on_terminal_usage() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     // Terminal usage (output) carries per-request latency.
@@ -1499,6 +1500,7 @@ async fn test_persist_task_records_latency_on_terminal_usage() {
         started_at: Some("2026-09-20T10:00:00.000Z".to_string()),
         completed_at: Some("2026-09-20T10:00:01.234Z".to_string()),
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     tx.send(Arc::new(AgentEvent::TurnFinished {
@@ -1570,6 +1572,7 @@ async fn test_persist_task_merges_timing_only_terminal_usage() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     tx.send(Arc::new(AgentEvent::UsageUpdate {
@@ -1585,6 +1588,7 @@ async fn test_persist_task_merges_timing_only_terminal_usage() {
         started_at: Some("2026-09-20T10:00:00.000Z".to_string()),
         completed_at: Some("2026-09-20T10:00:00.900Z".to_string()),
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     drop(tx);
@@ -1733,6 +1737,7 @@ async fn test_persist_task_saves_completed_usage_from_agent_events() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     tx.send(Arc::new(AgentEvent::UsageUpdate {
@@ -1748,6 +1753,7 @@ async fn test_persist_task_saves_completed_usage_from_agent_events() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     tx.send(Arc::new(AgentEvent::TurnFinished {
@@ -1795,6 +1801,7 @@ async fn test_persist_task_records_model_and_provider_on_usage() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     drop(tx);
@@ -1836,6 +1843,7 @@ async fn test_persist_task_flushes_partial_usage_on_interrupted_turn() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     tx.send(Arc::new(AgentEvent::TurnFinished {
@@ -1899,6 +1907,7 @@ async fn test_persist_task_flushes_pending_usage_on_channel_close() {
         started_at: None,
         completed_at: None,
         prefix_key: None,
+        cache_ttl_secs: None,
     }))
     .unwrap();
     drop(tx);

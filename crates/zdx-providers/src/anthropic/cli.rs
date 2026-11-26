@@ -9,6 +9,7 @@ use super::shared::{
     should_enable_interleaved_thinking_beta,
 };
 use super::types::{EffortLevel, StreamingMessagesRequest};
+use crate::cache::PromptCacheTtl;
 use crate::oauth::claude_cli as oauth_claude_cli;
 use crate::shared::{ChatMessage, ProviderStream};
 
@@ -30,6 +31,9 @@ pub struct ClaudeCliConfig {
     pub thinking_effort: Option<EffortLevel>,
     /// Named OAuth account (`None` = default account).
     pub account: Option<String>,
+    /// Explicit TTL for every cache breakpoint (`None`: the 5-minute
+    /// default), from `cache::requested_cache_ttl`.
+    pub cache_ttl: Option<PromptCacheTtl>,
 }
 
 impl ClaudeCliConfig {
@@ -53,7 +57,14 @@ impl ClaudeCliConfig {
             thinking_budget_tokens,
             thinking_effort,
             account,
+            cache_ttl: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_cache_ttl(mut self, cache_ttl: Option<PromptCacheTtl>) -> Self {
+        self.cache_ttl = cache_ttl;
+        self
     }
 }
 
@@ -147,11 +158,15 @@ impl ClaudeCliClient {
     ) -> Result<StreamingMessagesRequest<'a>> {
         // Convert messages to API format.
         // Only the last content block of the last user message gets cache_control.
-        let api_messages = build_api_messages_with_cache_control(messages);
+        let api_messages = build_api_messages_with_cache_control(messages, self.config.cache_ttl);
 
         let tool_defs = build_tool_defs(tools);
 
-        let system_blocks = build_system_blocks(system, Some(CLAUDE_CODE_SYSTEM_PROMPT));
+        let system_blocks = build_system_blocks(
+            system,
+            Some(CLAUDE_CODE_SYSTEM_PROMPT),
+            self.config.cache_ttl,
+        );
 
         let (thinking, output_config) = build_thinking_and_output_config(
             &self.config.model,
@@ -186,15 +201,18 @@ pub fn build(
         .thinking_level
         .compute_reasoning_budget(ctx.max_tokens)
         .unwrap_or(0);
-    Ok(Box::new(ClaudeCliClient::new(ClaudeCliConfig::new(
-        ctx.model.to_string(),
-        ctx.max_tokens,
-        ctx.base_url,
-        ctx.thinking_level.is_enabled(),
-        thinking_budget_tokens,
-        EffortLevel::from_thinking_level(ctx.thinking_level, ctx.model),
-        ctx.account.map(ToString::to_string),
-    ))))
+    Ok(Box::new(ClaudeCliClient::new(
+        ClaudeCliConfig::new(
+            ctx.model.to_string(),
+            ctx.max_tokens,
+            ctx.base_url,
+            ctx.thinking_level.is_enabled(),
+            thinking_budget_tokens,
+            EffortLevel::from_thinking_level(ctx.thinking_level, ctx.model),
+            ctx.account.map(ToString::to_string),
+        )
+        .with_cache_ttl(ctx.cache_ttl),
+    )))
 }
 
 #[cfg(test)]
@@ -202,6 +220,61 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    fn cache_controls(cache_ttl: Option<PromptCacheTtl>) -> Vec<serde_json::Value> {
+        let config = ClaudeCliConfig::new(
+            "claude-opus-4-7".to_string(),
+            4096,
+            Some("http://mock-server"),
+            false,
+            0,
+            None,
+            None,
+        )
+        .with_cache_ttl(cache_ttl);
+        let client = ClaudeCliClient::new(config);
+        let messages = [
+            ChatMessage::user("first"),
+            ChatMessage::assistant_text("answer", None),
+            ChatMessage::user("second"),
+        ];
+        let request = client
+            .build_streaming_request(&messages, &[], Some("system prompt"))
+            .unwrap();
+        let payload = serde_json::to_value(&request).unwrap();
+        let mut controls = Vec::new();
+        let mut collect = |blocks: &serde_json::Value| {
+            for block in blocks.as_array().into_iter().flatten() {
+                if let Some(control) = block.get("cache_control") {
+                    controls.push(control.clone());
+                }
+            }
+        };
+        collect(&payload["system"]);
+        for message in payload["messages"].as_array().unwrap() {
+            collect(&message["content"]);
+        }
+        controls
+    }
+
+    #[test]
+    fn one_hour_ttl_marks_every_cache_breakpoint() {
+        let controls = cache_controls(Some(PromptCacheTtl::OneHour));
+        // Claude Code prelude, system prompt, last user block.
+        assert_eq!(controls.len(), 3);
+        for control in controls {
+            assert_eq!(control, json!({"type": "ephemeral", "ttl": "1h"}));
+        }
+    }
+
+    #[test]
+    fn default_ttl_sends_no_ttl_field() {
+        let controls = cache_controls(None);
+        assert_eq!(controls.len(), 3);
+        for control in controls {
+            assert_eq!(control, json!({"type": "ephemeral"}));
+        }
+    }
 
     #[test]
     fn build_request_for_opus_46_uses_adaptive_thinking() {

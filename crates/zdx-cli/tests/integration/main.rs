@@ -10,6 +10,7 @@ mod acp_go;
 mod ask_media_audio;
 mod background_subagent;
 mod bot_gateway;
+mod claude_cli_cache_ttl;
 mod cli_help;
 mod config_path;
 mod custom_provider_api;

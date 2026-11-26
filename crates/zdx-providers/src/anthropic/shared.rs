@@ -11,6 +11,7 @@ use super::types::{
     ApiContentBlock, ApiMessage, ApiMessageContent, ApiToolDef, CacheControl, EffortLevel,
     OutputConfig, StreamingMessagesRequest, SystemBlock, ThinkingConfig,
 };
+use crate::cache::PromptCacheTtl;
 use crate::debug_metrics::maybe_wrap_with_metrics;
 use crate::shared::{ChatMessage, ProviderStream, classify_reqwest_error};
 use crate::{DebugTrace, wrap_stream};
@@ -26,7 +27,11 @@ pub(crate) fn build_beta_header(base_headers: &[&str], include_interleaved: bool
     headers.join(",")
 }
 
-pub(crate) fn build_api_messages_with_cache_control(messages: &[ChatMessage]) -> Vec<ApiMessage> {
+/// `cache_ttl`: explicit TTL for the breakpoint (`None`: the 5-minute default).
+pub(crate) fn build_api_messages_with_cache_control(
+    messages: &[ChatMessage],
+    cache_ttl: Option<PromptCacheTtl>,
+) -> Vec<ApiMessage> {
     // Only the in-flight turn's reasoning is replayed. See `ReasoningReplay`
     // for why, and for the one exception (redacted thinking).
     let replay = zdx_types::ReasoningReplay::for_messages(messages);
@@ -40,7 +45,7 @@ pub(crate) fn build_api_messages_with_cache_control(messages: &[ChatMessage]) ->
         .collect();
 
     sanitize_tool_use_ids(&mut api_messages);
-    apply_cache_control_to_last_user_block(&mut api_messages);
+    apply_cache_control_to_last_user_block(&mut api_messages, cache_ttl);
 
     api_messages
 }
@@ -166,15 +171,16 @@ fn supports_effort_control(model: &str) -> bool {
 pub(crate) fn build_system_blocks(
     prompt: Option<&str>,
     prelude: Option<&'static str>,
+    cache_ttl: Option<PromptCacheTtl>,
 ) -> Option<Vec<SystemBlock>> {
     let mut blocks = Vec::new();
 
     if let Some(prelude) = prelude {
-        blocks.push(SystemBlock::with_cache_control(prelude));
+        blocks.push(SystemBlock::with_cache_control(prelude, cache_ttl));
     }
 
     if let Some(prompt) = prompt {
-        blocks.push(SystemBlock::with_cache_control(prompt));
+        blocks.push(SystemBlock::with_cache_control(prompt, cache_ttl));
     }
 
     if blocks.is_empty() {
@@ -225,13 +231,16 @@ pub(crate) async fn send_streaming_request(
     Ok(maybe_wrap_with_metrics(event_stream))
 }
 
-fn apply_cache_control_to_last_user_block(api_messages: &mut [ApiMessage]) {
+fn apply_cache_control_to_last_user_block(
+    api_messages: &mut [ApiMessage],
+    cache_ttl: Option<PromptCacheTtl>,
+) {
     if let Some(last_user_msg) = api_messages.iter_mut().rev().find(|m| m.role == "user") {
         match &mut last_user_msg.content {
             ApiMessageContent::Text(text) => {
                 last_user_msg.content = ApiMessageContent::Blocks(vec![ApiContentBlock::Text {
                     text: std::mem::take(text),
-                    cache_control: Some(CacheControl::ephemeral()),
+                    cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
                 }]);
             }
             ApiMessageContent::Blocks(blocks) => {
@@ -241,7 +250,7 @@ fn apply_cache_control_to_last_user_block(api_messages: &mut [ApiMessage]) {
                     | ApiContentBlock::ToolResult { cache_control, .. },
                 ) = blocks.last_mut()
                 {
-                    *cache_control = Some(CacheControl::ephemeral());
+                    *cache_control = Some(CacheControl::ephemeral_with_ttl(cache_ttl));
                 }
             }
         }
@@ -693,7 +702,8 @@ mod tests {
 
     #[test]
     fn plain_text_last_user_message_gets_cache_control() {
-        let api_messages = build_api_messages_with_cache_control(&[ChatMessage::user("hello")]);
+        let api_messages =
+            build_api_messages_with_cache_control(&[ChatMessage::user("hello")], None);
 
         assert_eq!(api_messages.len(), 1);
         match &api_messages[0].content {
@@ -724,7 +734,7 @@ mod tests {
             }]),
         };
 
-        let api_messages = build_api_messages_with_cache_control(&[message]);
+        let api_messages = build_api_messages_with_cache_control(&[message], None);
 
         match &api_messages[0].content {
             ApiMessageContent::Blocks(blocks) => match &blocks[0] {
@@ -757,7 +767,7 @@ mod tests {
             ChatMessage::user("second question"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages);
+        let api_messages = build_api_messages_with_cache_control(&messages, None);
 
         assert_eq!(
             api_messages.len(),
@@ -783,7 +793,7 @@ mod tests {
             assistant_reasoning_message("current thinking", "sig_new"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages);
+        let api_messages = build_api_messages_with_cache_control(&messages, None);
 
         assert!(
             serde_json::to_string(&api_messages)
@@ -812,7 +822,7 @@ mod tests {
             ChatMessage::user("second question"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages);
+        let api_messages = build_api_messages_with_cache_control(&messages, None);
 
         assert!(
             serde_json::to_string(&api_messages)

@@ -126,9 +126,18 @@ pub struct RequestCache {
     /// `prompt_tokens / context_limit`. Absent when the limit is unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_fill: Option<f64>,
-    /// Cache TTL of the route. Absent when the provider has no fixed TTL.
+    /// TTL the cache age is checked against: the TTL the previous request of
+    /// the same model asked for, since that request set the lifetime of the
+    /// cache this one can read; this request's own TTL when there is no such
+    /// request. A request's TTL is its explicit `requested_ttl_secs`, else the
+    /// route's default. Absent when the provider has no fixed TTL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
+    /// Explicit TTL this request asked for (`cache_ttl_secs` on its usage
+    /// event). Absent when it used the route's default TTL, as every request
+    /// recorded before ZDX asked for one did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requested_ttl_secs: Option<u64>,
     /// Span key of the previous model request in the thread.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub previous_key: Option<String>,
@@ -172,7 +181,11 @@ pub struct RequestCache {
 }
 
 impl RequestCache {
-    pub(super) fn seed(prefix_key: Option<String>, read_reported: Option<bool>) -> Self {
+    pub(super) fn seed(
+        prefix_key: Option<String>,
+        requested_ttl_secs: Option<u64>,
+        read_reported: Option<bool>,
+    ) -> Self {
         Self {
             data: CacheData::NotReported,
             reporting: CacheReporting::Unreliable,
@@ -180,6 +193,7 @@ impl RequestCache {
             hit_ratio: None,
             context_fill: None,
             ttl_secs: None,
+            requested_ttl_secs,
             previous_key: None,
             idle_gap_ms: None,
             cache_age_ms: None,
@@ -288,6 +302,8 @@ pub struct ModelCacheSummary {
     pub model: Option<String>,
     pub reporting: CacheReporting,
     pub data: CacheData,
+    /// TTL of this model's latest request: its explicit TTL, else the
+    /// route's default. Absent when the provider has no fixed TTL.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttl_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -442,8 +458,13 @@ pub(super) fn derive(
             turn.cache = Some(rollup.finish());
         }
     }
+    let mut latest_ttl: Vec<Option<u64>> = groups.iter().map(|g| g.info.cache.ttl_secs).collect();
     for request in &requests {
-        by_group[request.group].add(&turns[request.turn].spans[request.span]);
+        let span = &turns[request.turn].spans[request.span];
+        by_group[request.group].add(span);
+        if let Some(cache) = &span.cache {
+            latest_ttl[request.group] = request_ttl(cache, &groups[request.group].info.cache);
+        }
     }
 
     CacheSummary {
@@ -452,12 +473,13 @@ pub(super) fn derive(
             .into_iter()
             .zip(by_group)
             .zip(medians)
-            .map(|((group, rollup), median)| ModelCacheSummary {
+            .zip(latest_ttl)
+            .map(|(((group, rollup), median), ttl_secs)| ModelCacheSummary {
                 provider: group.key.0,
                 model: group.key.1,
                 reporting: group.info.cache.reporting,
                 data: group.data,
-                ttl_secs: group.info.cache.ttl_secs,
+                ttl_secs,
                 context_limit: group.info.context_limit,
                 subscription: group.info.subscription,
                 median_warm_write_tokens: median,
@@ -481,7 +503,7 @@ fn derive_request(
     let mut cache = span
         .cache
         .take()
-        .unwrap_or_else(|| RequestCache::seed(None, None));
+        .unwrap_or_else(|| RequestCache::seed(None, None, None));
     cache.read_unknown = read_unknown(read, cache.read_reported, &profile);
     cache.data = if cache.read_unknown.is_some() {
         CacheData::NotReported
@@ -490,7 +512,7 @@ fn derive_request(
     };
     cache.reporting = profile.reporting;
     cache.prompt_tokens = prompt;
-    cache.ttl_secs = profile.ttl_secs;
+    cache.ttl_secs = request_ttl(&cache, &profile);
     cache.context_fill = group
         .info
         .context_limit
@@ -504,6 +526,14 @@ fn derive_request(
     if let Some((previous, previous_group)) = previous {
         cache.previous_key = Some(previous.key.clone());
         cache.model_switch = previous_group.key != group.key;
+        if !cache.model_switch {
+            cache.ttl_secs = previous
+                .cache
+                .as_ref()
+                .map_or(previous_group.info.cache.ttl_secs, |previous_cache| {
+                    request_ttl(previous_cache, &previous_group.info.cache)
+                });
+        }
         cache.idle_gap_ms = match (previous.end_ms, span.start_ms) {
             (Some(end), Some(start)) => Some(u64::try_from(start - end).unwrap_or(0)),
             _ => None,
@@ -519,7 +549,7 @@ fn derive_request(
             }
             _ => None,
         };
-        cache.ttl_expired = match (cache.cache_age_ms, profile.ttl_secs) {
+        cache.ttl_expired = match (cache.cache_age_ms, cache.ttl_secs) {
             (Some(age), Some(ttl)) => Some(age > ttl.saturating_mul(1_000)),
             _ => None,
         };
@@ -602,6 +632,12 @@ fn derive_request(
         }
     });
     span.cache = Some(cache);
+}
+
+/// The TTL a request gave the cache it wrote or read: its explicit TTL, else
+/// the route's default.
+fn request_ttl(cache: &RequestCache, profile: &CacheProfile) -> Option<u64> {
+    cache.requested_ttl_secs.or(profile.ttl_secs)
 }
 
 /// Why a request's cache read is unknown, if it is. A positive read is always
@@ -776,6 +812,7 @@ mod tests {
             started_at: Some(at(r.start_s)),
             completed_at: Some(at(r.start_s + r.duration_s)),
             prefix_key: r.prefix_key.map(str::to_string),
+            cache_ttl_secs: None,
             cache_read_reported: None,
             ts: at(r.start_s + r.duration_s),
         }
@@ -882,6 +919,73 @@ mod tests {
         assert_eq!(lost.flags, vec![CacheFlag::CacheLost]);
         assert_eq!(lost.causes, vec![CacheCause::TtlUnknown]);
     }
+
+    fn subscription(uncached: u64, read: u64, write: u64, start_s: f64) -> Req<'static> {
+        Req {
+            provider: "claude-cli",
+            ..req(uncached, read, write, start_s)
+        }
+    }
+
+    fn one_hour(r: Req<'_>) -> ThreadEvent {
+        usage(r).with_cache_ttl_secs(Some(3_600))
+    }
+
+    #[test]
+    fn a_one_hour_request_is_checked_against_one_hour() {
+        // 20 minutes between requests that both asked for one hour.
+        let report = inspect(&[
+            user(&at(0.0)),
+            one_hour(subscription(3, 30_000, 2_000, 0.0)),
+            one_hour(subscription(5, 0, 32_000, 1_200.0)),
+            one_hour(subscription(5, 32_000, 1_000, 2_400.0)),
+        ]);
+        let caches = caches(&report);
+        assert_eq!(caches[0].requested_ttl_secs, Some(3_600));
+        assert_eq!(caches[0].ttl_secs, Some(3_600));
+        let lost = caches[1];
+        assert_eq!(lost.ttl_secs, Some(3_600));
+        assert_eq!(lost.ttl_expired, Some(false));
+        assert_eq!(lost.flags, vec![CacheFlag::CacheLost]);
+        assert_eq!(lost.causes, vec![CacheCause::Unknown]);
+        assert_eq!(caches[2].ttl_expired, Some(false));
+        assert!(caches[2].flags.is_empty());
+        assert_eq!(report.cache.models[0].ttl_secs, Some(3_600));
+    }
+
+    #[test]
+    fn a_record_without_a_ttl_keeps_the_route_default_across_the_switch() {
+        // A request recorded before ZDX asked for one hour wrote a 5-minute
+        // cache: the first one-hour request 20 minutes later finds it expired.
+        // From then on the cache lives one hour.
+        let report = inspect(&[
+            user(&at(0.0)),
+            usage(subscription(3, 30_000, 2_000, 0.0)),
+            one_hour(subscription(5, 0, 32_000, 1_200.0)),
+            one_hour(subscription(5, 0, 33_000, 2_400.0)),
+        ]);
+        let caches = caches(&report);
+        assert_eq!(caches[0].requested_ttl_secs, None);
+        assert_eq!(caches[0].ttl_secs, Some(ANTHROPIC_DEFAULT_TTL));
+
+        let switch = caches[1];
+        assert_eq!(switch.requested_ttl_secs, Some(3_600));
+        assert_eq!(switch.ttl_secs, Some(ANTHROPIC_DEFAULT_TTL));
+        assert_eq!(switch.ttl_expired, Some(true));
+        assert_eq!(switch.flags, vec![CacheFlag::MissAfterIdle]);
+        assert_eq!(switch.causes, vec![CacheCause::TtlExpired]);
+
+        let after = caches[2];
+        assert_eq!(after.ttl_secs, Some(3_600));
+        assert_eq!(after.ttl_expired, Some(false));
+        assert_eq!(after.flags, vec![CacheFlag::CacheLost]);
+
+        let json = serde_json::to_value(caches[0]).unwrap();
+        assert!(json.get("requested_ttl_secs").is_none());
+        assert_eq!(report.cache.models[0].ttl_secs, Some(3_600));
+    }
+
+    const ANTHROPIC_DEFAULT_TTL: u64 = crate::providers::cache::ANTHROPIC_EPHEMERAL_TTL_SECS;
 
     #[test]
     fn flags_miss_after_idle_past_the_ttl() {
@@ -1244,6 +1348,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_ttl_secs: None,
                 cache_read_reported: None,
                 ts: "2025-01-01T10:00:01Z".to_string(),
             },
@@ -1259,6 +1364,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_ttl_secs: None,
                 cache_read_reported: None,
                 ts: "2025-01-01T10:00:02Z".to_string(),
             },

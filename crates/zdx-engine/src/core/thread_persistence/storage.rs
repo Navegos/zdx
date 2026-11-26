@@ -898,6 +898,38 @@ pub fn is_worker_lineage(origin_kind: Option<&str>, parent_thread_id: Option<&st
     origin_kind.is_none() && parent_thread_id.is_some()
 }
 
+/// Whether a thread is an orchestrator thread (persistent profile
+/// `orchestrator`, see [`read_persistent_profile`]) or an orchestrator worker
+/// ([`is_worker_lineage`]): the long-lived roles. Subagent and helper runs,
+/// nested ones included, record an `origin_kind` and are neither; jobs and
+/// ordinary threads record no parent and no orchestrator profile.
+#[must_use]
+pub fn is_orchestration_role(
+    origin_kind: Option<&str>,
+    parent_thread_id: Option<&str>,
+    subagent_name: Option<&str>,
+) -> bool {
+    is_worker_lineage(origin_kind, parent_thread_id)
+        || (origin_kind.is_none()
+            && subagent_name == Some(crate::subagents::ORCHESTRATOR_SUBAGENT_NAME))
+}
+
+/// Reads [`is_orchestration_role`] from a thread's meta line. A missing thread
+/// or meta line is not an orchestration role.
+///
+/// # Errors
+/// Returns an error if the thread file cannot be read.
+pub fn read_is_orchestration_role(id: &str) -> Result<bool> {
+    let path = threads_dir().join(format!("{id}.jsonl"));
+    Ok(read_meta(&path)?.is_some_and(|meta| {
+        is_orchestration_role(
+            meta.origin_kind.as_deref(),
+            meta.parent_thread_id.as_deref(),
+            meta.subagent_name.as_deref(),
+        )
+    }))
+}
+
 /// One thread `.jsonl` file with its filesystem metadata. This is a cheap
 /// directory walk + per-file `stat` only — no file content is read (unlike
 /// `list_threads`, which additionally parses each thread's meta line).

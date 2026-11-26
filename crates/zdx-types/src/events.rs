@@ -197,6 +197,11 @@ pub enum AgentEvent {
         /// cache. Absent on events produced by older builds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix_key: Option<String>,
+        /// Explicit prompt-cache TTL the request asked for, in seconds.
+        /// Absent when it used the route's default TTL, and on events from
+        /// older builds, which never asked for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_ttl_secs: Option<u64>,
         /// Whether the response reported its cache-read count (see
         /// `Usage::cache_read_reported`). `Some(false)`: the read is unknown,
         /// not 0. Absent on routes that do not record it and on older builds.

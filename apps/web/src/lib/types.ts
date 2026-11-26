@@ -408,7 +408,10 @@ export interface RequestCache {
   hit_ratio?: number;
   /** 0..1 of the model's context window. */
   context_fill?: number;
+  /** TTL the cache age is checked against: the previous request's TTL. */
   ttl_secs?: number;
+  /** Explicit TTL this request asked for; absent: the route default. */
+  requested_ttl_secs?: number;
   /** Span key of the previous model request in the thread. */
   previous_key?: string;
   idle_gap_ms?: number;
