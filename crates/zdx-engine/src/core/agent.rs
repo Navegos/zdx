@@ -3066,11 +3066,15 @@ fn handle_stream_event(
             id,
             encrypted_content,
             summary,
+            origin,
         } => apply_openai_reasoning_completion(
             &mut state.turn,
             index,
-            id,
-            encrypted_content,
+            ReplayToken::OpenAI {
+                id,
+                encrypted_content,
+                origin,
+            },
             summary,
         ),
         StreamEvent::TextDelta { .. }
@@ -3219,8 +3223,7 @@ fn accumulate_usage(target: &mut crate::providers::Usage, delta: &crate::provide
 fn apply_openai_reasoning_completion(
     turn: &mut AssistantTurnBuilder,
     index: usize,
-    id: String,
-    encrypted_content: String,
+    replay: ReplayToken,
     summary: Option<String>,
 ) {
     if let Some(tb) = turn.find_thinking_mut(index) {
@@ -3230,10 +3233,7 @@ fn apply_openai_reasoning_completion(
         {
             tb.text = s;
         }
-        tb.replay = Some(ReplayToken::OpenAI {
-            id,
-            encrypted_content,
-        });
+        tb.replay = Some(replay);
     }
 }
 
@@ -6612,6 +6612,63 @@ mod tests {
         assert!(
             matches!(&*second, AgentEvent::ReasoningCompleted { .. }),
             "second event must be the ReasoningCompleted, got {second:?}"
+        );
+    }
+
+    /// The replay origin a Responses route stamps on a reasoning item is kept
+    /// on the stored token, so later turns can match it.
+    #[tokio::test]
+    async fn openai_reasoning_completion_keeps_the_route_origin() {
+        use futures_util::stream;
+
+        let (tx, mut rx) = create_event_channel();
+        let sender = EventSender::new(tx);
+        let events: Vec<crate::providers::ProviderResult<StreamEvent>> = vec![
+            Ok(StreamEvent::ContentBlockStart {
+                index: 0,
+                block_type: ContentBlockType::Reasoning,
+                id: None,
+                name: None,
+                data: None,
+                id_origin: None,
+            }),
+            Ok(StreamEvent::ReasoningCompleted {
+                index: 0,
+                id: "rs_1".to_string(),
+                encrypted_content: "enc".to_string(),
+                summary: None,
+                origin: "route-a/fp/model-a".to_string(),
+            }),
+            Ok(StreamEvent::ContentBlockCompleted {
+                index: 0,
+                signature: None,
+            }),
+        ];
+        let provider_stream: ProviderStream = Box::pin(stream::iter(events));
+        let _ = consume_stream(
+            provider_stream,
+            &[],
+            &sender,
+            None,
+            "",
+            "",
+            std::time::Instant::now(),
+        )
+        .await;
+
+        let mut replay = None;
+        while let Ok(event) = rx.try_recv() {
+            if let AgentEvent::ReasoningCompleted { block } = &*event {
+                replay = block.replay.clone();
+            }
+        }
+        assert_eq!(
+            replay,
+            Some(ReplayToken::OpenAI {
+                id: "rs_1".to_string(),
+                encrypted_content: "enc".to_string(),
+                origin: "route-a/fp/model-a".to_string(),
+            })
         );
     }
 

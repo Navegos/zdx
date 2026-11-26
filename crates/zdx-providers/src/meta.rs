@@ -90,6 +90,7 @@ pub(crate) fn responses_config(
         tool_choice: Some("auto".to_string()),
         truncation: None,
         service_tier: None,
+        reasoning_origin: None,
     }
 }
 

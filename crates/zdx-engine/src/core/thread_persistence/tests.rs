@@ -234,6 +234,7 @@ fn test_thread_event_serialization() {
         Some(crate::providers::ReplayToken::OpenAI {
             id: "r1".to_string(),
             encrypted_content: "encrypted".to_string(),
+            origin: String::new(),
         }),
     );
     let json = serde_json::to_string(&reasoning).unwrap();
@@ -658,6 +659,7 @@ fn test_events_to_messages_with_openai_reasoning() {
             Some(ReplayToken::OpenAI {
                 id: "r1".to_string(),
                 encrypted_content: "enc".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::assistant_message("Here is the answer."),
@@ -779,6 +781,7 @@ fn test_reasoning_event_deserialization() {
                 Some(crate::providers::ReplayToken::OpenAI {
                     id: "r1".to_string(),
                     encrypted_content: "enc".to_string(),
+                    origin: String::new(),
                 })
             );
         }
@@ -3582,6 +3585,7 @@ fn responses_body(history: &[crate::providers::ChatMessage]) -> serde_json::Valu
         tool_choice: None,
         truncation: None,
         service_tier: None,
+        reasoning_origin: None,
     };
     serde_json::to_value(build_request_body(&config, history, &[], Some("system")).unwrap())
         .unwrap()
@@ -3708,4 +3712,147 @@ fn tool_results_saved_before_the_fix_replay_with_the_live_text() {
 
     let reloaded = load_thread_replay(&thread_id).unwrap().messages;
     assert_eq!(function_call_outputs(&responses_body(&reloaded)), expected);
+}
+
+fn all_turns_body(history: &[crate::providers::ChatMessage], origin: &str) -> serde_json::Value {
+    use crate::providers::openai::responses::{ResponsesConfig, build_request_body};
+
+    let config = ResponsesConfig {
+        base_url: "https://example.invalid".to_string(),
+        path: "/responses".to_string(),
+        model: "model-a".to_string(),
+        max_output_tokens: None,
+        reasoning_effort: Some("medium".to_string()),
+        reasoning_summary: None,
+        text_verbosity: None,
+        store: Some(false),
+        include: None,
+        stream_options: None,
+        prompt_cache_key: Some("thread-a".to_string()),
+        parallel_tool_calls: None,
+        tool_choice: None,
+        truncation: None,
+        service_tier: None,
+        reasoning_origin: Some(origin.to_string()),
+    };
+    serde_json::to_value(build_request_body(&config, history, &[], Some("system")).unwrap())
+        .unwrap()
+}
+
+fn openai_reasoning(id: &str, origin: &str) -> crate::providers::ChatContentBlock {
+    crate::providers::ChatContentBlock::Reasoning(crate::providers::ReasoningBlock {
+        text: Some("summary".to_string()),
+        replay: Some(crate::providers::ReplayToken::OpenAI {
+            id: id.to_string(),
+            encrypted_content: format!("enc-{id}"),
+            origin: origin.to_string(),
+        }),
+    })
+}
+
+/// A reloaded thread keeps each reasoning item's replay origin, so a route
+/// that replays earlier turns sends the same request after a reload as it
+/// would live, earlier turns' reasoning and tool round trip included.
+#[tokio::test]
+async fn reasoning_origins_survive_a_reload_for_all_turns_replay() {
+    use crate::providers::{ChatContentBlock, ChatMessage};
+    use crate::tools::ToolResult;
+
+    const ORIGIN: &str = "route-a/fp-a/model-a";
+    let _temp = setup_temp_zdx_home();
+    let thread_id = unique_thread_id("reasoning-origin-replay");
+    let thread = Thread::with_id(thread_id.clone()).unwrap();
+    let (id, output) = sample_tool_outputs().remove(0);
+    let live = vec![
+        ChatMessage::user("find the bug"),
+        ChatMessage::assistant_blocks(vec![
+            openai_reasoning("rs_1", ORIGIN),
+            ChatContentBlock::tool_use(id, "bash", json!({"command": "ls"})),
+        ]),
+        ChatMessage::tool_results(vec![ToolResult::from_output(id.to_string(), &output)]),
+        ChatMessage::assistant_blocks(vec![
+            openai_reasoning("rs_2", ORIGIN),
+            ChatContentBlock::text("line 3"),
+        ]),
+    ];
+
+    let (tx, rx) = create_event_channel();
+    let handle = spawn_thread_persist_task(thread, rx);
+    tx.send(Arc::new(AgentEvent::TurnFinished {
+        status: TurnStatus::Completed,
+        final_text: "line 3".to_string(),
+        messages: live.clone(),
+        prior_message_count: 0,
+    }))
+    .unwrap();
+    drop(tx);
+    handle.await.unwrap();
+
+    let mut reloaded = load_thread_replay(&thread_id).unwrap().messages;
+    assert_eq!(reloaded, live, "reloaded history must equal the live one");
+
+    let mut live_next = live;
+    live_next.push(ChatMessage::user("now fix it"));
+    reloaded.push(ChatMessage::user("now fix it"));
+    let body = all_turns_body(&live_next, ORIGIN);
+    assert_eq!(all_turns_body(&reloaded, ORIGIN), body);
+    let reasoning: Vec<&str> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasoning, ["rs_1", "rs_2"]);
+}
+
+/// Threads saved before replay origins existed have none, so their earlier
+/// turns' reasoning stays out even on a route that replays earlier turns;
+/// only the in-flight turn's items go back. A token without an origin also
+/// saves in the old format.
+#[test]
+fn reasoning_saved_without_an_origin_is_not_replayed_on_later_turns() {
+    use crate::providers::ReplayToken;
+
+    let _temp = setup_temp_zdx_home();
+    let thread_id = unique_thread_id("reasoning-origin-legacy");
+    let dir = threads_dir();
+    fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        r#"{"type":"message","role":"user","text":"find the bug","ts":"2026-11-20T10:00:00Z"}"#,
+        r#"{"type":"reasoning","text":"summary","replay":{"provider":"openai","id":"rs_old","encrypted_content":"enc"},"ts":"2026-11-20T10:00:01Z"}"#,
+        r#"{"type":"message","role":"assistant","text":"line 3","ts":"2026-11-20T10:00:02Z"}"#,
+        r#"{"type":"message","role":"user","text":"now fix it","ts":"2026-11-20T10:00:03Z"}"#,
+        r#"{"type":"reasoning","text":"summary","replay":{"provider":"openai","id":"rs_now","encrypted_content":"enc"},"ts":"2026-11-20T10:00:04Z"}"#,
+        r#"{"type":"tool_use","id":"call_1|fc_1","name":"bash","input":{"command":"ls"},"id_origin":"real","ts":"2026-11-20T10:00:05Z"}"#,
+        r#"{"type":"tool_result","tool_use_id":"call_1|fc_1","output":{"ok":true,"data":{}},"ok":true,"ts":"2026-11-20T10:00:06Z"}"#,
+    ];
+    fs::write(
+        dir.join(format!("{thread_id}.jsonl")),
+        lines.join("\n") + "\n",
+    )
+    .unwrap();
+
+    let reloaded = load_thread_replay(&thread_id).unwrap().messages;
+    assert!(
+        format!("{:?}", reloaded[1]).contains("rs_old"),
+        "the old item is loaded, then left out of the request"
+    );
+    let body = all_turns_body(&reloaded, "route-a/fp-a/model-a");
+    let reasoning: Vec<&str> = body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|item| item["type"] == "reasoning")
+        .map(|item| item["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasoning, ["rs_now"]);
+
+    let unstamped = serde_json::to_value(ReplayToken::OpenAI {
+        id: "rs_1".to_string(),
+        encrypted_content: "enc".to_string(),
+        origin: String::new(),
+    })
+    .unwrap();
+    assert!(unstamped.get("origin").is_none());
 }

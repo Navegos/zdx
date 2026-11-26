@@ -514,6 +514,7 @@ mod tests {
                 replay: Some(ReplayToken::OpenAI {
                     id: "r1".to_string(),
                     encrypted_content: "secret".to_string(),
+                    origin: String::new(),
                 }),
             },
         };

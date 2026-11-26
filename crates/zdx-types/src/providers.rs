@@ -444,6 +444,9 @@ pub enum StreamEvent {
         encrypted_content: String,
         /// Human-readable summary of the reasoning (for display)
         summary: Option<String>,
+        /// Replay origin to store with the item (`ReplayToken::OpenAI::origin`);
+        /// empty unless the route replays reasoning across turns.
+        origin: String,
     },
     /// A content block has ended.
     ///

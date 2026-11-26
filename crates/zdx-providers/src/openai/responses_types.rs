@@ -40,6 +40,10 @@ pub struct ReasoningConfig {
     pub effort: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// Which reasoning items the model may use: `all_turns` renders earlier
+    /// turns' replayed items too. Omitted means the model's default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
 }
 
 #[derive(Debug, Serialize)]

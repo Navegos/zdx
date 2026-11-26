@@ -97,6 +97,18 @@ impl OpenAIClient {
     }
 }
 
+/// Replay origin for first-party API requests: GPT-6.2 Sol/Astra on
+/// `api.openai.com` replay earlier turns' reasoning made with the same API key
+/// and model. Any other base URL (a proxy, `OpenCode` Go, a custom endpoint)
+/// may reuse the model ids without the same reasoning contract, so it keeps
+/// the shared current-turn replay.
+fn reasoning_origin(config: &OpenAIConfig) -> Option<String> {
+    if config.base_url.trim_end_matches('/') != ProviderKind::OpenAI.default_base_url() {
+        return None;
+    }
+    super::all_turns_reasoning_origin(ProviderKind::OpenAI.id(), &config.api_key, &config.model)
+}
+
 fn responses_config(config: &OpenAIConfig) -> ResponsesConfig {
     ResponsesConfig {
         base_url: config.base_url.clone(),
@@ -122,6 +134,7 @@ fn responses_config(config: &OpenAIConfig) -> ResponsesConfig {
         tool_choice: Some("auto".to_string()),
         truncation: None, // Default: "disabled" - fail if context exceeded
         service_tier: config.service_tier.clone(),
+        reasoning_origin: reasoning_origin(config),
     }
 }
 
@@ -165,6 +178,117 @@ pub fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn api_config(base_url: &str, api_key: &str, model: &str) -> OpenAIConfig {
+        OpenAIConfig {
+            api_key: api_key.to_string(),
+            base_url: base_url.to_string(),
+            model: model.to_string(),
+            max_output_tokens: None,
+            reasoning_effort: Some("medium".to_string()),
+            text_verbosity: None,
+            prompt_cache_key: Some("thread-a".to_string()),
+            service_tier: None,
+            extra_headers: HeaderMap::new(),
+        }
+    }
+
+    fn next_turn_body(config: &ResponsesConfig, origin: Option<String>) -> serde_json::Value {
+        use crate::{ChatContentBlock, ChatMessage, ReasoningBlock, ReplayToken};
+
+        let history = vec![
+            ChatMessage::user("find the bug"),
+            ChatMessage::assistant_blocks(vec![
+                ChatContentBlock::Reasoning(ReasoningBlock {
+                    text: None,
+                    replay: Some(ReplayToken::OpenAI {
+                        id: "rs_1".to_string(),
+                        encrypted_content: "enc".to_string(),
+                        origin: origin.unwrap_or_default(),
+                    }),
+                }),
+                ChatContentBlock::text("line 3"),
+            ]),
+            ChatMessage::user("now fix it"),
+        ];
+        let body = crate::openai::responses::build_request_body(config, &history, &[], None);
+        serde_json::to_value(body.unwrap()).unwrap()
+    }
+
+    fn reasoning_items(body: &serde_json::Value) -> usize {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .count()
+    }
+
+    const FIRST_PARTY: &str = "https://api.openai.com/v1";
+
+    /// GPT-6.2 Sol and Astra on `api.openai.com` ask for `all_turns` and
+    /// replay the earlier turn's encrypted reasoning made with the same key,
+    /// in a stateless (`store: false`) request.
+    #[test]
+    fn first_party_gpt_6_2_replays_earlier_turns_reasoning_of_the_same_key() {
+        for base_url in [FIRST_PARTY, "https://api.openai.com/v1/"] {
+            for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+                let config = responses_config(&api_config(base_url, "key-a", model));
+                let body = next_turn_body(&config, config.reasoning_origin.clone());
+
+                assert_eq!(body["reasoning"]["context"], "all_turns", "{model}");
+                assert_eq!(body["store"], false);
+                assert_eq!(body["include"][0], "reasoning.encrypted_content");
+                assert_eq!(reasoning_items(&body), 1, "{model}");
+            }
+        }
+    }
+
+    /// A different key or model, or an item made on the signed-in Codex
+    /// route, gives a different origin, so the earlier item stays out.
+    #[test]
+    fn first_party_keeps_earlier_reasoning_of_other_keys_models_and_codex_out() {
+        let made =
+            responses_config(&api_config(FIRST_PARTY, "key-a", "gpt-6.2-sol")).reasoning_origin;
+        let codex_made = crate::openai::all_turns_reasoning_origin(
+            ProviderKind::OpenAICodex.id(),
+            "key-a",
+            "gpt-6.2-sol",
+        );
+        let same = responses_config(&api_config(FIRST_PARTY, "key-a", "gpt-6.2-sol"));
+        assert_eq!(reasoning_items(&next_turn_body(&same, codex_made)), 0);
+        for config in [
+            responses_config(&api_config(FIRST_PARTY, "key-b", "gpt-6.2-sol")),
+            responses_config(&api_config(FIRST_PARTY, "key-a", "gpt-6.2-astra")),
+        ] {
+            assert_eq!(reasoning_items(&next_turn_body(&config, made.clone())), 0);
+        }
+    }
+
+    /// Other base URLs (proxies, `OpenCode` Go, custom endpoints) and other
+    /// models keep the current-turn rule even when the model id matches, and
+    /// send no `reasoning.context`.
+    #[test]
+    fn other_endpoints_and_models_keep_current_turn_replay() {
+        let made =
+            responses_config(&api_config(FIRST_PARTY, "key-a", "gpt-6.2-sol")).reasoning_origin;
+        for (base_url, model) in [
+            ("https://proxy.example.com/v1", "gpt-6.2-sol"),
+            ("https://opencode.ai/zen/go/v1", "gpt-6.2-astra"),
+            ("http://api.openai.com/v1", "gpt-6.2-sol"),
+            (FIRST_PARTY, "gpt-6.1-sol"),
+            (FIRST_PARTY, "gpt-5.6-sol"),
+        ] {
+            let config = responses_config(&api_config(base_url, "key-a", model));
+            assert_eq!(config.reasoning_origin, None, "{base_url} {model}");
+            let body = next_turn_body(&config, made.clone());
+            assert!(
+                body["reasoning"].get("context").is_none(),
+                "{base_url} {model}"
+            );
+            assert_eq!(reasoning_items(&body), 0, "{base_url} {model}");
+        }
+    }
 
     #[test]
     fn openai_config_defaults_text_verbosity_to_medium_when_unset() {

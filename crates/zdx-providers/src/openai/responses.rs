@@ -39,6 +39,15 @@ pub struct ResponsesConfig {
     pub truncation: Option<String>,
     /// `OpenAI` Responses API service tier: `"priority"` for faster inference (2× cost), `"flex"` for reduced cost.
     pub service_tier: Option<String>,
+    /// Opt-in replay of earlier turns' reasoning, for routes whose model
+    /// renders it (`reasoning.context: "all_turns"`). The value identifies the
+    /// route, credential, and model: completed reasoning items are stamped
+    /// with it, an earlier turn's item is replayed only when its stamp equals
+    /// it, and the request asks for `all_turns`. `None` (every route but the
+    /// first-party `OpenAI` ones on supported models) keeps the shared
+    /// current-turn rule. Never derive it from a model name alone: other
+    /// Responses-compatible backends reuse `OpenAI` model ids.
+    pub reasoning_origin: Option<String>,
 }
 
 /// Sends a Responses API request and returns a stream of normalized events.
@@ -114,7 +123,8 @@ pub async fn send_responses_stream_named(
 
     let byte_stream = wrap_stream(trace, response.bytes_stream());
     let event_stream = ResponsesSseParser::new(byte_stream, config.model.clone())
-        .with_requested_service_tier(config.service_tier.clone());
+        .with_requested_service_tier(config.service_tier.clone())
+        .with_reasoning_origin(config.reasoning_origin.clone());
     if !names.renames() {
         return Ok(maybe_wrap_with_metrics(event_stream));
     }
@@ -146,7 +156,7 @@ pub fn build_request_body_named(
     system: Option<&str>,
     names: &ToolNames,
 ) -> Result<RequestBody> {
-    let input = build_input_named(messages, system, names);
+    let input = build_input_named(messages, system, config.reasoning_origin.as_deref(), names);
     if input.is_empty() {
         bail!("No input messages provided for OpenAI request");
     }
@@ -186,6 +196,10 @@ fn request_body(
             .map(|effort| ReasoningConfig {
                 effort: effort.clone(),
                 summary: config.reasoning_summary.clone(),
+                context: config
+                    .reasoning_origin
+                    .as_ref()
+                    .map(|_| "all_turns".to_string()),
             }),
         include: config.include.clone(),
         input,
@@ -201,6 +215,7 @@ fn request_body(
 fn build_input_named(
     messages: &[ChatMessage],
     system: Option<&str>,
+    reasoning_origin: Option<&str>,
     names: &ToolNames,
 ) -> Vec<InputItem> {
     let mut input = Vec::new();
@@ -214,20 +229,54 @@ fn build_input_named(
         ));
     }
 
-    // Only the in-flight turn's reasoning is replayed; see `ReasoningReplay`.
-    // This matches OpenAI's own guidance to pass reasoning items back "since
-    // the last `user` message"; earlier turns' items are ignored upstream.
+    // By default only the in-flight turn's reasoning is replayed; see
+    // `ReasoningReplay`. That is all a model using `current_turn` reasoning
+    // reads. Models that render `all_turns` (GPT-6.2 on the first-party
+    // routes) also read earlier turns' items, and dropping them changes the
+    // prefix of the next request, so its prompt cache misses from the first
+    // dropped item on. Those routes set `reasoning_origin` and get every
+    // earlier item stamped with that same origin back, in its original place.
     let replay = zdx_types::ReasoningReplay::for_messages(messages);
     for (index, msg) in messages.iter().enumerate() {
-        append_input_for_message(msg, replay.allows(index, msg), names, &mut input);
+        let scope = if replay.allows(index, msg) {
+            ReplayScope::All
+        } else {
+            reasoning_origin.map_or(ReplayScope::None, ReplayScope::Origin)
+        };
+        append_input_for_message(msg, scope, names, &mut input);
     }
 
     input
 }
 
+/// Which reasoning items of one message go back on the wire.
+#[derive(Debug, Clone, Copy)]
+enum ReplayScope<'a> {
+    /// Every `OpenAI` reasoning item (the in-flight turn).
+    All,
+    /// Only items stamped with this origin (an earlier turn, opted-in route).
+    Origin(&'a str),
+    /// None (an earlier turn).
+    None,
+}
+
+impl ReplayScope<'_> {
+    fn allows(self, replay: Option<&ReplayToken>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Origin(origin) => matches!(
+                replay,
+                Some(ReplayToken::OpenAI { origin: stamped, .. })
+                    if !stamped.is_empty() && stamped == origin
+            ),
+            Self::None => false,
+        }
+    }
+}
+
 fn append_input_for_message(
     msg: &ChatMessage,
-    replay_reasoning: bool,
+    replay_reasoning: ReplayScope<'_>,
     names: &ToolNames,
     input: &mut Vec<InputItem>,
 ) {
@@ -259,7 +308,7 @@ fn append_input_for_message(
 fn append_assistant_blocks(
     blocks: &[ChatContentBlock],
     explicit_phase: Option<&str>,
-    replay_reasoning: bool,
+    replay_reasoning: ReplayScope<'_>,
     names: &ToolNames,
     input: &mut Vec<InputItem>,
 ) {
@@ -274,7 +323,7 @@ fn append_assistant_blocks(
                 ));
             }
             ChatContentBlock::Reasoning(ReasoningBlock { text, replay }) => {
-                if !replay_reasoning {
+                if !replay_reasoning.allows(replay.as_ref()) {
                     continue;
                 }
                 if let Some(item) = reasoning_replay_item(text.as_deref(), replay.as_ref()) {
@@ -346,6 +395,7 @@ fn reasoning_replay_item(text: Option<&str>, replay: Option<&ReplayToken>) -> Op
     let ReplayToken::OpenAI {
         id,
         encrypted_content,
+        ..
     } = replay?
     else {
         return None;
@@ -453,7 +503,7 @@ mod tests {
     use crate::{ChatContentBlock, ChatMessage, MessageContent};
 
     fn build_input(messages: &[ChatMessage], system: Option<&str>) -> Vec<InputItem> {
-        build_input_named(messages, system, &ToolNames::default())
+        build_input_named(messages, system, None, &ToolNames::default())
     }
 
     fn reasoning_message(text: &str, id: &str) -> ChatMessage {
@@ -462,13 +512,13 @@ mod tests {
             replay: Some(ReplayToken::OpenAI {
                 id: id.to_string(),
                 encrypted_content: "enc".to_string(),
+                origin: String::new(),
             }),
         })])
     }
 
-    /// Prior turns' encrypted reasoning items are not replayed. `OpenAI` scopes
-    /// the requirement to "since the last `user` message" and discards
-    /// earlier items upstream.
+    /// Without an opt-in origin, prior turns' encrypted reasoning items are
+    /// not replayed: a `current_turn` model reads only the in-flight turn's.
     #[test]
     fn prior_turn_reasoning_items_are_dropped() {
         let messages = vec![
@@ -486,6 +536,167 @@ mod tests {
 
         assert_eq!(reasoning.len(), 1, "only the current turn's item survives");
         assert_eq!(reasoning[0].id.as_deref(), Some("rs_2"));
+    }
+
+    const ORIGIN: &str = "route-a/fp-a/model-a";
+
+    fn config(reasoning_origin: Option<&str>) -> ResponsesConfig {
+        ResponsesConfig {
+            base_url: "https://example.invalid".to_string(),
+            path: "/responses".to_string(),
+            model: "model-a".to_string(),
+            max_output_tokens: None,
+            reasoning_effort: Some("medium".to_string()),
+            reasoning_summary: None,
+            text_verbosity: None,
+            store: Some(false),
+            include: Some(vec!["reasoning.encrypted_content".to_string()]),
+            stream_options: None,
+            prompt_cache_key: Some("thread-a".to_string()),
+            parallel_tool_calls: Some(true),
+            tool_choice: None,
+            truncation: None,
+            service_tier: None,
+            reasoning_origin: reasoning_origin.map(str::to_owned),
+        }
+    }
+
+    fn body(config: &ResponsesConfig, messages: &[ChatMessage]) -> serde_json::Value {
+        serde_json::to_value(build_request_body(config, messages, &[], Some("system")).unwrap())
+            .unwrap()
+    }
+
+    fn stamped(id: &str, origin: &str) -> ChatContentBlock {
+        ChatContentBlock::Reasoning(ReasoningBlock {
+            text: Some("summary".to_string()),
+            replay: Some(ReplayToken::OpenAI {
+                id: id.to_string(),
+                encrypted_content: format!("enc-{id}"),
+                origin: origin.to_string(),
+            }),
+        })
+    }
+
+    fn tool_result(id: &str) -> ChatMessage {
+        ChatMessage::tool_results(vec![zdx_types::ToolResult {
+            tool_use_id: id.to_string(),
+            content: zdx_types::ToolResultContent::Text("ok".to_string()),
+            is_error: false,
+        }])
+    }
+
+    /// Turn 1 of a coding thread: reasoning, a tool call, its result, then
+    /// reasoning and the answer. Every item comes from `origin`.
+    fn first_turn(origin: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("find the bug"),
+            ChatMessage::assistant_blocks(vec![
+                stamped("rs_1", origin),
+                ChatContentBlock::tool_use("call_1|fc_1", "read", serde_json::json!({"p": "a"})),
+            ]),
+            tool_result("call_1|fc_1"),
+            ChatMessage::assistant_blocks(vec![
+                stamped("rs_2", origin),
+                ChatContentBlock::text("line 3"),
+            ]),
+        ]
+    }
+
+    fn input_ids(body: &serde_json::Value) -> Vec<String> {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                let kind = item["type"].as_str().unwrap();
+                let id = item["id"]
+                    .as_str()
+                    .or(item["call_id"].as_str())
+                    .unwrap_or("");
+                format!("{kind}:{id}")
+            })
+            .collect()
+    }
+
+    /// With an opt-in origin, a later turn sends every earlier item of that
+    /// origin back in its original place, and asks for `all_turns`. Each
+    /// request then extends the previous one, so the prompt cache prefix
+    /// holds across the tool round trip and the turn boundary.
+    #[test]
+    fn opted_in_route_replays_earlier_turns_reasoning_in_order() {
+        let config = config(Some(ORIGIN));
+        let mut messages = first_turn(ORIGIN);
+        let tool_round = body(&config, &messages[..3]);
+        let answer_round = body(&config, &messages);
+        messages.push(ChatMessage::user("now fix it"));
+        let next_turn = body(&config, &messages);
+
+        assert_eq!(next_turn["reasoning"]["context"], "all_turns");
+        assert_eq!(
+            input_ids(&next_turn),
+            [
+                "message:",
+                "message:",
+                "reasoning:rs_1",
+                "function_call:fc_1",
+                "function_call_output:call_1",
+                "reasoning:rs_2",
+                "message:",
+                "message:",
+            ]
+        );
+        for (earlier, later) in [(&tool_round, &answer_round), (&answer_round, &next_turn)] {
+            let earlier = earlier["input"].as_array().unwrap();
+            let later = later["input"].as_array().unwrap();
+            assert_eq!(&later[..earlier.len()], &earlier[..], "prefix must hold");
+        }
+    }
+
+    /// An earlier turn's item from another route, credential, or model, or
+    /// one saved without an origin (old threads, other routes), stays out.
+    /// The in-flight turn keeps replaying its own items whatever their stamp.
+    #[test]
+    fn opted_in_route_drops_earlier_items_of_another_or_unknown_origin() {
+        let config = config(Some(ORIGIN));
+        let messages = vec![
+            ChatMessage::user("first"),
+            ChatMessage::assistant_blocks(vec![
+                stamped("rs_same", ORIGIN),
+                stamped("rs_other", "route-b/fp-a/model-a"),
+                stamped("rs_unknown", ""),
+                ChatContentBlock::text("answer"),
+            ]),
+            ChatMessage::user("second"),
+            ChatMessage::assistant_blocks(vec![
+                stamped("rs_current_unknown", ""),
+                ChatContentBlock::tool_use("call_2|fc_2", "read", serde_json::json!({})),
+            ]),
+            tool_result("call_2|fc_2"),
+        ];
+
+        let ids: Vec<String> = input_ids(&body(&config, &messages))
+            .into_iter()
+            .filter(|id| id.starts_with("reasoning:"))
+            .collect();
+        assert_eq!(ids, ["reasoning:rs_same", "reasoning:rs_current_unknown"]);
+    }
+
+    /// Routes without an origin (generic Responses backends, other models)
+    /// keep the current-turn rule even for stamped items, and send no
+    /// `reasoning.context`.
+    #[test]
+    fn routes_without_an_origin_keep_current_turn_replay() {
+        let config = config(None);
+        let mut messages = first_turn(ORIGIN);
+        messages.push(ChatMessage::user("now fix it"));
+        let body = body(&config, &messages);
+
+        assert!(body["reasoning"].get("context").is_none());
+        assert!(
+            !input_ids(&body)
+                .iter()
+                .any(|id| id.starts_with("reasoning:"))
+        );
     }
 
     /// A tool loop inside one turn keeps its reasoning items: that is the
@@ -580,6 +791,7 @@ mod tests {
             tool_choice: Some("auto".to_string()),
             truncation: None,
             service_tier: None,
+            reasoning_origin: None,
         };
 
         let without_tools = request_body(&config, vec![], &[], &ToolNames::default());

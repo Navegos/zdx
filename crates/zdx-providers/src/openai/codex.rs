@@ -139,7 +139,7 @@ impl OpenAICodexClient {
             &creds.access,
             self.config.prompt_cache_key.as_deref(),
         )?;
-        let config = codex_responses_config(&self.config);
+        let config = codex_request_config(&self.config, &creds.account_id);
         let system = codex_system_prompt(system);
 
         // GPT-6.2+ appends top-level `instructions` after `input`, outside the
@@ -166,6 +166,19 @@ fn codex_system_prompt(system: Option<&str>) -> String {
         .to_string()
 }
 
+/// Request config for one signed-in account. GPT-6.2 Sol/Astra replay earlier
+/// turns' reasoning made under the same `ChatGPT` account and model.
+fn codex_request_config(config: &OpenAICodexConfig, account_id: &str) -> ResponsesConfig {
+    ResponsesConfig {
+        reasoning_origin: super::all_turns_reasoning_origin(
+            ProviderKind::OpenAICodex.id(),
+            account_id,
+            &config.model,
+        ),
+        ..codex_responses_config(config)
+    }
+}
+
 fn codex_responses_config(config: &OpenAICodexConfig) -> ResponsesConfig {
     ResponsesConfig {
         base_url: ProviderKind::OpenAICodex.default_base_url().to_string(),
@@ -189,6 +202,7 @@ fn codex_responses_config(config: &OpenAICodexConfig) -> ResponsesConfig {
         tool_choice: Some("auto".to_string()),
         truncation: None, // Default: "disabled" - fail if context exceeded
         service_tier: config.service_tier.clone(),
+        reasoning_origin: None,
     }
 }
 
@@ -255,8 +269,8 @@ mod tests {
     use zdx_types::TextVerbosity;
 
     use super::{
-        OpenAICodexConfig, build_headers, codex_responses_config, codex_system_prompt,
-        supports_reasoning_summary,
+        OpenAICodexConfig, build_headers, codex_request_config, codex_responses_config,
+        codex_system_prompt, supports_reasoning_summary,
     };
     use crate::ChatMessage;
     use crate::openai::responses::build_request_body;
@@ -347,6 +361,92 @@ mod tests {
         assert_eq!(value["input"][0]["role"], "developer");
         assert_eq!(value["input"][0]["content"][0]["text"], "custom system");
         assert_eq!(value["input"][1]["role"], "user");
+    }
+
+    fn codex_config(model: &str) -> OpenAICodexConfig {
+        OpenAICodexConfig::new(
+            model.to_string(),
+            Some("medium".to_string()),
+            None,
+            Some("thread-a".to_string()),
+            None,
+            None,
+        )
+    }
+
+    /// One finished turn whose reasoning was stamped by `origin`, then a new
+    /// user message.
+    fn next_turn_history(origin: Option<String>) -> Vec<ChatMessage> {
+        use crate::{ChatContentBlock, ReasoningBlock, ReplayToken};
+
+        vec![
+            ChatMessage::user("find the bug"),
+            ChatMessage::assistant_blocks(vec![
+                ChatContentBlock::Reasoning(ReasoningBlock {
+                    text: None,
+                    replay: Some(ReplayToken::OpenAI {
+                        id: "rs_1".to_string(),
+                        encrypted_content: "enc".to_string(),
+                        origin: origin.unwrap_or_default(),
+                    }),
+                }),
+                ChatContentBlock::text("line 3"),
+            ]),
+            ChatMessage::user("now fix it"),
+        ]
+    }
+
+    fn reasoning_items(body: &serde_json::Value) -> usize {
+        body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "reasoning")
+            .count()
+    }
+
+    /// GPT-6.2 Sol and Astra on Codex ask for `all_turns` and replay the
+    /// earlier turn's encrypted reasoning made under the same `ChatGPT`
+    /// account, in a stateless request that returns encrypted items.
+    #[test]
+    fn codex_gpt_6_2_replays_earlier_turns_reasoning_of_the_same_account() {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra"] {
+            let config = codex_request_config(&codex_config(model), "account-a");
+            let history = next_turn_history(config.reasoning_origin.clone());
+            let body =
+                serde_json::to_value(build_request_body(&config, &history, &[], None).unwrap())
+                    .unwrap();
+
+            assert_eq!(body["reasoning"]["context"], "all_turns", "{model}");
+            assert_eq!(body["store"], false);
+            assert_eq!(body["include"][0], "reasoning.encrypted_content");
+            assert_eq!(reasoning_items(&body), 1, "{model}");
+        }
+    }
+
+    /// A switch of account or model gives a new origin, so the earlier item
+    /// stays out; other models keep the current-turn rule and send no
+    /// `reasoning.context`.
+    #[test]
+    fn codex_keeps_earlier_reasoning_out_across_accounts_models_and_other_models() {
+        let made = codex_request_config(&codex_config("gpt-6.2-sol"), "account-a").reasoning_origin;
+        for config in [
+            codex_request_config(&codex_config("gpt-6.2-sol"), "account-b"),
+            codex_request_config(&codex_config("gpt-6.2-astra"), "account-a"),
+        ] {
+            let body = build_request_body(&config, &next_turn_history(made.clone()), &[], None);
+            let body = serde_json::to_value(body.unwrap()).unwrap();
+            assert_eq!(body["reasoning"]["context"], "all_turns");
+            assert_eq!(reasoning_items(&body), 0);
+        }
+        for model in ["gpt-6.1-sol", "gpt-6-astra", "gpt-5.6-terra"] {
+            let config = codex_request_config(&codex_config(model), "account-a");
+            assert_eq!(config.reasoning_origin, None, "{model}");
+            let body = build_request_body(&config, &next_turn_history(made.clone()), &[], None);
+            let body = serde_json::to_value(body.unwrap()).unwrap();
+            assert!(body["reasoning"].get("context").is_none(), "{model}");
+            assert_eq!(reasoning_items(&body), 0, "{model}");
+        }
     }
 
     #[test]

@@ -276,6 +276,7 @@ pub struct ResponsesEventMapper {
     pending: VecDeque<StreamEvent>,
     terminal_outcome: Option<TerminalOutcome>,
     requested_service_tier: Option<String>,
+    reasoning_origin: String,
 }
 
 impl ResponsesEventMapper {
@@ -286,6 +287,7 @@ impl ResponsesEventMapper {
             pending: VecDeque::new(),
             terminal_outcome: None,
             requested_service_tier: None,
+            reasoning_origin: String::new(),
         }
     }
 
@@ -293,6 +295,14 @@ impl ResponsesEventMapper {
     #[must_use]
     pub fn with_requested_service_tier(mut self, tier: Option<String>) -> Self {
         self.requested_service_tier = tier;
+        self
+    }
+
+    /// Stamps completed reasoning items with this replay origin
+    /// (`ResponsesConfig::reasoning_origin`).
+    #[must_use]
+    pub fn with_reasoning_origin(mut self, origin: Option<String>) -> Self {
+        self.reasoning_origin = origin.unwrap_or_default();
         self
     }
 
@@ -670,6 +680,7 @@ impl ResponsesEventMapper {
                                 id,
                                 encrypted_content,
                                 summary,
+                                origin: self.reasoning_origin.clone(),
                             });
                             self.pending.push_back(StreamEvent::ContentBlockCompleted {
                                 index,
@@ -690,6 +701,7 @@ impl ResponsesEventMapper {
                             id,
                             encrypted_content,
                             summary,
+                            origin: self.reasoning_origin.clone(),
                         });
                     }
                 }
@@ -794,6 +806,13 @@ impl<S> ResponsesSseParser<S> {
     #[must_use]
     pub fn with_requested_service_tier(mut self, tier: Option<String>) -> Self {
         self.mapper = self.mapper.with_requested_service_tier(tier);
+        self
+    }
+
+    /// Stamps completed reasoning items with this replay origin.
+    #[must_use]
+    pub fn with_reasoning_origin(mut self, origin: Option<String>) -> Self {
+        self.mapper = self.mapper.with_reasoning_origin(origin);
         self
     }
 }
@@ -911,6 +930,37 @@ mod tests {
     fn push_and_drain(mapper: &mut ResponsesEventMapper, payload: &Value) -> Vec<StreamEvent> {
         mapper.push_json(&payload.to_string()).unwrap();
         std::iter::from_fn(|| mapper.pop()).collect()
+    }
+
+    /// A completed reasoning item carries the route's replay origin, and no
+    /// origin when the route did not opt in.
+    #[test]
+    fn completed_reasoning_carries_the_route_origin() {
+        for (origin, expected) in [
+            (Some("route-a/fp/model-a"), "route-a/fp/model-a"),
+            (None, ""),
+        ] {
+            let mut mapper = mapper().with_reasoning_origin(origin.map(str::to_owned));
+            push_and_drain(
+                &mut mapper,
+                &json!({"type": "response.output_item.added", "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_1"}}),
+            );
+            let events = push_and_drain(
+                &mut mapper,
+                &json!({"type": "response.output_item.done", "output_index": 0,
+                        "item": {"type": "reasoning", "id": "rs_1", "encrypted_content": "enc",
+                                 "summary": []}}),
+            );
+            let stamped: Vec<&str> = events
+                .iter()
+                .filter_map(|event| match event {
+                    StreamEvent::ReasoningCompleted { origin, .. } => Some(origin.as_str()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(stamped, [expected]);
+        }
     }
 
     fn terminal_events(usage: &Usage, stop_reason: &str) -> Vec<StreamEvent> {

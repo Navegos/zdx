@@ -24,6 +24,13 @@ pub enum ReplayToken {
     OpenAI {
         id: String,
         encrypted_content: String,
+        /// Route, credential fingerprint, and model that produced the item,
+        /// stamped only by routes that replay reasoning across turns. Such a
+        /// route replays an earlier turn's item only when this equals its own
+        /// origin. Empty (other routes, threads saved before the field) means
+        /// unknown: the item is replayed for its own turn only.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        origin: String,
     },
     /// Gemini thought signature - required for multi-turn function calling.
     ///
@@ -426,13 +433,16 @@ pub fn current_turn_start(messages: &[ChatMessage]) -> usize {
 
 /// Which messages' reasoning a request may replay.
 ///
-/// Only the in-flight turn's reasoning goes back on the wire. Every provider
-/// that documents the requirement scopes it the same way:
+/// By default only the in-flight turn's reasoning goes back on the wire. Every
+/// provider that documents the requirement scopes it the same way:
 ///
 /// - `OpenAI`'s Responses guide: "pass back all reasoning items, function call
 ///   items, and function call output items, **since the last `user`
-///   message**", and reasoning items from earlier turns are "ignored and
-///   removed".
+///   message**". With `reasoning.context: "current_turn"` (the default for
+///   models before GPT-5.6) the API removes earlier turns' items
+///   (`turn_boundary`). This does not hold for `all_turns` models: they read
+///   earlier turns' items, so the `OpenAI` Responses builder lets a route opt in
+///   to replaying them (`ResponsesConfig::reasoning_origin`).
 /// - Gemini's thought-signature rules: "strict validation is enforced for all
 ///   function calls within the current turn. **Only current turn is
 ///   required; we don't validate on previous turns**", where a turn begins at

@@ -63,11 +63,75 @@ pub fn responses_reasoning_effort(level: ThinkingLevel, model: &str) -> Option<&
     }
 }
 
+/// Responses reasoning-replay origin for a first-party `OpenAI` route, or
+/// `None` when the model keeps the shared current-turn replay.
+///
+/// Only GPT-6.2 Sol and Astra opt in: on these, ZDX asks for `all_turns`
+/// reasoning and replays every earlier turn's item with this same origin.
+/// The origin names the route, a fingerprint of the credential that decides
+/// which organization or account can decrypt the item, and the exact model.
+/// Any change of route, credential, or model gives a new origin, so items
+/// from the old one stay out of the request. The fingerprint is a truncated
+/// SHA-256, so thread files never hold the credential itself.
+pub(crate) fn all_turns_reasoning_origin(
+    route: &str,
+    credential: &str,
+    model: &str,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+
+    let model = bare_model_id(model);
+    if !matches!(model, "gpt-6.2-sol" | "gpt-6.2-astra") {
+        return None;
+    }
+    let digest = Sha256::digest(format!("zdx-reasoning-origin\0{route}\0{credential}"));
+    let fingerprint = u64::from_be_bytes(digest[..8].try_into().ok()?);
+    Some(format!("{route}/{fingerprint:016x}/{model}"))
+}
+
 #[cfg(test)]
 mod tests {
     use zdx_types::ThinkingLevel;
 
-    use super::{reasoning_effort_from_thinking_level, responses_reasoning_effort};
+    use super::{
+        all_turns_reasoning_origin, reasoning_effort_from_thinking_level,
+        responses_reasoning_effort,
+    };
+
+    #[test]
+    fn all_turns_origin_is_limited_to_gpt_6_2_sol_and_astra() {
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "openai:gpt-6.2-sol"] {
+            assert!(all_turns_reasoning_origin("openai", "key-a", model).is_some());
+        }
+        for model in [
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6.2-sol-mini",
+            "gpt-5.6-sol",
+        ] {
+            assert_eq!(all_turns_reasoning_origin("openai", "key-a", model), None);
+        }
+    }
+
+    /// Route, credential, and model each separate origins, and the stored
+    /// value never contains the credential.
+    #[test]
+    fn all_turns_origin_separates_route_credential_and_model() {
+        let base = all_turns_reasoning_origin("openai", "secret-key-a", "gpt-6.2-sol").unwrap();
+        assert!(base.starts_with("openai/") && base.ends_with("/gpt-6.2-sol"));
+        assert!(!base.contains("secret-key-a"));
+        assert_eq!(
+            Some(base.clone()),
+            all_turns_reasoning_origin("openai", "secret-key-a", "gpt-6.2-sol")
+        );
+        for other in [
+            all_turns_reasoning_origin("openai-codex", "secret-key-a", "gpt-6.2-sol"),
+            all_turns_reasoning_origin("openai", "secret-key-b", "gpt-6.2-sol"),
+            all_turns_reasoning_origin("openai", "secret-key-a", "gpt-6.2-astra"),
+        ] {
+            assert_ne!(other.unwrap(), base);
+        }
+    }
 
     #[test]
     fn generic_openai_compatible_max_clamps_to_xhigh() {

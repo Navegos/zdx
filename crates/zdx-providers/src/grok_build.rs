@@ -113,6 +113,7 @@ impl GrokBuildClient {
                 tool_choice: Some("auto".to_string()),
                 truncation: None,
                 service_tier: None,
+                reasoning_origin: None,
             },
             account,
             http: crate::shared::streaming_http_client(),
