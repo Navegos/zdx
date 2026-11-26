@@ -961,7 +961,8 @@ enum MemoryCommands {
         #[arg(long = "dry-run")]
         dry_run: bool,
 
-        /// Preflight hosted corpus embeddings; never runs from agent searches
+        /// Also embed note chunks with the configured provider (uploads note text); threads
+        /// are never embedded, and agent searches never run this
         #[arg(long)]
         embed: bool,
 
@@ -975,9 +976,9 @@ enum MemoryCommands {
         #[arg(long)]
         json: bool,
     },
-    /// Search native ZDX memory collections
+    /// Search notes (default) or older thread content in the native memory index
     Search {
-        /// Query text to match in indexed memory content
+        /// Words to find in indexed memory content
         #[arg(value_name = "QUERY")]
         query: String,
 
@@ -985,21 +986,14 @@ enum MemoryCommands {
         #[arg(long, default_value_t = 10)]
         limit: usize,
 
-        /// Retrieval strategy: keyword, vector, or hybrid. Omit for native lexical default.
-        #[arg(long, value_parser = ["keyword", "vector", "hybrid"])]
-        strategy: Option<String>,
+        /// keyword (default, fully local) or vector (notes only; sends the query to the
+        /// configured embedding provider)
+        #[arg(long, default_value = "keyword", value_parser = ["keyword", "vector"])]
+        strategy: String,
 
-        /// Search only one memory source: thread or note
-        #[arg(long, value_parser = ["thread", "note"])]
-        source: Option<String>,
-
-        /// Brief disambiguating context for vector/hybrid search
-        #[arg(long)]
-        intent: Option<String>,
-
-        /// Maximum hybrid candidates to fuse (ignored by native keyword)
-        #[arg(long = "candidate-limit")]
-        candidate_limit: Option<usize>,
+        /// Source to search: note (default) or thread (keyword only)
+        #[arg(long, default_value = "note", value_parser = ["note", "thread"])]
+        source: String,
 
         /// Output as JSON for automation/script usage
         #[arg(long)]
@@ -2139,8 +2133,6 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
             limit,
             strategy,
             source,
-            intent,
-            candidate_limit,
             json,
         } => {
             commands::memory::search(
@@ -2149,8 +2141,6 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
                     limit,
                     strategy,
                     source,
-                    intent,
-                    candidate_limit,
                     json,
                 },
                 context.config,

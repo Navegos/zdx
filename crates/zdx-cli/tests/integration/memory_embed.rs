@@ -34,7 +34,6 @@ fn write_embeddings_config(temp_dir: &TempDir, base_url: &str, max_run_tokens: u
 provider = "openai"
 model = "test-embed"
 base_url = "{base_url}"
-sources = ["note"]
 usd_per_million_tokens = 0.02
 max_run_tokens = {max_run_tokens}
 "#
@@ -154,27 +153,22 @@ async fn test_memory_embed_flow_incremental_and_semantic_search() {
             .contains("query text was sent to openai")
     );
 
-    // Hybrid search fuses lexical and vector rankings.
-    let hybrid = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .env("OPENAI_API_KEY", "test-key")
-        .args([
-            "memory",
-            "search",
-            "solar sizing",
-            "--strategy",
-            "hybrid",
-            "--json",
-        ])
-        .assert()
-        .success();
-    let hybrid: serde_json::Value = serde_json::from_slice(&hybrid.get_output().stdout).unwrap();
-    assert!(
-        hybrid["results"][0]["path"]
-            .as_str()
-            .unwrap()
-            .ends_with("Notes/Solar.md")
-    );
+    // Hybrid, intent, and candidate limits were removed: rejected before any call.
+    for args in [
+        &["--strategy", "hybrid"][..],
+        &["--intent", "home roof"][..],
+        &["--candidate-limit", "5"][..],
+    ] {
+        crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", temp_dir.path())
+            .env("OPENAI_API_KEY", "test-key")
+            .args(["memory", "search", "solar sizing"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(args[0]).or(predicate::str::contains("hybrid")));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), first_calls + 1);
 }
 
 #[tokio::test]

@@ -25,6 +25,7 @@ mod login_logout;
 mod memory_coverage;
 mod memory_embed;
 mod memory_relevance;
+mod memory_search_modes;
 mod model_selection;
 mod monitor_go;
 mod opencode_go_headers;

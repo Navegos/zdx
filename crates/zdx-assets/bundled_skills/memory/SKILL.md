@@ -1,6 +1,6 @@
 ---
 name: memory
-description: "Use for memory-related tasks: saved notes, factual questions that may already be documented, and saving durable information. Prefer Memory_Search and Thread_Search for discovery; use this skill for routing, note-saving, and filing conventions."
+description: "Use for memory-related tasks: saved notes, factual questions that may already be documented, past discussions, and saving durable information. Use when the user asks 'what did I save about X', 'find my note on X', 'what did we decide about X', or 'remember X'. Covers which search tool to use (Memory_Search for notes and older thread content, Thread_Search for dates and recent conversations), note-saving, and filing conventions."
 ---
 
 # Memory
@@ -28,63 +28,75 @@ Memory discovery is backed by ZDX's native SQLite index. Prefer memory tools bef
 ## Default workflow
 
 1. Check the embedded `<memory_index>` block to find likely notes.
-2. Use `Memory_Search` for discovery across exported threads and notes.
+2. Search with the right tool (see "Pick the tool" below): `Memory_Search` for notes, `Thread_Search` for conversations by date or recency, `Read_Thread` directly when the thread ID is known.
 3. Open the hits you care about: `read` the `path` for notes, `Read_Thread` the `thread_id` for threads.
 4. Answer directly, or edit the relevant note with `apply_patch`.
 5. When saving memory, write full detail to a note first, then decide whether `MEMORY.md` needs a concise pointer.
 
 ## Tool patterns
 
+### Pick the tool
+
+| Need | Call |
+|---|---|
+| A fact, record, or reference in the user's notes | `Memory_Search` (searches notes with local keyword matching by default) |
+| What was said in an older conversation | `Memory_Search source:"thread"` (keyword) |
+| A conversation from a known day or date range, or one from the last few hours | `Thread_Search` with `date` / `date_start` / `date_end`, or with a query |
+| A thread whose ID you already have | `Read_Thread` directly; do not search |
+| A note whose path you already have | `read` it directly; do not search |
+
+`Thread_Search` reads the live thread index, so it finds conversations the memory index has not exported yet, and it can list threads by date with no query. `Memory_Search source:"thread"` searches exported transcript text and ranks older discussions well, but it lags new threads until the next index run and has no date filter.
+
 ### Search memory
 
-Use `Memory_Search` for open-ended memory discovery. It searches the native memory index for:
+Search by names, project terms, decisions, URLs, paths, commands, errors, or distinctive phrases. Use the words the note or conversation would contain. Do not manually slug note paths or guess filesystem names; let search return the path.
 
-- exported conversation threads
-- canonical notes under `$ZDX_MEMORY_ROOT/Notes`
+How many calls:
 
-Search by names, project terms, decisions, URLs, paths, commands, errors, or distinctive phrases. Do not manually slug note paths or guess filesystem names; let search return the path.
-
-Start with a focused natural-language query and a small limit. Prefer `limit:5-10`, then open the best 1-3 hits. If results are weak, run a second search with synonyms, aliases, acronyms, or the likely project/person name.
-
-Use `strategy` deliberately:
-
-- omitted strategy: native lexical search default.
-- `keyword`: native lexical search. Use for exact names, URLs, error messages, commands, file names, quoted phrases, or known distinctive terms.
-- `vector` / `hybrid`: only when status shows a complete configured embedding profile. These can send query text to the embedding provider and may incur hosted cost; agent searches never trigger corpus embedding.
-
-Use `intent` only with configured `hybrid` or `vector` when the query is short or ambiguous and the conversation gives context. Keep it brief, around 3-12 words. It disambiguates meaning; it is not a filter. It is ignored for native keyword search.
-
-Good search patterns:
+- One clear lookup: one local keyword call. Prefer `limit:5-10`, then open the best 1-3 hits.
+- Two plausible, independent wordings or sources (for example a Portuguese and an English term, or notes and older threads): at most two keyword calls, in parallel. Merge the hits, drop duplicates, and open the best canonical sources.
+- Do not fan out every search across sources, wordings, or modes. Rephrase only after you have read the best hits and they do not answer the question.
 
 ```text
-Memory_Search query:"architecture decision cache invalidation" limit:8
-Memory_Search query:"renewal deadline reference" limit:8
-Memory_Search query:"TypeError Cannot read properties" strategy:"keyword" limit:5
-Memory_Search query:"performance" strategy:"hybrid" intent:"web app Core Web Vitals" limit:8
+Memory_Search query:"water filter replacement" limit:8
+Memory_Search query:"release checklist" limit:8   +   Memory_Search query:"release checklist" source:"thread" limit:8
+Thread_Search date_start:"2026-03-02" date_end:"2026-03-06"
 ```
 
-Avoid weak searches:
+#### Meaning-based search (opt-in, notes only)
+
+Keyword search runs on this machine. `strategy:"vector"` matches by meaning, and it sends the query text to the configured embedding provider. Use it only:
+
+- after keyword found nothing useful, or when the user describes the note in other words or in another language than the note uses
+- on notes; do not use vector on threads
+- with a safe, non-sensitive rephrase: never put document numbers, account or ID numbers, credentials, people's names, addresses, or text copied from a note into a vector query. Rewrite the query in generic words, or stay with keyword.
+- one call at a time: never batch or parallelize vector calls, and never send the same lookup to the provider twice
+
+```text
+Memory_Search query:"water tank cleaning schedule" strategy:"vector" limit:8
+```
+
+If vector search is unavailable (embeddings not configured, incomplete coverage, or a provider error), run the lookup once with local keyword and continue. Do not retry vector in the same turn.
+
+#### Avoid weak searches
 
 - very broad terms like `work`, `notes`, or `project`
 - raw regex syntax; `Memory_Search` is indexed search, not grep
 - path-only guesses unless the user gave the path or folder name
 - searching first when the user already provided an exact path or thread ID
-- using `intent` as a source/date filter instead of writing a focused query
+
+#### Results
 
 `Memory_Search` returns native results such as:
 
 - `source`: the memory source label (`thread` or `note`)
-- `path`: the absolute file the hit was indexed from — canonical for notes, an export for threads
-- `thread_id`: present on thread hits — pass it to `Read_Thread`
+- `path`: the absolute file the hit was indexed from: canonical for notes, an export for threads
+- `thread_id`: present on thread hits; pass it to `Read_Thread`
 - `snippet`, `title`, and `score`: ranking context
 
 Treat search snippets as leads, not source-of-truth evidence. The index is rebuilt periodically, so snippets and thread export paths can lag their sources. Before answering factual questions, open the note `path` or `Read_Thread` the `thread_id`, and answer from that.
 
-```text
-Memory_Search query:"service integration credentials reference" limit:10
-```
-
-If `Memory_Search` warns that exported threads changed or results may be stale, continue with the best returned hits when they work. If results clearly miss recent notes, run `zdx memory index` when command execution is allowed, then retry the search.
+If `Memory_Search` warns that exported threads changed or results may be stale, continue with the best returned hits when they work. For conversations newer than the last index run, use `Thread_Search`. If results clearly miss recent notes, run `zdx memory index` when command execution is allowed, then retry the search.
 
 If it warns that source files could not be read or verified, or that their deletion is held, the index kept the last readable copy of those files and never indexed files it could not read. A miss can then be a coverage gap, and a hit's `path` may no longer exist: say so, and check `zdx memory status` or the folder directly before you tell the user the note does or does not exist. Never run `zdx memory index --confirm-deletions` yourself; it removes the held documents, and only the user can say the files were deleted on purpose.
 
@@ -96,7 +108,7 @@ Search returns pointers, not content. Open the canonical source before relying o
 - thread hits: `Read_Thread` with the hit's `thread_id` and a specific goal
 
 ```text
-Memory_Search query:"service integration credentials reference" limit:10
+Memory_Search query:"release checklist" limit:8
 read file_path:"<path from the best hit>"
 ```
 
@@ -219,8 +231,8 @@ Usually skip thread references for simple facts like names or stable preferences
 
 Load these only when you need deeper guidance beyond the default workflow above:
 
-- `references/noteplan.md` — NotePlan-compatible filenames, note/title rules, task syntax, links, and attachments.
-- `references/johnny-decimal.md` — filing guidance for the existing Johnny Decimal structure, including the current `10-19 Life Admin` layout.
+- `references/noteplan.md`: NotePlan-compatible filenames, note/title rules, task syntax, links, and attachments.
+- `references/johnny-decimal.md`: filing guidance for the existing Johnny Decimal structure, including the current `10-19 Life Admin` layout.
 
 ## Output expectations
 

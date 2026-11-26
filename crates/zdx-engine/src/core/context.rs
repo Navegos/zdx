@@ -846,7 +846,7 @@ fn prompt_template_memory_collections() -> Vec<PromptTemplateMemoryCollection> {
             source: "saved ZDX threads".to_string(),
             contains: "exported user/assistant chat transcripts from saved ZDX conversation threads; each search result includes a native `zdxmem:v1:thread:*` docid".to_string(),
             search_tool: "Thread_Search".to_string(),
-            read_after: "Discover these with `Thread_Search`, not `Memory_Search`. Every thread hit carries a `thread_id`; pass it to `Read_Thread` with a specific goal. `Memory_Search` with `source: \"thread\"` is for searching threads alongside notes in one pass.".to_string(),
+            read_after: "Discover these with `Thread_Search`, not `Memory_Search`. Every thread hit carries a `thread_id`; pass it to `Read_Thread` with a specific goal. `Memory_Search` with `source: \"thread\"` is a local keyword search of older thread content.".to_string(),
         },
         PromptTemplateMemoryCollection {
             name: "native-notes".to_string(),

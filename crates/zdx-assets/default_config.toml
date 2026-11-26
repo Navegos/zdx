@@ -49,15 +49,14 @@ stream_idle_timeout_secs = 300
 [memory]
 # root = "~/Notes"  # default: $ZDX_HOME/memory
 
-# Opt-in hosted embeddings for native memory vector/hybrid search.
-# Configuring this section approves uploading the allowlisted sources (and
-# vector/hybrid query text) to the provider. All fields below are required
+# Opt-in hosted embeddings for native memory vector search over notes.
+# Configuring this section approves uploading note chunks (and vector query
+# text) to the provider; threads are never embedded. All fields below are required
 # except base_url/dimensions; incomplete profiles fail clearly and keyword
 # search stays fully local.
 # [memory.embeddings]
 # provider = "openai"                # provider id (resolves API key env + endpoint)
 # model = "text-embedding-3-small"
-# sources = ["note"]                 # allowlist: thread, note
 # usd_per_million_tokens = 0.02      # pricing source for cost estimates
 # max_run_tokens = 2000000           # hard per-run token budget
 # base_url = "https://api.openai.com/v1"  # optional endpoint override

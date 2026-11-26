@@ -1,6 +1,7 @@
 //! Memory search tool.
 //!
-//! Exposes native SQLite-backed memory discovery through native docids.
+//! Keyword search over the user's notes (default) or older thread content,
+//! fully local; explicit vector search over notes only.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,43 +14,49 @@ use crate::core::native_memory::{
 
 const DEFAULT_LIMIT: usize = 10;
 
+/// Input fields that were removed. A call that still sends one fails with
+/// this guidance instead of silently changing meaning.
+const RETIRED_FIELDS: &[(&str, &str)] = &[
+    (
+        "intent",
+        "`intent` was removed from Memory_Search; put the disambiguating words in `query`",
+    ),
+    (
+        "candidate_limit",
+        "`candidate_limit` was removed from Memory_Search together with hybrid search; use `limit`",
+    ),
+];
+
 /// Returns the tool definition for the `memory_search` tool.
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "Memory_Search".to_string(),
-        description: "Search saved ZDX memory in the native SQLite index across Notes and exported conversation threads. Each hit returns the `path` it was indexed from, plus `thread_id` for threads. Read the best few before rephrasing the query: `Read` the path for notes, and `Read_Thread` the thread_id for threads, whose path is an export that only refreshes when the index runs. Set `source` to target one collection — use `note` for the user's Notes/Second Brain. To find a past conversation prefer Thread_Search; use `source: \"thread\"` here only to search threads alongside notes. Omit `strategy` for lexical search; `vector` and `hybrid` require a configured embedding profile and fail clearly without one. `intent` is not a filter and applies only to vector/hybrid. When the thread_id is known, call Read_Thread directly."
+        description: "Keyword search of the user's saved notes (Second Brain), fully local. Only `query` is required. Each hit returns the note's canonical `path`; `Read` the best 1-3 before rephrasing the query. Set `source: \"thread\"` to keyword-search older conversation transcripts; those hits carry a `thread_id` for `Read_Thread`. For recent conversations, date filters, or listing threads use Thread_Search, and when the thread_id is known call Read_Thread directly. `strategy: \"vector\"` is semantic search over notes only: it sends the query text to the configured embedding provider, needs every note embedded, and fails with guidance instead of falling back to keyword search."
             .to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search query for saved memory"
+                    "description": "Words to find: names, project terms, decisions, URLs, paths, commands, errors, or distinctive phrases"
                 },
                 "limit": {
                     "type": "integer",
-                    "description": "Maximum number of results to return (default: 10). Prefer 5-10 for initial searches.",
+                    "description": "Maximum number of results (default: 10). Prefer 5-10.",
                     "default": 10,
                     "minimum": 1
                 },
-                "strategy": {
-                    "type": "string",
-                    "description": "Retrieval strategy. Omit for native default lexical search; `keyword` is lexical-only. `vector` and `hybrid` require configured complete embeddings and fail clearly when unavailable.",
-                    "enum": ["keyword", "vector", "hybrid"]
-                },
                 "source": {
                     "type": "string",
-                    "description": "Optional memory source filter. Use `note` when the user asks to search/find in their notes or Second Brain; use `thread` for saved conversation transcripts. Omit to search all indexed memory sources.",
-                    "enum": ["thread", "note"]
+                    "description": "`note` (default): the user's notes. `thread`: keyword search of older conversation transcripts.",
+                    "enum": ["note", "thread"],
+                    "default": "note"
                 },
-                "intent": {
+                "strategy": {
                     "type": "string",
-                    "description": "Optional brief disambiguating context for configured `vector`/`hybrid` searches, such as `ZDX native memory integration`. Not a filter. Ignored for keyword."
-                },
-                "candidate_limit": {
-                    "type": "integer",
-                    "description": "For configured `hybrid`, maximum candidates to fuse. Ignored by keyword/vector.",
-                    "minimum": 1
+                    "description": "`keyword` (default): fully local. `vector`: semantic search over notes only; sends the query text to the configured embedding provider.",
+                    "enum": ["keyword", "vector"],
+                    "default": "keyword"
                 }
             },
             "required": ["query"],
@@ -59,6 +66,7 @@ pub fn definition() -> ToolDefinition {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct MemorySearchInput {
     query: String,
     #[serde(
@@ -70,21 +78,32 @@ struct MemorySearchInput {
     strategy: Option<MemorySearchStrategy>,
     #[serde(default)]
     source: Option<MemorySource>,
-    #[serde(default)]
-    intent: Option<String>,
-    #[serde(
-        default,
-        deserialize_with = "super::thread_search::deserialize_optional_usize"
-    )]
-    candidate_limit: Option<usize>,
 }
 
-/// Executes the memory search tool and returns native memory results.
+/// Rejects removed fields and values with a message that says what to use.
+fn retired_input(input: &Value) -> Option<&'static str> {
+    let object = input.as_object()?;
+    if let Some((_, message)) = RETIRED_FIELDS
+        .iter()
+        .find(|(field, _)| object.contains_key(*field))
+    {
+        return Some(message);
+    }
+    (object.get("strategy").and_then(Value::as_str) == Some("hybrid")).then_some(
+        "strategy `hybrid` was removed from Memory_Search; use the default keyword search, or `vector` for notes",
+    )
+}
+
+/// Executes the memory search tool.
 ///
-/// Keyword searches stay fully local. Vector/hybrid searches load the layered
-/// config for the embedding profile and embed only the query text — agent
-/// calls can never trigger corpus embedding.
+/// Keyword searches stay fully local. Vector searches load the layered config
+/// for the embedding profile and embed only the query text: agent calls can
+/// never trigger corpus embedding, and a failed vector search never falls
+/// back to keyword.
 pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
+    if let Some(message) = retired_input(input) {
+        return ToolOutput::failure("invalid_input", message, None);
+    }
     let input: MemorySearchInput = match serde_json::from_value(input.clone()) {
         Ok(i) => i,
         Err(e) => {
@@ -101,35 +120,29 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
         return ToolOutput::failure("invalid_input", "query cannot be empty", None);
     }
 
-    let intent = input
-        .intent
-        .map(|intent| intent.trim().to_string())
-        .filter(|intent| !intent.is_empty());
     let options = NativeMemorySearchOptions {
         query,
         limit: input.limit.unwrap_or(DEFAULT_LIMIT).max(1),
-        strategy: input.strategy,
-        source: input.source,
-        intent,
-        candidate_limit: input.candidate_limit.map(|limit| limit.max(1)),
+        strategy: input.strategy.unwrap_or_default(),
+        source: input.source.unwrap_or(MemorySource::Note),
         exclude_thread_id: ctx.current_thread_id.clone(),
     };
 
     let result = match options.strategy {
-        Some(MemorySearchStrategy::Vector | MemorySearchStrategy::Hybrid) => {
+        MemorySearchStrategy::Vector => {
             let memory_config = match crate::config::Config::load() {
                 Ok(config) => config.memory,
                 Err(err) => {
                     return ToolOutput::failure(
                         "search_failed",
-                        "Failed to load config for semantic memory search",
+                        "Failed to load config for vector memory search",
                         Some(err.to_string()),
                     );
                 }
             };
             native_memory::search_memory_with_config(&memory_config, &options).await
         }
-        _ => native_memory::search_memory(&options),
+        MemorySearchStrategy::Keyword => native_memory::search_memory(&options),
     };
 
     match result {
@@ -137,7 +150,7 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
         Err(err) => ToolOutput::failure(
             "search_failed",
             "Failed to search native memory",
-            Some(err.to_string()),
+            Some(format!("{err:#}")),
         ),
     }
 }
@@ -152,24 +165,84 @@ mod tests {
     fn test_definition_schema() {
         let def = definition();
         assert_eq!(def.name, "Memory_Search");
-        assert!(def.description.contains("native SQLite index"));
         assert!(def.description.contains("`path`"));
-        assert!(def.description.contains("strategy"));
-        assert!(def.description.contains("source"));
-        assert!(def.description.contains("hybrid"));
-        assert!(def.description.contains("intent"));
-        assert!(def.description.contains("thread_id"));
+        assert!(def.description.contains("Thread_Search"));
         assert!(def.description.contains("Read_Thread directly"));
+        for retired in ["hybrid", "intent", "candidate_limit"] {
+            assert!(!def.description.contains(retired), "{retired}");
+            assert!(!def.input_schema.to_string().contains(retired), "{retired}");
+        }
+        let schema = &def.input_schema;
+        assert_eq!(schema["required"], json!(["query"]));
+        assert_eq!(
+            schema["properties"]["source"]["enum"],
+            json!(["note", "thread"])
+        );
+        assert_eq!(schema["properties"]["source"]["default"], "note");
+        assert_eq!(
+            schema["properties"]["strategy"]["enum"],
+            json!(["keyword", "vector"])
+        );
+        assert_eq!(schema["additionalProperties"], false);
+    }
+
+    async fn error_of(input: Value) -> Value {
+        let ctx = ToolContext::new(std::path::PathBuf::from("."), None);
+        let output = execute(&input, &ctx).await;
+        assert!(!output.is_ok(), "{input}");
+        serde_json::to_value(output).unwrap()["error"].clone()
     }
 
     #[tokio::test]
     async fn test_rejects_empty_query() {
-        let ctx = ToolContext::new(std::path::PathBuf::from("."), None);
-        let output = execute(&json!({ "query": "  " }), &ctx).await;
+        let error = error_of(json!({ "query": "  " })).await;
+        assert_eq!(error["code"], "invalid_input");
+        assert_eq!(error["message"], "query cannot be empty");
+    }
 
-        assert!(!output.is_ok());
-        let payload = serde_json::to_value(output).unwrap();
-        assert_eq!(payload["error"]["code"], "invalid_input");
-        assert_eq!(payload["error"]["message"], "query cannot be empty");
+    #[tokio::test]
+    async fn test_rejects_retired_fields_and_hybrid_before_searching() {
+        let intent = error_of(json!({ "query": "solar", "intent": "" })).await;
+        assert_eq!(intent["code"], "invalid_input");
+        assert!(
+            intent["message"]
+                .as_str()
+                .unwrap()
+                .contains("`intent` was removed")
+        );
+
+        let candidates = error_of(json!({ "query": "solar", "candidate_limit": 5 })).await;
+        assert!(
+            candidates["message"]
+                .as_str()
+                .unwrap()
+                .contains("`candidate_limit` was removed")
+        );
+
+        let hybrid = error_of(json!({ "query": "solar", "strategy": "hybrid" })).await;
+        assert!(
+            hybrid["message"]
+                .as_str()
+                .unwrap()
+                .contains("`hybrid` was removed")
+        );
+
+        let unknown = error_of(json!({ "query": "solar", "folder": "Work" })).await;
+        assert_eq!(unknown["code"], "invalid_input");
+        assert!(unknown["details"].as_str().unwrap().contains("folder"));
+    }
+
+    #[tokio::test]
+    async fn test_vector_thread_search_is_rejected_before_any_provider_call() {
+        let _home = crate::test_support::temp_zdx_home();
+        let error =
+            error_of(json!({ "query": "solar", "source": "thread", "strategy": "vector" })).await;
+        assert_eq!(error["code"], "search_failed");
+        assert!(
+            error["details"]
+                .as_str()
+                .unwrap()
+                .contains("vector search covers notes only")
+        );
     }
 }

@@ -3,7 +3,7 @@
 //! Canonical sources stay on disk. This module owns only derived `SQLite` state
 //! under `$ZDX_HOME/cache/memory.sqlite`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -126,12 +126,14 @@ impl MemorySource {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MemorySearchStrategy {
+    /// Fully local lexical search (the default).
+    #[default]
     Keyword,
+    /// Semantic search over note embeddings; sends the query to the provider.
     Vector,
-    Hybrid,
 }
 
 impl MemorySearchStrategy {
@@ -140,7 +142,6 @@ impl MemorySearchStrategy {
         match self {
             Self::Keyword => "keyword",
             Self::Vector => "vector",
-            Self::Hybrid => "hybrid",
         }
     }
 }
@@ -188,8 +189,9 @@ pub struct SourceStatus {
     pub root_present: bool,
     pub documents: usize,
     pub chunks: usize,
-    /// Chunks with a vector for the configured embedding profile; absent when
-    /// no profile is configured or the stored vectors belong to another one.
+    /// Note chunks with a vector for the configured embedding profile; absent
+    /// for threads (never embedded), when no profile is configured, or when
+    /// the stored vectors belong to another one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub embedded_chunks: Option<usize>,
     pub stale: usize,
@@ -337,7 +339,6 @@ pub struct EmbeddingIndexSummary {
     pub provider: Option<String>,
     pub endpoint_host: Option<String>,
     pub model: Option<String>,
-    pub sources: Vec<String>,
     pub chunks: usize,
     /// Unique embedding inputs that still need a provider call.
     pub pending_inputs: usize,
@@ -356,10 +357,9 @@ pub struct EmbeddingIndexSummary {
 pub struct NativeMemorySearchOptions {
     pub query: String,
     pub limit: usize,
-    pub strategy: Option<MemorySearchStrategy>,
-    pub source: Option<MemorySource>,
-    pub intent: Option<String>,
-    pub candidate_limit: Option<usize>,
+    pub strategy: MemorySearchStrategy,
+    /// The one source to search; callers default it to `note`.
+    pub source: MemorySource,
     pub exclude_thread_id: Option<String>,
 }
 
@@ -431,11 +431,6 @@ pub fn index_memory(
         .into_iter()
         .map(|(source, root)| scan_source(&root, source))
         .collect();
-    let embed_profile = memory_config
-        .embeddings
-        .as_ref()
-        .and_then(|cfg| resolve_embedding_profile(cfg).ok());
-
     if options.dry_run {
         // Dry runs must not create the cache; an absent or incompatible one
         // means every file counts as new.
@@ -444,7 +439,7 @@ pub fn index_memory(
             Some(conn) => retired_document_count(conn)?,
             None => 0,
         };
-        let run = index_sources(conn.as_ref(), &scans, options, embed_profile.as_ref(), None)?;
+        let run = index_sources(conn.as_ref(), &scans, options, None)?;
         return Ok(NativeMemoryIndexSummary {
             dry_run: true,
             thread_cache,
@@ -453,7 +448,7 @@ pub fn index_memory(
             documents_removed: run.sources.iter().map(|s| s.deleted).sum::<usize>() + retired,
             chunks_indexed: run.chunks,
             generation: None,
-            warnings: index_warnings(&run.sources, retired, embed_profile.as_ref()),
+            warnings: index_warnings(&run.sources, retired),
             embeddings: embedding_preflight(memory_config, &run.preflight, options.embed, true),
             sources: run.sources,
         });
@@ -477,21 +472,13 @@ pub fn index_memory(
         Some(&tx),
         &scans,
         options,
-        embed_profile.as_ref(),
         Some((generation, indexed_at.as_str())),
     )?;
-    let chunks_changed = options.rebuild
-        || retired > 0
-        || run
-            .sources
-            .iter()
-            .any(|s| s.added + s.updated + s.deleted > 0);
     write_meta_tx(&tx, "schema_version", SCHEMA_VERSION)?;
     write_meta_tx(&tx, "chunker_version", CHUNKER_VERSION)?;
     write_meta_tx(&tx, "export_format_version", EXPORT_FORMAT_VERSION)?;
     write_meta_tx(&tx, "generation", &generation.to_string())?;
     write_meta_tx(&tx, "last_indexed_at", &indexed_at)?;
-    refresh_embedding_complete(&tx, embed_profile.as_ref(), chunks_changed)?;
     tx.commit()?;
 
     Ok(NativeMemoryIndexSummary {
@@ -502,7 +489,7 @@ pub fn index_memory(
         documents_removed: run.sources.iter().map(|s| s.deleted).sum::<usize>() + retired,
         chunks_indexed: run.chunks,
         generation: Some(generation),
-        warnings: index_warnings(&run.sources, retired, embed_profile.as_ref()),
+        warnings: index_warnings(&run.sources, retired),
         embeddings: embedding_preflight(memory_config, &run.preflight, options.embed, false),
         sources: run.sources,
     })
@@ -521,7 +508,6 @@ fn index_sources(
     conn: Option<&Connection>,
     scans: &[SourceScan],
     options: NativeMemoryIndexOptions,
-    profile: Option<&ResolvedEmbeddingProfile>,
     write: Option<(i64, &str)>,
 ) -> Result<SourcesRun> {
     let reread_all = options.force || options.rebuild;
@@ -547,7 +533,7 @@ fn index_sources(
             if let Action::Upsert { doc, .. } = action {
                 let chunks = chunk_markdown(&doc.content).len();
                 planned_chunks += chunks;
-                run.preflight.add(doc, chunks, profile);
+                run.preflight.add(doc, chunks);
             }
         }
         if let (Some(conn), Some((generation, indexed_at))) = (conn, write) {
@@ -602,11 +588,7 @@ fn sync_thread_exports(
     Ok((thread_cache, export_summary))
 }
 
-fn index_warnings(
-    sources: &[SourceCoverage],
-    retired_documents: usize,
-    profile: Option<&ResolvedEmbeddingProfile>,
-) -> Vec<String> {
+fn index_warnings(sources: &[SourceCoverage], retired_documents: usize) -> Vec<String> {
     let mut warnings = coverage_warnings(sources);
     if retired_documents > 0 {
         warnings.push(format!(
@@ -614,19 +596,7 @@ fn index_warnings(
             RETIRED_SOURCES.join(", ")
         ));
     }
-    if let Some(note) = profile.and_then(retired_sources_note) {
-        warnings.push(note);
-    }
     warnings
-}
-
-fn retired_sources_note(profile: &ResolvedEmbeddingProfile) -> Option<String> {
-    (!profile.retired_sources.is_empty()).then(|| {
-        format!(
-            "[memory.embeddings] sources lists retired sources ({}); they are ignored",
-            profile.retired_sources.join(", ")
-        )
-    })
 }
 
 fn current_sources_sql() -> String {
@@ -723,11 +693,11 @@ pub fn memory_status(memory_config: &MemoryConfig) -> Result<NativeMemoryStatus>
         _ => None,
     };
     let embedded = match (&conn, &vector_fingerprint) {
-        (Some(conn), Some(fingerprint)) => Some(embedding_coverage(conn, fingerprint)?),
+        (Some(conn), Some(fingerprint)) => Some(note_vector_coverage(conn, fingerprint)?),
         _ => None,
     };
-    let sources = source_statuses(memory_config, conn.as_ref(), embedded.as_ref())?;
-    let embeddings = embeddings_status(memory_config, embedded.as_ref());
+    let sources = source_statuses(memory_config, conn.as_ref(), embedded)?;
+    let embeddings = embeddings_status(memory_config, embedded);
 
     let mut warnings = Vec::new();
     if !memory_config.effective_notes_path().exists() {
@@ -775,7 +745,7 @@ pub fn memory_status(memory_config: &MemoryConfig) -> Result<NativeMemoryStatus>
 fn source_statuses(
     memory_config: &MemoryConfig,
     conn: Option<&Connection>,
-    embedded: Option<&BTreeMap<String, (usize, usize)>>,
+    note_embedded: Option<(usize, usize)>,
 ) -> Result<Vec<SourceStatus>> {
     let count_by = |sql: &str| -> Result<HashMap<String, usize>> {
         let Some(conn) = conn else {
@@ -836,8 +806,9 @@ fn source_statuses(
             root_present,
             documents: document_count,
             chunks: chunks.get(label).copied().unwrap_or(0),
-            embedded_chunks: embedded
-                .map(|coverage| coverage.get(label).map_or(0, |(_, covered)| *covered)),
+            embedded_chunks: note_embedded
+                .filter(|_| source == MemorySource::Note)
+                .map(|(_, covered)| covered),
             stale,
             preserved: issue(IssueState::Preserved),
             unverified,
@@ -849,59 +820,43 @@ fn source_statuses(
     Ok(statuses)
 }
 
-/// Searches native memory with any strategy.
+/// Searches native memory.
 ///
-/// Omitted/`keyword` strategies stay fully local. `vector`/`hybrid` require a
-/// complete configured embedding profile and send the query (plus optional
-/// intent) text to the configured embedding provider — corpus embedding is
-/// never triggered from this path.
+/// `keyword` (the default) is fully local. `vector` covers notes only: it
+/// sends the query text to the configured embedding provider and needs every
+/// note chunk embedded. It never falls back to keyword search, and corpus
+/// embedding is never triggered from this path.
 ///
 /// # Errors
-/// Returns an error for missing/incomplete embedding configuration, missing
-/// index, or provider/`SQLite` failures.
+/// Returns an error for a thread vector search, missing or incomplete note
+/// embeddings, a missing index, or provider/`SQLite` failures.
 pub async fn search_memory_with_config(
     memory_config: &MemoryConfig,
     options: &NativeMemorySearchOptions,
 ) -> Result<NativeMemorySearchOutput> {
-    match options.strategy.unwrap_or(MemorySearchStrategy::Keyword) {
+    match options.strategy {
         MemorySearchStrategy::Keyword => search_memory(options),
-        strategy => semantic_search(memory_config, options, strategy).await,
+        MemorySearchStrategy::Vector => vector_search(memory_config, options).await,
     }
 }
 
-/// Searches the native lexical memory index.
+/// Searches the native lexical memory index of one source.
 ///
 /// # Errors
-/// Returns an error for unsupported strategies, missing index, or `SQLite` failures.
+/// Returns an error for a vector request, a missing index, or `SQLite` failures.
 pub fn search_memory(options: &NativeMemorySearchOptions) -> Result<NativeMemorySearchOutput> {
     let query = options.query.trim();
     if query.is_empty() {
         bail!("memory search query cannot be empty");
     }
-    let strategy = options.strategy.unwrap_or(MemorySearchStrategy::Keyword);
-    match strategy {
-        MemorySearchStrategy::Keyword => {}
-        MemorySearchStrategy::Vector | MemorySearchStrategy::Hybrid => bail!(
-            "native {strategy} memory search requires a complete configured embedding profile; run `zdx memory status` and `zdx memory index --embed --dry-run` first",
-            strategy = strategy.label()
-        ),
+    if options.strategy == MemorySearchStrategy::Vector {
+        bail!("vector memory search needs the embedding config; use `search_memory_with_config`");
     }
 
     let mut warnings = Vec::new();
-    if options
-        .intent
-        .as_ref()
-        .is_some_and(|s| !s.trim().is_empty())
-    {
-        warnings.push("intent is ignored for native keyword memory search; it is only used by vector/hybrid retrieval".to_string());
-    }
-    if options.candidate_limit.is_some() {
-        warnings.push("candidate_limit is ignored for native keyword memory search".to_string());
-    }
-
     let conn = open_existing_cache(&memory_db_path())?;
-    warnings.extend(coverage_search_warning(&conn, options.source));
-    let hits = lexical_hits(&conn, query, options.source, options.limit.max(1) * 8)?;
+    warnings.extend(coverage_search_warning(&conn, Some(options.source)));
+    let hits = lexical_hits(&conn, query, Some(options.source), options.limit.max(1) * 8)?;
     let mut best: BTreeMap<String, ChunkHit> = BTreeMap::new();
     for hit in hits {
         if options.exclude_thread_id.as_ref().is_some_and(|excluded| {
@@ -936,68 +891,60 @@ pub fn search_memory(options: &NativeMemorySearchOptions) -> Result<NativeMemory
     })
 }
 
-/// Vector/hybrid retrieval over the active complete embedding generation.
-async fn semantic_search(
+const KEYWORD_FALLBACK_HINT: &str =
+    "keyword search (the default) stays available and is fully local";
+
+/// Semantic search over note embeddings. Every check that can fail without
+/// the provider runs before the query text is sent.
+async fn vector_search(
     memory_config: &MemoryConfig,
     options: &NativeMemorySearchOptions,
-    strategy: MemorySearchStrategy,
 ) -> Result<NativeMemorySearchOutput> {
     let query = options.query.trim();
     if query.is_empty() {
         bail!("memory search query cannot be empty");
     }
-    let Some(cfg) = memory_config.embeddings.as_ref() else {
+    if options.source != MemorySource::Note {
         bail!(
-            "native {} memory search requires [memory.embeddings] configuration; keyword search stays available",
-            strategy.label()
+            "vector search covers notes only; thread content is not embedded. Use keyword search with source `thread` for older conversations, or Thread_Search for recent ones"
         );
+    }
+    let Some(cfg) = memory_config.embeddings.as_ref() else {
+        bail!("vector search needs a [memory.embeddings] profile; {KEYWORD_FALLBACK_HINT}");
     };
     let profile = resolve_embedding_profile(cfg)?;
     let conn = open_existing_cache(&memory_db_path())?;
     let fingerprint_ok =
         read_meta(&conn, "embedding_fingerprint")?.as_deref() == Some(profile.fingerprint.as_str());
-    let complete = read_meta(&conn, "embedding_complete")?.as_deref() == Some("1");
-    if !fingerprint_ok || !complete {
+    let (total, covered) = if fingerprint_ok {
+        note_vector_coverage(&conn, &profile.fingerprint)?
+    } else {
+        (0, 0)
+    };
+    if !fingerprint_ok || covered < total || total == 0 {
         bail!(
-            "native {} memory search requires complete embedding coverage for the current profile; run `zdx memory index --embed`",
-            strategy.label()
+            "vector search needs every note chunk embedded for {}:{}, and {covered} of {total} have vectors; run `zdx memory index --embed` (it uploads note text to the provider), or use keyword search: {KEYWORD_FALLBACK_HINT}",
+            profile.provider_id,
+            profile.model
         );
     }
 
-    let mut warnings = vec![format!(
-        "query text was sent to {} ({}) for embedding; vector/hybrid searches incur hosted cost",
-        profile.provider_id, profile.model
-    )];
-    if let Some(source) = options.source
-        && !profile.sources.contains(&source)
-    {
-        warnings.push(format!(
-            "source '{}' is not in the [memory.embeddings] allowlist; vector results only cover embedded sources",
-            source.label()
-        ));
-    }
-
     let api_key = profile.api_key()?;
-    let mut query_input = query.to_string();
-    if let Some(intent) = options
-        .intent
-        .as_deref()
-        .map(str::trim)
-        .filter(|intent| !intent.is_empty())
-    {
-        query_input.push_str("\n\ncontext: ");
-        query_input.push_str(intent);
-    }
     let response =
         crate::providers::embeddings::embed(&crate::providers::embeddings::EmbeddingsRequest {
             base_url: &profile.base_url,
             api_key: &api_key,
             model: &profile.model,
             dimensions: profile.dimensions,
-            inputs: &[query_input],
+            inputs: &[query.to_string()],
         })
         .await
-        .context("embed query text")?;
+        .with_context(|| {
+            format!(
+                "vector search could not embed the query with {} ({}); {KEYWORD_FALLBACK_HINT}",
+                profile.provider_id, profile.model
+            )
+        })?;
     let query_vector = normalize_vector(
         response
             .vectors
@@ -1007,67 +954,34 @@ async fn semantic_search(
     );
 
     let limit = options.limit.max(1);
-    let candidate_limit = options.candidate_limit.unwrap_or(50).max(limit);
-    let vector_ranked = vector_doc_hits(
-        &conn,
-        &profile.fingerprint,
-        &query_vector,
-        options.source,
-        options.exclude_thread_id.as_deref(),
-        candidate_limit,
-    )?;
-
-    let ranked = match strategy {
-        MemorySearchStrategy::Vector => vector_ranked,
-        MemorySearchStrategy::Hybrid => {
-            let lexical_ranked = keyword_doc_hits(
-                &conn,
-                query,
-                options.source,
-                options.exclude_thread_id.as_deref(),
-                candidate_limit,
-            )?;
-            fuse_rrf(lexical_ranked, vector_ranked)
-        }
-        MemorySearchStrategy::Keyword => unreachable!("keyword handled by search_memory"),
-    };
-
-    let mut results: Vec<NativeMemorySearchResult> = ranked
-        .into_iter()
-        .map(|hit| search_result(hit, query, memory_config))
-        .collect();
-    results.truncate(limit);
-    warnings.extend(coverage_search_warning(&conn, options.source));
-    Ok(NativeMemorySearchOutput { results, warnings })
+    let ranked = note_vector_hits(&conn, &profile.fingerprint, &query_vector, limit)?;
+    let mut warnings = vec![format!(
+        "query text was sent to {} ({}) for embedding; vector searches incur hosted cost",
+        profile.provider_id, profile.model
+    )];
+    warnings.extend(coverage_search_warning(&conn, Some(MemorySource::Note)));
+    Ok(NativeMemorySearchOutput {
+        results: ranked
+            .into_iter()
+            .map(|hit| search_result(hit, query, memory_config))
+            .collect(),
+        warnings,
+    })
 }
 
-/// Best chunk per document by cosine similarity, ranked descending.
-fn vector_doc_hits(
+/// Best note chunk per document by cosine similarity, ranked descending.
+///
+/// No recency decay: a note's modification time says little about whether it
+/// answers the query, and the age penalty made an old note that matched lose
+/// to a recent one that did not.
+fn note_vector_hits(
     conn: &Connection,
     fingerprint: &str,
     query_vector: &[f32],
-    source: Option<MemorySource>,
-    exclude_thread_id: Option<&str>,
     take: usize,
 ) -> Result<Vec<ChunkHit>> {
-    let source_filter = source.map(MemorySource::label);
-    let sql = if source_filter.is_some() {
-        "SELECT c.docid, d.source, d.file, d.title, c.text, c.ordinal, v.vector, d.source_mtime_ns
-         FROM chunk_vector cv
-         JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
-         JOIN chunk c ON c.chunk_id = cv.chunk_id
-         JOIN document d ON d.docid = c.docid
-         WHERE cv.profile_fingerprint = ?1 AND d.source = ?2"
-    } else {
-        "SELECT c.docid, d.source, d.file, d.title, c.text, c.ordinal, v.vector, d.source_mtime_ns
-         FROM chunk_vector cv
-         JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
-         JOIN chunk c ON c.chunk_id = cv.chunk_id
-         JOIN document d ON d.docid = c.docid
-         WHERE cv.profile_fingerprint = ?1 AND ?2 IS NULL"
-    };
-    let mut stmt = conn.prepare(sql)?;
-    let rows = stmt.query_map(params![fingerprint, source_filter], |row| {
+    let mut stmt = conn.prepare(SOURCE_VECTOR_HITS_SQL)?;
+    let rows = stmt.query_map(params![fingerprint, MemorySource::Note.label()], |row| {
         Ok((
             ChunkHit {
                 docid: row.get(0)?,
@@ -1086,11 +1000,6 @@ fn vector_doc_hits(
     let mut best: BTreeMap<String, ChunkHit> = BTreeMap::new();
     for row in rows {
         let (mut hit, blob) = row?;
-        if excluded_thread_hit(&hit, exclude_thread_id)
-            || MemorySource::from_label(&hit.source).is_none()
-        {
-            continue;
-        }
         hit.score = f64::from(dot(query_vector, &decode_vector(&blob)));
         best.entry(hit.docid.clone())
             .and_modify(|old| {
@@ -1103,45 +1012,9 @@ fn vector_doc_hits(
     }
 
     let mut ranked: Vec<_> = best.into_values().collect();
-    rank_by_decayed_score(&mut ranked);
+    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.file.cmp(&b.file)));
     ranked.truncate(take);
     Ok(ranked)
-}
-
-/// Best chunk per document from lexical retrieval, ranked descending.
-fn keyword_doc_hits(
-    conn: &Connection,
-    query: &str,
-    source: Option<MemorySource>,
-    exclude_thread_id: Option<&str>,
-    take: usize,
-) -> Result<Vec<ChunkHit>> {
-    let hits = lexical_hits(conn, query, source, take * 8)?;
-    let mut best: BTreeMap<String, ChunkHit> = BTreeMap::new();
-    for hit in hits {
-        if excluded_thread_hit(&hit, exclude_thread_id) {
-            continue;
-        }
-        best.entry(hit.docid.clone())
-            .and_modify(|old| {
-                let ordering = hit.score.total_cmp(&old.score);
-                if ordering.is_gt() || (ordering.is_eq() && hit.ordinal < old.ordinal) {
-                    *old = hit.clone();
-                }
-            })
-            .or_insert(hit);
-    }
-    let mut ranked: Vec<_> = best.into_values().collect();
-    rank_by_decayed_score(&mut ranked);
-    ranked.truncate(take);
-    Ok(ranked)
-}
-
-fn excluded_thread_hit(hit: &ChunkHit, exclude_thread_id: Option<&str>) -> bool {
-    exclude_thread_id.is_some_and(|excluded| {
-        hit.source == MemorySource::Thread.label()
-            && thread_id_from_export_file(&hit.file).as_deref() == Some(excluded)
-    })
 }
 
 /// Scales each hit's relevance by document freshness, then orders descending.
@@ -1160,32 +1033,6 @@ fn rank_by_decayed_score(hits: &mut Vec<ChunkHit>) {
             .then(a.source.cmp(&b.source))
             .then(a.file.cmp(&b.file))
     });
-}
-
-/// Deterministic reciprocal-rank fusion of two ranked document lists.
-fn fuse_rrf(lexical: Vec<ChunkHit>, vector: Vec<ChunkHit>) -> Vec<ChunkHit> {
-    const RRF_K: f64 = 60.0;
-    let mut fused: BTreeMap<String, ChunkHit> = BTreeMap::new();
-    for list in [lexical, vector] {
-        for (rank, mut hit) in list.into_iter().enumerate() {
-            #[allow(clippy::cast_precision_loss)]
-            let contribution = 1.0 / (RRF_K + rank as f64 + 1.0);
-            if let Some(existing) = fused.get_mut(&hit.docid) {
-                existing.score += contribution;
-            } else {
-                hit.score = contribution;
-                fused.insert(hit.docid.clone(), hit);
-            }
-        }
-    }
-    let mut ranked: Vec<_> = fused.into_values().collect();
-    ranked.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then(a.source.cmp(&b.source))
-            .then(a.file.cmp(&b.file))
-    });
-    ranked
 }
 
 fn readiness(
@@ -1299,7 +1146,7 @@ fn memory_sqlite_status() -> MemorySqliteStatus {
 /// or `None` when no vectors match it.
 fn embeddings_status(
     memory_config: &MemoryConfig,
-    embedded: Option<&BTreeMap<String, (usize, usize)>>,
+    embedded: Option<(usize, usize)>,
 ) -> MemoryComponentStatus {
     let path = memory_db_path();
     let Some(cfg) = memory_config.embeddings.as_ref() else {
@@ -1329,38 +1176,22 @@ fn embeddings_status(
             detail: Some("run `zdx memory index --embed`".to_string()),
         };
     }
-    let Some(embedded) = embedded else {
-        let mut detail =
-            "no vectors for the configured profile; run `zdx memory index --embed`".to_string();
-        if let Some(note) = retired_sources_note(&profile) {
-            detail.push_str("; ");
-            detail.push_str(&note);
-        }
+    let Some((total, covered)) = embedded else {
         return MemoryComponentStatus {
             state: MemoryState::Partial,
             path: path.display().to_string(),
-            detail: Some(detail),
+            detail: Some(
+                "no vectors for the configured profile; run `zdx memory index --embed`".to_string(),
+            ),
         };
     };
-    let mut complete = true;
-    let mut parts = Vec::new();
-    for source in &profile.sources {
-        let (total, covered) = embedded.get(source.label()).copied().unwrap_or((0, 0));
-        complete &= covered >= total;
-        parts.push(format!("{} {covered}/{total} chunks", source.label()));
-    }
+    let complete = covered >= total;
     let mut detail = format!(
-        "{}:{} coverage: {}",
-        profile.provider_id,
-        profile.model,
-        parts.join(", ")
+        "{}:{} coverage: note {covered}/{total} chunks",
+        profile.provider_id, profile.model
     );
     if !complete {
         detail.push_str("; run `zdx memory index --embed`");
-    }
-    if let Some(note) = retired_sources_note(&profile) {
-        detail.push_str("; ");
-        detail.push_str(&note);
     }
     MemoryComponentStatus {
         state: if complete {
@@ -2509,6 +2340,11 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     }
     conn.execute_batch(CREATE_DATA_SQL)?;
     write_meta(conn, "schema_version", SCHEMA_VERSION)?;
+    // Readiness is counted from stored vectors; an old flag must not mislead.
+    conn.execute(
+        "DELETE FROM cache_meta WHERE key = 'embedding_complete'",
+        [],
+    )?;
     Ok(())
 }
 
@@ -2628,22 +2464,16 @@ fn is_stale_lock(path: &Path) -> bool {
 struct PreflightTally {
     chunks: usize,
     estimated_tokens: u64,
-    sources: BTreeSet<&'static str>,
 }
 
 impl PreflightTally {
-    fn add(
-        &mut self,
-        doc: &SourceDocument,
-        chunks: usize,
-        profile: Option<&ResolvedEmbeddingProfile>,
-    ) {
-        if profile.is_some_and(|profile| !profile.sources.contains(&doc.source)) {
+    fn add(&mut self, doc: &SourceDocument, chunks: usize) {
+        // Only notes are embedded.
+        if doc.source != MemorySource::Note {
             return;
         }
         self.chunks += chunks;
         self.estimated_tokens += estimate_tokens(&doc.content);
-        self.sources.insert(doc.source.label());
     }
 }
 
@@ -2659,22 +2489,6 @@ fn embedding_preflight(
         .and_then(|cfg| resolve_embedding_profile(cfg).ok());
     let chunks = tally.chunks;
     let estimated_tokens = tally.estimated_tokens;
-    let sources = profile.as_ref().map_or_else(
-        || {
-            tally
-                .sources
-                .iter()
-                .map(|label| (*label).to_string())
-                .collect()
-        },
-        |profile| {
-            profile
-                .sources
-                .iter()
-                .map(|source| source.label().to_string())
-                .collect()
-        },
-    );
 
     match profile {
         Some(profile) => EmbeddingIndexSummary {
@@ -2683,7 +2497,6 @@ fn embedding_preflight(
             provider: Some(profile.provider_id.clone()),
             endpoint_host: Some(profile.endpoint_host()),
             model: Some(profile.model.clone()),
-            sources,
             chunks,
             pending_inputs: 0,
             cached_inputs: 0,
@@ -2704,7 +2517,6 @@ fn embedding_preflight(
             provider: None,
             endpoint_host: None,
             model: None,
-            sources,
             chunks,
             pending_inputs: 0,
             cached_inputs: 0,
@@ -2713,7 +2525,7 @@ fn embedding_preflight(
             actual_tokens: None,
             actual_usd: None,
             detail: Some(if requested {
-                "hosted embeddings are not configured; set [memory.embeddings] (provider, model, sources, usd_per_million_tokens, max_run_tokens) to approve corpus upload"
+                "hosted embeddings are not configured; set [memory.embeddings] (provider, model, usd_per_million_tokens, max_run_tokens) to approve note upload"
             } else {
                 "embeddings not requested"
             }
@@ -2730,9 +2542,6 @@ struct ResolvedEmbeddingProfile {
     base_url: String,
     api_key_env: &'static str,
     dimensions: Option<u32>,
-    sources: Vec<MemorySource>,
-    /// Labels of removed sources still listed in the config; ignored.
-    retired_sources: Vec<String>,
     usd_per_million_tokens: f64,
     max_run_tokens: u64,
     /// Fingerprint over every input-affecting profile field; vectors are keyed
@@ -2780,22 +2589,6 @@ fn resolve_embedding_profile(
     if cfg.model.trim().is_empty() {
         bail!("[memory.embeddings] model must not be blank");
     }
-    let mut sources = Vec::new();
-    let mut retired_sources = Vec::new();
-    for label in &cfg.sources {
-        if RETIRED_SOURCES.contains(&label.as_str()) {
-            retired_sources.push(label.clone());
-            continue;
-        }
-        let source = MemorySource::from_label(label)
-            .with_context(|| format!("invalid [memory.embeddings] source '{label}'"))?;
-        if !sources.contains(&source) {
-            sources.push(source);
-        }
-    }
-    if sources.is_empty() {
-        bail!("[memory.embeddings] sources must list at least one of thread, note");
-    }
     if cfg.usd_per_million_tokens <= 0.0 {
         bail!("[memory.embeddings] usd_per_million_tokens must be positive");
     }
@@ -2821,8 +2614,6 @@ fn resolve_embedding_profile(
         base_url,
         api_key_env,
         dimensions: cfg.dimensions,
-        sources,
-        retired_sources,
         usd_per_million_tokens: cfg.usd_per_million_tokens,
         max_run_tokens: cfg.max_run_tokens,
         fingerprint,
@@ -2849,7 +2640,7 @@ pub async fn embed_memory(
 ) -> Result<EmbeddingIndexSummary> {
     let Some(cfg) = memory_config.embeddings.as_ref() else {
         bail!(
-            "hosted embeddings are not configured; set [memory.embeddings] (provider, model, sources, usd_per_million_tokens, max_run_tokens) in config.toml to approve corpus upload"
+            "hosted embeddings are not configured; set [memory.embeddings] (provider, model, usd_per_million_tokens, max_run_tokens) in config.toml to approve note upload"
         );
     };
     let profile = resolve_embedding_profile(cfg)?;
@@ -2857,13 +2648,9 @@ pub async fn embed_memory(
     let conn = open_existing_cache(&memory_db_path())
         .context("hosted embeddings require the lexical index; run `zdx memory index` first")?;
 
-    // Collect allowlisted chunks and dedupe identical inputs by content hash.
-    let source_labels: Vec<String> = profile
-        .sources
-        .iter()
-        .map(|source| source.label().to_string())
-        .collect();
-    let (chunk_hashes, input_texts) = collect_embedding_inputs(&conn, &source_labels)?;
+    // Note chunks are the only embedded source; identical inputs are deduped
+    // by content hash.
+    let (chunk_hashes, input_texts) = collect_embedding_inputs(&conn)?;
 
     let existing: HashSet<String> = {
         let mut stmt =
@@ -2888,7 +2675,6 @@ pub async fn embed_memory(
         provider: Some(profile.provider_id.clone()),
         endpoint_host: Some(profile.endpoint_host()),
         model: Some(profile.model.clone()),
-        sources: source_labels.clone(),
         chunks: chunk_hashes.len(),
         pending_inputs: pending.len(),
         cached_inputs,
@@ -2922,19 +2708,17 @@ pub async fn embed_memory(
 
     if over_budget {
         bail!(
-            "refusing hosted embedding run: conservative estimate {estimated_tokens} tokens (~${estimated_usd:.4}) exceeds configured budget (max_run_tokens={}); raise the budget or narrow [memory.embeddings] sources",
+            "refusing hosted embedding run: conservative estimate {estimated_tokens} tokens (~${estimated_usd:.4}) exceeds configured budget (max_run_tokens={}); raise max_run_tokens in [memory.embeddings]",
             profile.max_run_tokens
         );
     }
-    let api_key = profile.api_key()?;
-    let actual_tokens = run_embedding_batches(&conn, &profile, &api_key, &pending).await?;
-    let complete = finalize_embedding_run(
-        &conn,
-        &profile,
-        &chunk_hashes,
-        &source_labels,
-        actual_tokens,
-    )?;
+    let actual_tokens = if pending.is_empty() {
+        0
+    } else {
+        let api_key = profile.api_key()?;
+        run_embedding_batches(&conn, &profile, &api_key, &pending).await?
+    };
+    let complete = finalize_embedding_run(&conn, &profile, &chunk_hashes, actual_tokens)?;
 
     summary.state = if complete {
         MemoryState::Ready
@@ -2953,21 +2737,15 @@ pub async fn embed_memory(
 /// Chunk `(chunk_id, input_hash)` pairs for the embedding scope.
 type ChunkHashRows = Vec<(String, String)>;
 
-/// Loads allowlisted chunk `(chunk_id, input_hash)` pairs plus the deduped
+/// Loads note chunk `(chunk_id, input_hash)` pairs plus the deduped
 /// `input_hash -> text` map for embedding.
 fn collect_embedding_inputs(
     conn: &Connection,
-    source_labels: &[String],
 ) -> Result<(ChunkHashRows, BTreeMap<String, String>)> {
-    let placeholders = vec!["?"; source_labels.len()].join(", ");
-    let sql = format!(
-        "SELECT chunk_id, text FROM chunk WHERE source IN ({placeholders}) ORDER BY chunk_id"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(source_labels.iter()), |row| {
+    let mut stmt = conn.prepare(SOURCE_CHUNK_TEXT_SQL)?;
+    let rows = stmt.query_map([MemorySource::Note.label()], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
-
     let mut input_texts: BTreeMap<String, String> = BTreeMap::new();
     let mut chunk_hashes: Vec<(String, String)> = Vec::new();
     for row in rows {
@@ -3086,60 +2864,69 @@ fn is_transient_embed_error(err: &anyhow::Error) -> bool {
         .is_retryable()
 }
 
-/// Chunks per source, and how many have a vector for `fingerprint`.
-fn embedding_coverage(
+// Every per-call query over one source starts from `document` by its
+// `source` index and reaches chunks through `idx_chunk_docid`, so it reads only
+// that source's rows. `chunk` has no `source` index: a filter on `c.source`
+// scans every chunk, thread text included (about 184 MB on a 67k-chunk store).
+// `CROSS JOIN` keeps that join order. `query_plans_start_from_the_source_index`
+// checks the plans.
+
+/// `(chunks, chunks with a vector for ?1)` of source ?2.
+const SOURCE_VECTOR_COVERAGE_SQL: &str = "\
+SELECT COUNT(*), COALESCE(SUM(v.input_hash IS NOT NULL), 0)
+FROM document d
+CROSS JOIN chunk c ON c.docid = d.docid
+LEFT JOIN chunk_vector cv ON cv.chunk_id = c.chunk_id AND cv.profile_fingerprint = ?1
+LEFT JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
+WHERE d.source = ?2";
+
+/// Chunks of source ?2 with their vector for profile ?1.
+const SOURCE_VECTOR_HITS_SQL: &str = "\
+SELECT c.docid, d.source, d.file, d.title, c.text, c.ordinal, v.vector, d.source_mtime_ns
+FROM document d
+CROSS JOIN chunk c ON c.docid = d.docid
+CROSS JOIN chunk_vector cv ON cv.chunk_id = c.chunk_id AND cv.profile_fingerprint = ?1
+CROSS JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
+WHERE d.source = ?2";
+
+/// `(chunk_id, text)` of every chunk of source ?1.
+const SOURCE_CHUNK_TEXT_SQL: &str = "\
+SELECT c.chunk_id, c.text
+FROM document d
+CROSS JOIN chunk c ON c.docid = d.docid
+WHERE d.source = ?1
+ORDER BY c.chunk_id";
+
+/// `(chunks, chunks with a stored vector)` of one source for `fingerprint`,
+/// counted from the vectors themselves rather than a stored flag.
+fn source_vector_coverage(
     conn: &Connection,
     fingerprint: &str,
-) -> Result<BTreeMap<String, (usize, usize)>> {
-    let mut stmt = conn.prepare(
-        "SELECT c.source, COUNT(*), COALESCE(SUM(v.input_hash IS NOT NULL), 0)
-         FROM chunk c
-         LEFT JOIN chunk_vector cv ON cv.chunk_id = c.chunk_id AND cv.profile_fingerprint = ?1
-         LEFT JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
-         GROUP BY c.source",
+    source: MemorySource,
+) -> Result<(usize, usize)> {
+    let (total, covered): (i64, i64) = conn.query_row(
+        SOURCE_VECTOR_COVERAGE_SQL,
+        params![fingerprint, source.label()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let rows = stmt.query_map([fingerprint], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            (
-                usize::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
-                usize::try_from(row.get::<_, i64>(2)?).unwrap_or(0),
-            ),
-        ))
-    })?;
-    rows.collect::<rusqlite::Result<_>>().map_err(Into::into)
+    Ok((
+        usize::try_from(total).unwrap_or(0),
+        usize::try_from(covered).unwrap_or(0),
+    ))
 }
 
-/// Keeps `embedding_complete` true only while every allowlisted chunk has a
-/// vector for the stored profile. Lexical runs that change chunks clear it;
-/// with a matching profile configured it is recomputed exactly.
-fn refresh_embedding_complete(
-    conn: &Connection,
-    profile: Option<&ResolvedEmbeddingProfile>,
-    chunks_changed: bool,
-) -> Result<()> {
-    let stored = read_meta(conn, "embedding_fingerprint")?;
-    match profile.filter(|profile| stored.as_deref() == Some(profile.fingerprint.as_str())) {
-        Some(profile) => {
-            let coverage = embedding_coverage(conn, &profile.fingerprint)?;
-            let complete = profile.sources.iter().all(|source| {
-                coverage
-                    .get(source.label())
-                    .is_none_or(|(total, covered)| covered >= total)
-            });
-            write_meta(conn, "embedding_complete", if complete { "1" } else { "0" })
-        }
-        None if chunks_changed => write_meta(conn, "embedding_complete", "0"),
-        None => Ok(()),
-    }
+/// `(note chunks, note chunks with a vector for `fingerprint`)`.
+fn note_vector_coverage(conn: &Connection, fingerprint: &str) -> Result<(usize, usize)> {
+    source_vector_coverage(conn, fingerprint, MemorySource::Note)
 }
 
-/// Refreshes chunk-to-vector mappings, drops stale rows/orphan vectors, and/// records coverage state. Returns whether allowlisted coverage is complete.
+/// Links every note chunk to its vector, drops links of removed chunks and
+/// vectors no chunk uses, and records the run. Returns whether note coverage
+/// is complete.
 fn finalize_embedding_run(
     conn: &Connection,
     profile: &ResolvedEmbeddingProfile,
     chunk_hashes: &[(String, String)],
-    source_labels: &[String],
     actual_tokens: u64,
 ) -> Result<bool> {
     let tx = conn.unchecked_transaction()?;
@@ -3163,17 +2950,9 @@ fn finalize_embedding_run(
          )",
         [],
     )?;
-    let covered: i64 = tx.query_row(
-        "SELECT COUNT(*) FROM chunk_vector cv
-         JOIN embedding_vector v ON v.input_hash = cv.input_hash AND v.profile_fingerprint = ?1
-         WHERE cv.profile_fingerprint = ?1",
-        [&profile.fingerprint],
-        |row| row.get(0),
-    )?;
-    let complete = usize::try_from(covered).unwrap_or(0) >= chunk_hashes.len();
+    let (total, covered) = note_vector_coverage(&tx, &profile.fingerprint)?;
+    let complete = covered >= total;
     write_meta(&tx, "embedding_fingerprint", &profile.fingerprint)?;
-    write_meta(&tx, "embedding_complete", if complete { "1" } else { "0" })?;
-    write_meta(&tx, "embedding_sources", &source_labels.join(","))?;
     write_meta(&tx, "embedding_last_run_at", &now_rfc3339())?;
     write_meta(
         &tx,
@@ -3282,27 +3061,203 @@ mod tests {
         assert!(holds_deletions(2474, 12_369));
     }
 
-    fn embeddings_config(sources: &[&str]) -> crate::config::MemoryEmbeddingsConfig {
+    fn embeddings_config() -> crate::config::MemoryEmbeddingsConfig {
         crate::config::MemoryEmbeddingsConfig {
             provider: "openai".to_string(),
             model: "test-embed".to_string(),
-            base_url: None,
+            base_url: Some("http://127.0.0.1:9/v1".to_string()),
             dimensions: None,
-            sources: sources.iter().map(ToString::to_string).collect(),
             usd_per_million_tokens: 0.02,
             max_run_tokens: 1_000,
         }
     }
 
-    #[test]
-    fn retired_calendar_source_in_embedding_config_is_ignored() {
-        let profile = resolve_embedding_profile(&embeddings_config(&["note", "calendar"])).unwrap();
-        assert_eq!(profile.sources, vec![MemorySource::Note]);
-        assert_eq!(profile.retired_sources, vec!["calendar".to_string()]);
-        assert!(retired_sources_note(&profile).unwrap().contains("calendar"));
+    fn write_test_thread(home: &Path, thread_id: &str, text: &str) {
+        let threads = home.join("threads");
+        fs::create_dir_all(&threads).unwrap();
+        let lines = [
+            serde_json::json!({"type": "meta", "schema_version": 1, "ts": "2026-05-10T00:00:00Z"}),
+            serde_json::json!({"type": "message", "role": "user", "text": text, "ts": "2026-05-10T00:00:01Z"}),
+        ];
+        let body = lines
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(threads.join(format!("{thread_id}.jsonl")), body + "\n").unwrap();
+    }
 
-        assert!(resolve_embedding_profile(&embeddings_config(&["calendar"])).is_err());
-        assert!(resolve_embedding_profile(&embeddings_config(&["bogus"])).is_err());
+    /// Gives every chunk a vector and the stored flag, as a store embedded
+    /// when thread chunks were still embedded. Returns the thread vector count.
+    fn embed_every_chunk_as_old_store(fingerprint: &str) -> usize {
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        let chunks: Vec<(String, String)> = conn
+            .prepare("SELECT chunk_id, text FROM chunk")
+            .unwrap()
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (chunk_id, text) in &chunks {
+            let hash = sha256_hex(text.as_bytes());
+            conn.execute(
+                "INSERT OR REPLACE INTO embedding_vector(input_hash, profile_fingerprint, dims, vector, created_at)
+                 VALUES(?1, ?2, 2, ?3, 'old')",
+                params![hash, fingerprint, encode_vector(&[1.0, 0.0])],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT OR REPLACE INTO chunk_vector(chunk_id, input_hash, profile_fingerprint) VALUES(?1, ?2, ?3)",
+                params![chunk_id, hash, fingerprint],
+            )
+            .unwrap();
+        }
+        write_meta(&conn, "embedding_fingerprint", fingerprint).unwrap();
+        write_meta(&conn, "embedding_complete", "1").unwrap();
+        thread_vector_count(&conn)
+    }
+
+    fn thread_vector_count(conn: &Connection) -> usize {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunk_vector cv JOIN chunk c ON c.chunk_id = cv.chunk_id
+                 JOIN embedding_vector v ON v.input_hash = cv.input_hash
+                 WHERE c.source = 'thread'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        usize::try_from(count).unwrap()
+    }
+
+    /// A store from when threads were embedded keeps working without a
+    /// rebuild: note vectors are reused with no provider call (none is
+    /// reachable here, and no API key is set), thread vectors stay on disk
+    /// untouched, the old stored flag is dropped rather than trusted, and note
+    /// readiness ignores threads.
+    #[tokio::test]
+    async fn old_store_reuses_note_vectors_and_keeps_thread_vectors() {
+        let home = crate::test_support::temp_zdx_home();
+        let notes = home.path().join("memory").join("Notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(
+            notes.join("Puffin.md"),
+            "# Puffin\n\npuffin colony census\n",
+        )
+        .unwrap();
+        write_test_thread(home.path(), "old-thread", "puffin talk in an old thread");
+        let cfg = embeddings_config();
+        let profile = resolve_embedding_profile(&cfg).unwrap();
+        let memory_config = MemoryConfig {
+            root: None,
+            embeddings: Some(cfg),
+        };
+        index_memory(&memory_config, NativeMemoryIndexOptions::default()).unwrap();
+        let thread_vectors = embed_every_chunk_as_old_store(&profile.fingerprint);
+        assert!(thread_vectors > 0);
+
+        let summary = embed_memory(&memory_config, false).await.unwrap();
+        assert_eq!(summary.pending_inputs, 0);
+        assert_eq!(summary.state, MemoryState::Ready);
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        assert_eq!(thread_vector_count(&conn), thread_vectors);
+        drop(conn);
+
+        // A thread change does not touch note readiness, and the next index
+        // run drops the old flag.
+        write_test_thread(home.path(), "old-thread", "puffin talk, now changed");
+        index_memory(&memory_config, NativeMemoryIndexOptions::default()).unwrap();
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        assert_eq!(read_meta(&conn, "embedding_complete").unwrap(), None);
+        drop(conn);
+        let status = memory_status(&memory_config).unwrap();
+        assert_eq!(status.embeddings.state, MemoryState::Ready);
+        assert_eq!(
+            status.embeddings.detail.as_deref(),
+            Some("openai:test-embed coverage: note 1/1 chunks")
+        );
+        let thread = status
+            .sources
+            .iter()
+            .find(|s| s.source == "thread")
+            .unwrap();
+        assert_eq!(thread.embedded_chunks, None);
+    }
+
+    /// Per-call queries read only the asked source's rows: they start from
+    /// `document` by its source index and reach chunks by `docid`. A scan of
+    /// `chunk` would read every thread chunk's text.
+    #[test]
+    fn query_plans_start_from_the_source_index() {
+        let _home = crate::test_support::temp_zdx_home();
+        let conn = open_cache(&memory_db_path()).unwrap();
+        ensure_schema(&conn).unwrap();
+        for (sql, args) in [
+            (SOURCE_VECTOR_COVERAGE_SQL, &["fp", "note"][..]),
+            (SOURCE_VECTOR_HITS_SQL, &["fp", "note"][..]),
+            (SOURCE_CHUNK_TEXT_SQL, &["note"][..]),
+        ] {
+            let plan: Vec<String> = conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(args), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan[0].starts_with("SEARCH d USING INDEX idx_document_source"),
+                "{plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|step| step.starts_with("SEARCH c USING INDEX idx_chunk_docid")),
+                "{plan:?}"
+            );
+            assert!(
+                !plan.iter().any(|step| step.starts_with("SCAN")),
+                "{plan:?}"
+            );
+        }
+    }
+
+    /// Readiness is counted from stored vectors: an old `embedding_complete`
+    /// flag cannot make vector search run while a note chunk has no vector.
+    #[tokio::test]
+    async fn stale_complete_flag_does_not_make_vector_search_ready() {
+        let home = crate::test_support::temp_zdx_home();
+        let notes = home.path().join("memory").join("Notes");
+        fs::create_dir_all(&notes).unwrap();
+        fs::write(notes.join("Tern.md"), "# Tern\n\ntern colony\n").unwrap();
+        let cfg = embeddings_config();
+        let profile = resolve_embedding_profile(&cfg).unwrap();
+        let memory_config = MemoryConfig {
+            root: None,
+            embeddings: Some(cfg),
+        };
+        index_memory(&memory_config, NativeMemoryIndexOptions::default()).unwrap();
+        let conn = open_existing_cache(&memory_db_path()).unwrap();
+        write_meta(&conn, "embedding_fingerprint", &profile.fingerprint).unwrap();
+        write_meta(&conn, "embedding_complete", "1").unwrap();
+        drop(conn);
+
+        let error = search_memory_with_config(
+            &memory_config,
+            &NativeMemorySearchOptions {
+                query: "tern".to_string(),
+                limit: 5,
+                strategy: MemorySearchStrategy::Vector,
+                source: MemorySource::Note,
+                exclude_thread_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("0 of 1 have vectors"),
+            "{error:#}"
+        );
     }
 
     /// A store written before `calendar` was removed keeps working: its rows
@@ -3354,10 +3309,8 @@ mod tests {
             search_memory(&NativeMemorySearchOptions {
                 query: query.to_string(),
                 limit: 10,
-                strategy: None,
-                source: None,
-                intent: None,
-                candidate_limit: None,
+                strategy: MemorySearchStrategy::Keyword,
+                source: MemorySource::Note,
                 exclude_thread_id: None,
             })
             .unwrap()

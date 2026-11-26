@@ -25,10 +25,8 @@ pub struct IndexCommandOptions {
 pub struct SearchCommandOptions {
     pub query: String,
     pub limit: usize,
-    pub strategy: Option<String>,
-    pub source: Option<String>,
-    pub intent: Option<String>,
-    pub candidate_limit: Option<usize>,
+    pub strategy: String,
+    pub source: String,
     pub json: bool,
 }
 
@@ -311,22 +309,8 @@ pub async fn search(options: &SearchCommandOptions, config: &config::Config) -> 
         &NativeMemorySearchOptions {
             query,
             limit: options.limit.max(1),
-            strategy: options
-                .strategy
-                .as_deref()
-                .map(parse_search_strategy)
-                .transpose()?,
-            source: options
-                .source
-                .as_deref()
-                .map(parse_search_source)
-                .transpose()?,
-            intent: options
-                .intent
-                .as_ref()
-                .map(|intent| intent.trim().to_string())
-                .filter(|intent| !intent.is_empty()),
-            candidate_limit: options.candidate_limit.map(|limit| limit.max(1)),
+            strategy: parse_search_strategy(&options.strategy)?,
+            source: parse_search_source(&options.source)?,
             exclude_thread_id: None,
         },
     )
@@ -374,7 +358,6 @@ fn parse_search_strategy(value: &str) -> Result<MemorySearchStrategy> {
     match value {
         "keyword" => Ok(MemorySearchStrategy::Keyword),
         "vector" => Ok(MemorySearchStrategy::Vector),
-        "hybrid" => Ok(MemorySearchStrategy::Hybrid),
         _ => anyhow::bail!("invalid memory search strategy '{value}'"),
     }
 }

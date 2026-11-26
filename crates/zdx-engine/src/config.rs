@@ -748,20 +748,21 @@ pub struct MemoryConfig {
     #[serde(default, deserialize_with = "deserialize_memory_root")]
     pub root: Option<String>,
 
-    /// Opt-in hosted embedding profile for native memory vector/hybrid search.
+    /// Opt-in hosted embedding profile for native memory vector search over
+    /// notes.
     ///
     /// Absent means embeddings are not configured: `zdx memory index --embed`
-    /// refuses to upload anything and vector/hybrid search fails clearly.
+    /// refuses to upload anything and vector search fails clearly.
     #[serde(default)]
     pub embeddings: Option<MemoryEmbeddingsConfig>,
 }
 
-/// Explicit hosted-embedding profile.
+/// Explicit hosted-embedding profile for notes.
 ///
-/// Every field that controls what gets uploaded, where, and at what cost is
-/// required: configuring this section is the user's approval to send the
-/// allowlisted memory sources (and, at query time, vector/hybrid query text)
-/// to the configured provider. Chat-provider API keys alone never imply that
+/// Every field that controls where note text goes and at what cost is
+/// required: configuring this section is the user's approval to send note
+/// chunks (and, at query time, vector query text) to the configured provider.
+/// Thread content is never embedded. Chat-provider API keys alone never imply that
 /// consent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -779,10 +780,6 @@ pub struct MemoryEmbeddingsConfig {
     /// support shortened vectors).
     #[serde(default)]
     pub dimensions: Option<u32>,
-    /// Source allowlist: which memory sources may be uploaded for corpus
-    /// embedding. Valid values: `thread`, `note`. Must be non-empty. The
-    /// retired `calendar` value is accepted and ignored.
-    pub sources: Vec<String>,
     /// Pricing used for cost estimates, in USD per million input tokens.
     /// This config value is the pricing source of record for cost reporting.
     pub usd_per_million_tokens: f64,

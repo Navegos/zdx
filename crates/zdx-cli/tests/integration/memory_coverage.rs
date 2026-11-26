@@ -269,7 +269,7 @@ fn test_dry_run_reports_coverage_without_creating_the_index() {
 }
 
 #[test]
-fn test_retired_calendar_folder_and_config_value_are_ignored() {
+fn test_retired_calendar_folder_is_ignored() {
     let home = TempDir::new().unwrap();
     write_note(&home, "Alpha.md", "# Alpha\n\nbittern note\n");
     let calendar = home.path().join("memory").join("Calendar");
@@ -279,18 +279,6 @@ fn test_retired_calendar_folder_and_config_value_are_ignored() {
         "# 20260801\n\nbittern daily log\n",
     )
     .unwrap();
-    fs::write(
-        home.path().join("config.toml"),
-        r#"[memory.embeddings]
-provider = "openai"
-model = "test-embed"
-sources = ["thread", "note", "calendar"]
-usd_per_million_tokens = 0.02
-max_run_tokens = 1000000
-"#,
-    )
-    .unwrap();
-
     let run = index_json(&home, &[]);
     let names: Vec<&str> = run["sources"]
         .as_array()
@@ -299,25 +287,9 @@ max_run_tokens = 1000000
         .map(|source| source["source"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["thread", "note"]);
-    assert!(
-        run["warnings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|w| w.as_str().unwrap().contains("retired sources (calendar)"))
-    );
     let hits = hit_paths(&search_json(&home, "bittern"));
     assert_eq!(hits.len(), 1);
     assert!(hits[0].ends_with("Notes/Alpha.md"));
-
-    let status = status_json(&home);
-    assert_ne!(status["embeddings"]["state"], "error");
-    assert!(
-        status["embeddings"]["detail"]
-            .as_str()
-            .unwrap()
-            .contains("retired sources (calendar)")
-    );
 
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", home.path())
@@ -360,7 +332,6 @@ fn write_embeddings_config(home: &TempDir, base_url: &str) {
 provider = "openai"
 model = "test-embed"
 base_url = "{base_url}"
-sources = ["note"]
 usd_per_million_tokens = 0.02
 max_run_tokens = 1000000
 "#
@@ -415,7 +386,9 @@ async fn test_lexical_change_clears_complete_coverage_and_rename_reuses_vectors(
         .args(["memory", "search", "gannet", "--strategy", "vector"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("complete embedding coverage"));
+        .stderr(predicate::str::contains("1 of 2 have vectors"))
+        .stderr(predicate::str::contains("zdx memory index --embed"))
+        .stderr(predicate::str::contains("keyword search"));
 }
 
 #[tokio::test]

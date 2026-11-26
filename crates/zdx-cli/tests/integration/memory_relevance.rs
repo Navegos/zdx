@@ -191,7 +191,7 @@ fn judged_queries() -> &'static [(
         (
             "long-thread",
             "quantum-flamingo deployment key",
-            None,
+            Some("thread"),
             "long-thread.md",
             1,
         ),
