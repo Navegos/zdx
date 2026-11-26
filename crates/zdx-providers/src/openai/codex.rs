@@ -16,7 +16,7 @@ const RESPONSES_PATH: &str = "/codex/responses";
 const HEADER_ACCOUNT_ID: &str = "chatgpt-account-id";
 const HEADER_ORIGINATOR: &str = "originator";
 const HEADER_USER_AGENT: &str = "user-agent";
-const HEADER_SESSION_ID: &str = "session_id";
+const HEADER_SESSION_ID: &str = "session-id";
 
 const ORIGINATOR_VALUE: &str = "zdx";
 const USER_AGENT_VALUE: &str = concat!("zdx/", env!("CARGO_PKG_VERSION"));
@@ -255,10 +255,49 @@ mod tests {
     use zdx_types::TextVerbosity;
 
     use super::{
-        OpenAICodexConfig, codex_responses_config, codex_system_prompt, supports_reasoning_summary,
+        OpenAICodexConfig, build_headers, codex_responses_config, codex_system_prompt,
+        supports_reasoning_summary,
     };
     use crate::ChatMessage;
     use crate::openai::responses::build_request_body;
+
+    /// Matches the official Codex CLI, which sends only the hyphenated
+    /// `session-id` header; its client derives `ChatGPT` cache affinity from it.
+    #[test]
+    fn codex_headers_send_the_thread_as_session_id_header() {
+        let headers = build_headers("account-a", "token-a", Some("thread-a")).unwrap();
+
+        assert_eq!(headers["session-id"], "thread-a");
+        assert!(headers.get("session_id").is_none());
+
+        let without = build_headers("account-a", "token-a", None).unwrap();
+        assert!(without.get("session-id").is_none());
+    }
+
+    /// The header and the body's `prompt_cache_key` carry the same thread id.
+    #[test]
+    fn codex_session_header_and_prompt_cache_key_match() {
+        let config = OpenAICodexConfig::new(
+            "gpt-6.2-sol".to_string(),
+            None,
+            None,
+            Some("thread-a".to_string()),
+            None,
+            None,
+        );
+        let headers =
+            build_headers("account-a", "token-a", config.prompt_cache_key.as_deref()).unwrap();
+        let body = build_request_body(
+            &codex_responses_config(&config),
+            &[ChatMessage::user("hello")],
+            &[],
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(headers["session-id"], "thread-a");
+        assert_eq!(body.prompt_cache_key.as_deref(), Some("thread-a"));
+    }
 
     #[test]
     fn spark_model_disables_reasoning_summary() {
