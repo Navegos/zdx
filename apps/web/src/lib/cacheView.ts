@@ -3,6 +3,7 @@ import type {
   CacheData,
   CacheFlag,
   CacheReporting,
+  InputTransformations,
   ModelCacheSummary,
   ReadUnknown,
   ThreadTrajectoryReport,
@@ -102,6 +103,31 @@ export const CAUSE_TEXT: Record<CacheCause, string> = {
   ttl_unknown: "The cache may have expired: its TTL or its age is not known.",
   unknown: "No recorded signal explains it.",
 };
+
+const REMOVAL_REASONS: [keyof NonNullable<InputTransformations["removed_reasoning"]>, string][] = [
+  ["turn_boundary", "turn boundary"],
+  ["prefix_mismatch", "prefix mismatch"],
+  ["model_mismatch", "model mismatch"],
+  ["end_user_mismatch", "end-user mismatch"],
+  ["organization_mismatch", "organization mismatch"],
+  ["other", "other reason"],
+];
+
+/**
+ * The provider's report of inputs it withheld from the model, as recorded:
+ * `undefined` when the response carried no report (say nothing), one line
+ * otherwise. Counts by reason only; it says nothing about the cache.
+ */
+export function withheldInputsText(report: InputTransformations | undefined): string | undefined {
+  if (!report) return undefined;
+  const removed = report.removed_reasoning ?? {};
+  const parts = REMOVAL_REASONS.filter(([key]) => (removed[key] ?? 0) > 0).map(
+    ([key, label]) => `${removed[key]} ${label}`,
+  );
+  let text = parts.length > 0 ? `Provider withheld reasoning: ${parts.join(", ")}` : "Provider withheld no reasoning";
+  if ((report.unrecognized ?? 0) > 0) text += ` · ${report.unrecognized} unrecognized input change(s)`;
+  return text;
+}
 
 export const REPORTING_TEXT: Record<CacheReporting, string> = {
   reads_and_writes: "reports reads and writes",

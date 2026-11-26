@@ -814,6 +814,7 @@ mod tests {
             prefix_key: r.prefix_key.map(str::to_string),
             cache_ttl_secs: None,
             cache_read_reported: None,
+            input_transformations: None,
             ts: at(r.start_s + r.duration_s),
         }
     }
@@ -1350,6 +1351,7 @@ mod tests {
                 prefix_key: None,
                 cache_ttl_secs: None,
                 cache_read_reported: None,
+                input_transformations: None,
                 ts: "2025-01-01T10:00:01Z".to_string(),
             },
             ThreadEvent::Usage {
@@ -1366,6 +1368,7 @@ mod tests {
                 prefix_key: None,
                 cache_ttl_secs: None,
                 cache_read_reported: None,
+                input_transformations: None,
                 ts: "2025-01-01T10:00:02Z".to_string(),
             },
         ];

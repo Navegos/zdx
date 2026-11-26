@@ -22,7 +22,8 @@ pub use messages::{
     estimated_input_tokens, strip_voice_transcript, wrap_voice_transcript,
 };
 pub use providers::{
-    ProviderError, ProviderErrorKind, ProviderResult, ProviderStream, StreamEvent, Usage,
+    InputTransformations, ProviderError, ProviderErrorKind, ProviderResult, ProviderStream,
+    ReasoningRemovals, StreamEvent, Usage,
 };
 pub use tool_view::{ToolView, ViewLimits, tool_output_view, tool_view};
 pub use tools::{

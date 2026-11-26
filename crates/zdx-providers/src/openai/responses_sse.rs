@@ -6,6 +6,7 @@ use std::pin::Pin;
 use eventsource_stream::{EventStream, Eventsource};
 use futures_util::Stream;
 use serde_json::Value;
+use zdx_types::InputTransformations;
 
 use crate::{
     ContentBlockType, ProviderError, ProviderErrorKind, ProviderResult, StreamEvent, Usage,
@@ -269,6 +270,32 @@ fn usage_from_response(response: &Value) -> Usage {
     }
 }
 
+/// Counts the response's `input_transformations` (reasoning inputs the
+/// provider withheld from the model). `None` when the response carries no
+/// such array. Only the documented `type`, `action`, and `reason` values are
+/// read; item ids and anything else in an entry are never kept.
+fn input_transformations_from_response(response: &Value) -> Option<InputTransformations> {
+    let entries = response.get("input_transformations")?.as_array()?;
+    let mut counts = InputTransformations::default();
+    for entry in entries {
+        if entry.get_str("type") != "reasoning" || entry.get_str("action") != "removed" {
+            counts.unrecognized = counts.unrecognized.saturating_add(1);
+            continue;
+        }
+        let removed = &mut counts.removed_reasoning;
+        let slot = match entry.get_str("reason") {
+            "turn_boundary" => &mut removed.turn_boundary,
+            "prefix_mismatch" => &mut removed.prefix_mismatch,
+            "model_mismatch" => &mut removed.model_mismatch,
+            "end_user_mismatch" => &mut removed.end_user_mismatch,
+            "organization_mismatch" => &mut removed.organization_mismatch,
+            _ => &mut removed.other,
+        };
+        *slot = slot.saturating_add(1);
+    }
+    Some(counts)
+}
+
 /// Maps `OpenAI` Responses JSON events to `StreamEvent`s.
 pub struct ResponsesEventMapper {
     model: String,
@@ -361,12 +388,22 @@ impl ResponsesEventMapper {
         self.terminal_outcome
     }
 
-    /// Queues `MessageStart` then `MessageDelta` and returns `MessageCompleted`.
+    /// Queues `MessageStart` then `MessageDelta` and returns `MessageCompleted`,
+    /// preceded by `InputTransformations` when the response reports them.
     /// `push_json` appends the returned event after anything queued here, so
     /// the returned event must be the last one. The engine dedupes the shared
     /// usage only when `MessageStart` arrives first; the reverse order counts
     /// it twice.
-    fn queue_terminal_events(&mut self, usage: Usage, stop_reason: &str) -> StreamEvent {
+    fn queue_terminal_events(
+        &mut self,
+        response: &Value,
+        usage: Usage,
+        stop_reason: &str,
+    ) -> StreamEvent {
+        if let Some(transformations) = input_transformations_from_response(response) {
+            self.pending
+                .push_back(StreamEvent::InputTransformations(transformations));
+        }
         self.pending.push_back(StreamEvent::MessageStart {
             model: self.model.clone(),
             usage: usage.clone(),
@@ -739,7 +776,7 @@ impl ResponsesEventMapper {
                     }
                 };
 
-                Ok(self.queue_terminal_events(usage, stop_reason))
+                Ok(self.queue_terminal_events(response, usage, stop_reason))
             }
             "response.incomplete" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
@@ -752,7 +789,7 @@ impl ResponsesEventMapper {
                     .filter(|reason| !reason.is_empty())
                     .unwrap_or("incomplete");
 
-                Ok(self.queue_terminal_events(usage, stop_reason))
+                Ok(self.queue_terminal_events(response, usage, stop_reason))
             }
             "response.failed" => {
                 let response = value.get("response").unwrap_or(&Value::Null);
@@ -1043,6 +1080,134 @@ mod tests {
         };
         assert_eq!(events, terminal_events(&usage, "max_tokens"));
         assert_eq!(mapper.terminal_outcome(), Some(TerminalOutcome::Incomplete));
+    }
+
+    fn transformation_events(events: &[StreamEvent]) -> Vec<InputTransformations> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::InputTransformations(report) => Some(*report),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The report is kept as given: absent stays absent, `[]` is a report
+    /// of no entries, and entries are counted by their documented reason.
+    #[test]
+    fn input_transformations_keep_absent_empty_and_counted_apart() {
+        let terminal = |extra: Value| {
+            let mut response = json!({ "status": "completed", "usage": {} });
+            response
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().cloned().unwrap_or_default());
+            json!({ "type": "response.completed", "response": response })
+        };
+
+        let absent = push_and_drain(&mut mapper(), &terminal(json!({})));
+        assert!(transformation_events(&absent).is_empty());
+        let null = push_and_drain(
+            &mut mapper(),
+            &terminal(json!({ "input_transformations": null })),
+        );
+        assert!(transformation_events(&null).is_empty());
+
+        let empty = push_and_drain(
+            &mut mapper(),
+            &terminal(json!({ "input_transformations": [] })),
+        );
+        assert_eq!(
+            transformation_events(&empty),
+            vec![InputTransformations::default()]
+        );
+        assert!(matches!(empty[0], StreamEvent::InputTransformations(_)));
+        assert!(matches!(empty[1], StreamEvent::MessageStart { .. }));
+
+        let reported = push_and_drain(
+            &mut mapper(),
+            &terminal(json!({ "input_transformations": [
+                { "id": "rs_a", "type": "reasoning", "action": "removed", "reason": "prefix_mismatch" },
+                { "id": "rs_b", "type": "reasoning", "action": "removed", "reason": "prefix_mismatch" },
+                { "id": "rs_c", "type": "reasoning", "action": "removed", "reason": "turn_boundary" },
+                { "id": "rs_d", "type": "reasoning", "action": "removed", "reason": "model_mismatch" },
+                { "id": "rs_e", "type": "reasoning", "action": "removed", "reason": "end_user_mismatch" },
+                { "id": "rs_f", "type": "reasoning", "action": "removed", "reason": "organization_mismatch" },
+                { "id": "rs_g", "type": "reasoning", "action": "removed", "reason": "future_reason" },
+                { "id": "rs_h", "type": "reasoning", "action": "removed" },
+                { "id": "msg_i", "type": "message", "action": "removed", "reason": "prefix_mismatch" },
+                { "id": "rs_j", "type": "reasoning", "action": "rewritten", "reason": "prefix_mismatch" },
+                "not an object"
+            ] })),
+        );
+        let expected = InputTransformations {
+            removed_reasoning: zdx_types::ReasoningRemovals {
+                turn_boundary: 1,
+                prefix_mismatch: 2,
+                model_mismatch: 1,
+                end_user_mismatch: 1,
+                organization_mismatch: 1,
+                other: 2,
+            },
+            unrecognized: 3,
+        };
+        assert_eq!(transformation_events(&reported), vec![expected]);
+        assert_eq!(expected.total(), 11);
+    }
+
+    #[test]
+    fn incomplete_responses_also_carry_input_transformations() {
+        let events = push_and_drain(
+            &mut mapper(),
+            &json!({
+                "type": "response.incomplete",
+                "response": {
+                    "status": "incomplete",
+                    "incomplete_details": { "reason": "max_output_tokens" },
+                    "input_transformations": [
+                        { "id": "rs_a", "type": "reasoning", "action": "removed", "reason": "turn_boundary" }
+                    ]
+                }
+            }),
+        );
+        let report = transformation_events(&events);
+        assert_eq!(report.len(), 1);
+        assert_eq!(report[0].removed_reasoning.turn_boundary, 1);
+    }
+
+    /// Only counts leave the parser: no item id, unknown reason text, or
+    /// other entry field reaches the stored value.
+    #[test]
+    fn input_transformations_keep_no_ids_or_free_text() {
+        let events = push_and_drain(
+            &mut mapper(),
+            &json!({
+                "type": "response.completed",
+                "response": {
+                    "status": "completed",
+                    "input_transformations": [
+                        {
+                            "id": "rs_secret_id_1",
+                            "type": "reasoning",
+                            "action": "removed",
+                            "reason": "secret_reason_text",
+                            "summary": "secret reasoning summary",
+                            "encrypted_content": "secret_encrypted_blob"
+                        },
+                        { "id": "secret_other_id", "type": "secret_type_text", "action": "secret_action_text" }
+                    ]
+                }
+            }),
+        );
+        let report = transformation_events(&events);
+        let stored = serde_json::to_string(&report[0]).unwrap();
+        assert_eq!(
+            stored,
+            r#"{"removed_reasoning":{"other":1},"unrecognized":1}"#
+        );
+        for secret in ["secret", "rs_", "summary", "encrypted"] {
+            assert!(!stored.contains(secret), "{secret} leaked into {stored}");
+        }
     }
 
     #[test]

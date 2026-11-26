@@ -2459,6 +2459,11 @@ struct StreamState {
     /// Explicit prompt-cache TTL this attempt's request asked for
     /// (`RunTurnSetup::cache_ttl_secs`), attached to emitted `UsageUpdate`s.
     cache_ttl_secs: Option<u64>,
+    /// The provider's latest report of input items it withheld from the
+    /// model for this attempt's request. A later report replaces an earlier
+    /// one, so repeated snapshots are not counted twice. Taken by the next
+    /// emitted `UsageUpdate`.
+    input_transformations: Option<zdx_types::InputTransformations>,
 }
 
 /// Why the output-loop guard stopped a turn.
@@ -2531,6 +2536,7 @@ impl StreamState {
             output_loop: None,
             prefix_key: None,
             cache_ttl_secs: None,
+            input_transformations: None,
         }
     }
 
@@ -2672,6 +2678,7 @@ impl StreamState {
             prefix_key: self.prefix_key.clone(),
             cache_ttl_secs: self.cache_ttl_secs,
             cache_read_reported: usage.cache_read_reported,
+            input_transformations: self.input_transformations.take(),
         });
     }
 }
@@ -3060,6 +3067,10 @@ fn handle_stream_event(
             // `MessageStart` only emits a usage tick: metadata-only, buffered
             // until the first visible event commits the attempt.
             buffer_message_start_usage(state, &usage);
+        }
+        StreamEvent::InputTransformations(transformations) => {
+            // Metadata-only, like usage: rides the next usage flush.
+            state.input_transformations = Some(transformations);
         }
         StreamEvent::ReasoningCompleted {
             index,
@@ -4691,6 +4702,71 @@ mod tests {
             .collect();
         assert_eq!(usage_updates, vec![(120, 15, 8, 1)]);
         assert!(state.pending_usage.is_empty());
+    }
+
+    /// The provider's report rides the request's usage event once: a later
+    /// snapshot replaces an earlier one instead of adding to it, and a
+    /// request without a report carries none.
+    #[test]
+    fn usage_update_carries_the_latest_input_transformation_report() {
+        fn reports(events: Vec<StreamEvent>) -> Vec<Option<zdx_types::InputTransformations>> {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+            let mut state = StreamState::new("model-a".to_string());
+            for event in events {
+                handle_stream_event(event, &sender, &mut state).unwrap();
+            }
+            state.flush_final_usage(&sender);
+            state.flush_pending_usage(&sender);
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match &*event {
+                    AgentEvent::UsageUpdate {
+                        input_transformations,
+                        ..
+                    } => Some(*input_transformations),
+                    _ => None,
+                })
+                .collect()
+        }
+        let usage = crate::providers::Usage {
+            input_tokens: 100,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        let start = StreamEvent::MessageStart {
+            model: "model-a".to_string(),
+            usage: usage.clone(),
+        };
+        let delta = StreamEvent::MessageDelta {
+            stop_reason: Some("stop".to_string()),
+            usage: Some(usage.into()),
+        };
+        let removed = |prefix_mismatch| zdx_types::InputTransformations {
+            removed_reasoning: zdx_types::ReasoningRemovals {
+                prefix_mismatch,
+                ..Default::default()
+            },
+            unrecognized: 0,
+        };
+
+        assert_eq!(reports(vec![start.clone(), delta.clone()]), vec![None]);
+        assert_eq!(
+            reports(vec![
+                StreamEvent::InputTransformations(zdx_types::InputTransformations::default()),
+                start.clone(),
+                delta.clone(),
+            ]),
+            vec![Some(zdx_types::InputTransformations::default())]
+        );
+        assert_eq!(
+            reports(vec![
+                StreamEvent::InputTransformations(removed(2)),
+                StreamEvent::InputTransformations(removed(3)),
+                start,
+                delta,
+            ]),
+            vec![Some(removed(3))]
+        );
     }
 
     #[test]

@@ -405,6 +405,11 @@ impl UsageDelta {
 pub enum StreamEvent {
     /// Message started, contains model info and initial usage
     MessageStart { model: String, usage: Usage },
+    /// Input items the provider reports it withheld from the model for this
+    /// request (`OpenAI` Responses `input_transformations` on the terminal
+    /// response). Sent only when the response carries the field; an empty
+    /// value means it reported none. A later event replaces an earlier one.
+    InputTransformations(InputTransformations),
     /// A content block has started (text, `tool_use`, reasoning)
     ContentBlockStart {
         index: usize,
@@ -478,6 +483,76 @@ pub enum StreamEvent {
 
 /// Boxed stream of provider events.
 pub type ProviderStream = BoxStream<'static, ProviderResult<StreamEvent>>;
+
+/// Counts of the input items a provider reported withholding from the model
+/// for one request (`OpenAI` Responses `input_transformations`). Counts only:
+/// item ids and any other text in the report are never kept. The default
+/// value is a report with no entries.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputTransformations {
+    /// Reasoning items removed from the model's input, by reason.
+    #[serde(default, skip_serializing_if = "ReasoningRemovals::is_empty")]
+    pub removed_reasoning: ReasoningRemovals,
+    /// Entries whose type or action ZDX does not recognize.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unrecognized: u32,
+}
+
+impl InputTransformations {
+    /// Number of reported entries.
+    #[must_use]
+    pub fn total(&self) -> u32 {
+        self.removed_reasoning
+            .total()
+            .saturating_add(self.unrecognized)
+    }
+}
+
+/// Removed reasoning items per documented `reason`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReasoningRemovals {
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub turn_boundary: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub prefix_mismatch: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub model_mismatch: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub end_user_mismatch: u32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub organization_mismatch: u32,
+    /// A reason ZDX does not recognize.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub other: u32,
+}
+
+impl ReasoningRemovals {
+    /// Number of removed reasoning items.
+    #[must_use]
+    pub fn total(&self) -> u32 {
+        [
+            self.turn_boundary,
+            self.prefix_mismatch,
+            self.model_mismatch,
+            self.end_user_mismatch,
+            self.organization_mismatch,
+            self.other,
+        ]
+        .into_iter()
+        .fold(0, u32::saturating_add)
+    }
+
+    /// Whether no reasoning item was removed.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.total() == 0
+    }
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's `skip_serializing_if` passes a reference
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
 
 #[cfg(test)]
 mod tests {

@@ -9,6 +9,7 @@ import {
   READ_UNKNOWN_TEXT,
   tokens,
   usd,
+  withheldInputsText,
   worstFlag,
 } from "./src/lib/cacheView.ts";
 
@@ -125,4 +126,13 @@ test("hit state tells an unreported route from an empty prompt", () => {
   expect(hitState({ data: "not_reported" })).toBe("unreported");
   expect(hitState({ data: "reported" })).toBe("empty");
   expect(hitState({ data: "observed", hit_ratio: 0 })).toBe("known");
+});
+
+test("withheld inputs keep an absent report apart from an empty one", () => {
+  expect(withheldInputsText(undefined)).toBeUndefined();
+  expect(withheldInputsText({})).toBe("Provider withheld no reasoning");
+  expect(withheldInputsText({ removed_reasoning: { prefix_mismatch: 2, turn_boundary: 3 }, unrecognized: 1 })).toBe(
+    "Provider withheld reasoning: 3 turn boundary, 2 prefix mismatch · 1 unrecognized input change(s)",
+  );
+  expect(withheldInputsText({ unrecognized: 2 })).toBe("Provider withheld no reasoning · 2 unrecognized input change(s)");
 });

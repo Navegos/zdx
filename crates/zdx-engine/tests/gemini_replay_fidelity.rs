@@ -115,6 +115,7 @@ fn apply_stream_event(turn: &mut AssistantTurnBuilder, event: StreamEvent) {
         | StreamEvent::Ping
         | StreamEvent::Ignored { .. }
         | StreamEvent::ReasoningCompleted { .. }
+        | StreamEvent::InputTransformations(_)
         | StreamEvent::Error { .. } => {}
     }
 }

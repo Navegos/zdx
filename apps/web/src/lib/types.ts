@@ -428,6 +428,24 @@ export interface RequestCache {
   causes: CacheCause[];
 }
 
+/** Removed reasoning items per documented reason; zero counts are omitted. */
+export interface ReasoningRemovals {
+  turn_boundary?: number;
+  prefix_mismatch?: number;
+  model_mismatch?: number;
+  end_user_mismatch?: number;
+  organization_mismatch?: number;
+  /** A reason ZDX does not recognize. */
+  other?: number;
+}
+
+/** Counts of the input items the provider reported withholding from the model. `{}`: none. */
+export interface InputTransformations {
+  removed_reasoning?: ReasoningRemovals;
+  /** Entries whose type or action ZDX does not recognize. */
+  unrecognized?: number;
+}
+
 export interface RequestCost {
   /** List price. */
   usd: number;
@@ -508,6 +526,8 @@ export interface TrajectorySpan {
   cache?: RequestCache;
   /** Model spans with a known price only. */
   cost?: RequestCost;
+  /** Model spans only; absent when the response carried no report. */
+  input_transformations?: InputTransformations;
 }
 
 export interface TrajectoryBottleneck {

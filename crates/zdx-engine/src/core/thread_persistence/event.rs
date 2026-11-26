@@ -264,6 +264,11 @@ pub enum ThreadEvent {
         /// transcripts, where a Gemini-wire 0 stays ambiguous.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_read_reported: Option<bool>,
+        /// Counts of the input items the provider reported withholding from
+        /// the model for this request (`{}`: it reported none). `None` when
+        /// the response carried no report and on older transcripts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_transformations: Option<zdx_types::InputTransformations>,
         ts: String,
     },
 
@@ -515,6 +520,7 @@ impl ThreadEvent {
             prefix_key: None,
             cache_ttl_secs: None,
             cache_read_reported: None,
+            input_transformations: None,
             ts: chrono_timestamp(),
         }
     }
@@ -550,6 +556,24 @@ impl ThreadEvent {
         } = &mut self
         {
             *cache_read_reported = reported;
+        }
+        self
+    }
+
+    /// Sets the input-transformation report of a usage event (see
+    /// [`ThreadEvent::Usage`]'s `input_transformations`). Other events are
+    /// unchanged.
+    #[must_use]
+    pub fn with_input_transformations(
+        mut self,
+        report: Option<zdx_types::InputTransformations>,
+    ) -> Self {
+        if let Self::Usage {
+            input_transformations,
+            ..
+        } = &mut self
+        {
+            *input_transformations = report;
         }
         self
     }

@@ -73,6 +73,10 @@ pub(crate) struct UsagePersistor {
     /// Whether the provider reported the buffered `pending` usage's cache
     /// read, kept with it like `pending_prefix_key`.
     pending_cache_read_reported: Option<bool>,
+    /// Input-transformation report of the buffered `pending` usage's
+    /// request, kept with it like `pending_prefix_key`. A later report for
+    /// the same request replaces it.
+    pending_input_transformations: Option<zdx_types::InputTransformations>,
     /// Index into `messages` already flushed to disk for this run.
     /// Combined with the run-entry `prior_message_count` cursor (carried on
     /// every `TurnCheckpoint`/`TurnFinished`), this makes flushes idempotent
@@ -109,6 +113,7 @@ impl UsagePersistor {
                 prefix_key,
                 cache_ttl_secs,
                 cache_read_reported,
+                input_transformations,
             } => {
                 self.current_model = (!model.is_empty()).then(|| model.clone());
                 self.current_provider = (!provider.is_empty()).then(|| provider.clone());
@@ -127,11 +132,15 @@ impl UsagePersistor {
                     self.pending_prefix_key.clone_from(prefix_key);
                     self.pending_cache_ttl_secs = *cache_ttl_secs;
                     self.pending_cache_read_reported = *cache_read_reported;
+                    self.pending_input_transformations = *input_transformations;
                 } else if self.pending.is_some() {
                     self.pending_cache_read_reported = merge_cache_read_reported(
                         self.pending_cache_read_reported,
                         *cache_read_reported,
                     );
+                    if input_transformations.is_some() {
+                        self.pending_input_transformations = *input_transformations;
+                    }
                 }
 
                 if *output_tokens > 0 {
@@ -143,6 +152,7 @@ impl UsagePersistor {
                             .or_else(|| prefix_key.clone());
                         let ttl = self.pending_cache_ttl_secs.take().or(*cache_ttl_secs);
                         let reported = self.pending_cache_read_reported.take();
+                        let transformations = self.pending_input_transformations.take();
                         events.push(
                             self.usage_event(
                                 usage,
@@ -153,7 +163,8 @@ impl UsagePersistor {
                             )
                             .with_prefix_key(key)
                             .with_cache_ttl_secs(ttl)
-                            .with_cache_read_reported(reported),
+                            .with_cache_read_reported(reported)
+                            .with_input_transformations(transformations),
                         );
                     } else {
                         events.push(
@@ -166,7 +177,8 @@ impl UsagePersistor {
                             )
                             .with_prefix_key(prefix_key.clone())
                             .with_cache_ttl_secs(*cache_ttl_secs)
-                            .with_cache_read_reported(*cache_read_reported),
+                            .with_cache_read_reported(*cache_read_reported)
+                            .with_input_transformations(*input_transformations),
                         );
                     }
                 } else if duration_ms.is_some() || (started_at.is_some() && completed_at.is_some())
@@ -181,6 +193,8 @@ impl UsagePersistor {
                         self.pending_cache_read_reported.take(),
                         *cache_read_reported,
                     );
+                    let pending_transformations = self.pending_input_transformations.take();
+                    let transformations = input_transformations.or(pending_transformations);
                     events.push(
                         self.usage_event(
                             usage,
@@ -191,7 +205,8 @@ impl UsagePersistor {
                         )
                         .with_prefix_key(key)
                         .with_cache_ttl_secs(ttl)
-                        .with_cache_read_reported(reported),
+                        .with_cache_read_reported(reported)
+                        .with_input_transformations(transformations),
                     );
                 }
             }
@@ -288,6 +303,7 @@ impl UsagePersistor {
         let key = self.pending_prefix_key.take();
         let ttl = self.pending_cache_ttl_secs.take();
         let reported = self.pending_cache_read_reported.take();
+        let transformations = self.pending_input_transformations.take();
         if let Some(usage) = self.pending.take()
             && usage.total() > 0
         {
@@ -295,7 +311,8 @@ impl UsagePersistor {
                 self.usage_event(usage, None, None, None, None)
                     .with_prefix_key(key)
                     .with_cache_ttl_secs(ttl)
-                    .with_cache_read_reported(reported),
+                    .with_cache_read_reported(reported)
+                    .with_input_transformations(transformations),
             );
         }
     }
@@ -340,6 +357,7 @@ mod tests {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             cache_read_reported: None,
+            input_transformations: None,
             model: "model-a".to_string(),
             provider: "provider-a".to_string(),
             duration_ms: terminal.then_some(10),
@@ -478,5 +496,123 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(reported_flags(&[legacy]), vec![None]);
+    }
+    fn with_report(
+        mut event: AgentEvent,
+        report: Option<zdx_types::InputTransformations>,
+    ) -> AgentEvent {
+        if let AgentEvent::UsageUpdate {
+            input_transformations,
+            ..
+        } = &mut event
+        {
+            *input_transformations = report;
+        }
+        event
+    }
+
+    fn reports(events: &[ThreadEvent]) -> Vec<Option<zdx_types::InputTransformations>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::Usage {
+                    input_transformations,
+                    ..
+                } => Some(*input_transformations),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn removed(turn_boundary: u32) -> zdx_types::InputTransformations {
+        zdx_types::InputTransformations {
+            removed_reasoning: zdx_types::ReasoningRemovals {
+                turn_boundary,
+                ..Default::default()
+            },
+            unrecognized: 0,
+        }
+    }
+
+    #[test]
+    fn usage_keeps_the_input_transformation_report_of_its_request() {
+        // One combined event, as the engine sends a request's final usage.
+        let mut persistor = UsagePersistor::new();
+        let single =
+            persistor.handle_event(&with_report(update(300, 5, true, None), Some(removed(2))));
+        assert_eq!(reports(&single), vec![Some(removed(2))]);
+        let line = serde_json::to_value(&single[0]).unwrap();
+        assert_eq!(
+            line["input_transformations"],
+            serde_json::json!({ "removed_reasoning": { "turn_boundary": 2 } })
+        );
+
+        // A report of no entries is stored as `{}`, not dropped.
+        let mut persistor = UsagePersistor::new();
+        let empty = persistor.handle_event(&with_report(
+            update(300, 5, true, None),
+            Some(zdx_types::InputTransformations::default()),
+        ));
+        let line = serde_json::to_value(&empty[0]).unwrap();
+        assert_eq!(line["input_transformations"], serde_json::json!({}));
+
+        // Split fragments: the input fragment's report is kept for the
+        // request, and the terminal timing-only fragment's later report
+        // replaces it. The next request starts without one.
+        let mut persistor = UsagePersistor::new();
+        assert!(
+            persistor
+                .handle_event(&with_report(update(100, 0, false, None), Some(removed(1))))
+                .is_empty()
+        );
+        let terminal =
+            persistor.handle_event(&with_report(update(0, 0, true, None), Some(removed(4))));
+        assert_eq!(reports(&terminal), vec![Some(removed(4))]);
+        let next = persistor.handle_event(&update(200, 5, true, None));
+        assert_eq!(reports(&next), vec![None]);
+
+        // An input fragment flushed by the next request keeps its own report.
+        let mut persistor = UsagePersistor::new();
+        persistor.handle_event(&with_report(update(100, 0, false, None), Some(removed(1))));
+        let flushed = persistor.handle_event(&update(200, 0, false, None));
+        assert_eq!(reports(&flushed), vec![Some(removed(1))]);
+
+        // Requests without a report write no field.
+        let mut persistor = UsagePersistor::new();
+        let plain = persistor.handle_event(&update(300, 5, true, None));
+        let line = serde_json::to_value(&plain[0]).unwrap();
+        assert!(line.get("input_transformations").is_none());
+    }
+
+    #[test]
+    fn usage_events_read_the_input_transformation_report_as_stored() {
+        let read = |extra: serde_json::Value| -> ThreadEvent {
+            let mut line = serde_json::json!({
+                "type": "usage",
+                "input_tokens": 10,
+                "output_tokens": 2,
+                "cache_read_tokens": 0,
+                "cache_write_tokens": 0,
+                "provider": "openai-codex",
+                "ts": "2026-01-01T00:00:00Z"
+            });
+            line.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().cloned().unwrap_or_default());
+            serde_json::from_value(line).unwrap()
+        };
+        assert_eq!(reports(&[read(serde_json::json!({}))]), vec![None]);
+        assert_eq!(
+            reports(&[read(serde_json::json!({ "input_transformations": {} }))]),
+            vec![Some(zdx_types::InputTransformations::default())]
+        );
+        // A count written by a newer build that this one does not know is ignored.
+        assert_eq!(
+            reports(&[read(serde_json::json!({ "input_transformations": {
+                "removed_reasoning": { "turn_boundary": 1, "newer_reason": 3 },
+                "newer_field": 2
+            } }))]),
+            vec![Some(removed(1))]
+        );
     }
 }

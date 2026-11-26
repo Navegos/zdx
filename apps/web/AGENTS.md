@@ -126,7 +126,8 @@ has been removed.
   their recorded causes. A model span's sheet shows the same facts through `RequestCacheDetail`. A route
   with `data: "not_reported"` shows its hit as unknown, never as 0% (`cacheView.ts` `hitState`; a reporting
   request with no prompt tokens shows `—`, not "unknown"). A request with `read_unknown` set also says why its
-  read is unknown (`READ_UNKNOWN_TEXT`). Savings and miss cost on subscription routes are
+  read is unknown (`READ_UNKNOWN_TEXT`). A request whose span has `input_transformations` adds one line with
+  the provider's withheld-input counts (`withheldInputsText`; nothing when absent, "no reasoning" for `{}`). Savings and miss cost on subscription routes are
   labelled as list price. `ThreadView` remounts the pane per thread (`{#key id}`), so expanded prompts and the
   selection never carry over. A tool span's sheet keeps the span timing and renders the call through `ToolDetail`
   (found in the thread activity with `transcript.ts` `findToolNode`, so the shared `view` and

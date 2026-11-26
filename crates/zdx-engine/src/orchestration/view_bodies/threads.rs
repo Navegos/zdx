@@ -884,6 +884,7 @@ fn project_thread(
                 prefix_key: _,
                 cache_ttl_secs: _,
                 cache_read_reported: _,
+                input_transformations: _,
                 ts,
             } => activity.push(ThreadActivity::Usage {
                 sequence,
@@ -1144,6 +1145,7 @@ mod tests {
                 prefix_key: None,
                 cache_ttl_secs: None,
                 cache_read_reported: None,
+                input_transformations: None,
                 ts: "2026-08-24T10:00:04Z".to_string(),
             },
             ThreadEvent::Message {

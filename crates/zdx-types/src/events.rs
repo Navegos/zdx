@@ -207,6 +207,12 @@ pub enum AgentEvent {
         /// not 0. Absent on routes that do not record it and on older builds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cache_read_reported: Option<bool>,
+        /// Input items the provider reported withholding from the model for
+        /// this request (counts only). `Some` with no entries: it reported
+        /// none. Absent when the response did not carry the report, on
+        /// routes that never do, and on older builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        input_transformations: Option<crate::providers::InputTransformations>,
     },
 }
 

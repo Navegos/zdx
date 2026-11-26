@@ -124,6 +124,11 @@ pub struct TrajectorySpan {
     /// List-price cost. Model spans with a known price only.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cost: Option<RequestCost>,
+    /// Counts of the input items the provider reported withholding from the
+    /// model for this request, as recorded (`{}`: it reported none). Model
+    /// spans only; absent when the response carried no report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_transformations: Option<zdx_types::InputTransformations>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -242,6 +247,7 @@ fn input_span(sequence: usize, ts: &str, text: &str, turn: usize) -> TrajectoryS
         live_output_tail: None,
         cache: None,
         cost: None,
+        input_transformations: None,
     }
 }
 
@@ -268,6 +274,7 @@ struct PendingUsage {
     prefix_key: Option<String>,
     cache_ttl_secs: Option<u64>,
     cache_read_reported: Option<bool>,
+    input_transformations: Option<zdx_types::InputTransformations>,
 }
 
 impl PendingUsage {
@@ -290,6 +297,7 @@ impl PendingUsage {
             prefix_key,
             cache_ttl_secs,
             cache_read_reported,
+            input_transformations,
             ..
         } = event
         else {
@@ -334,6 +342,9 @@ impl PendingUsage {
             self.cache_read_reported,
             *cache_read_reported,
         );
+        if input_transformations.is_some() {
+            self.input_transformations = *input_transformations;
+        }
     }
 }
 
@@ -477,6 +488,7 @@ pub fn inspect_thread_trajectory_with_models(
                     live_output_tail: None,
                     cache: None,
                     cost: None,
+                    input_transformations: None,
                 });
                 pending_tools
                     .entry(id.clone())
@@ -552,6 +564,7 @@ pub fn inspect_thread_trajectory_with_models(
                         live_output_tail: None,
                         cache: None,
                         cost: None,
+                        input_transformations: None,
                     };
                     apply_timing(
                         &mut span,
@@ -626,6 +639,7 @@ pub fn inspect_thread_trajectory_with_models(
                 live_output_tail: Some(live.output_tail.clone()),
                 cache: None,
                 cost: None,
+                input_transformations: None,
             };
             if let Some(span_index) = existing {
                 turns[turn_index].spans[span_index] = live_span;
@@ -762,6 +776,7 @@ fn flush_pending_usage(
             pending.cache_read_reported,
         )),
         cost: None,
+        input_transformations: pending.input_transformations,
     };
     apply_timing(
         &mut span,
@@ -1055,13 +1070,14 @@ pub fn format_thread_trajectory_report(report: &ThreadTrajectoryReport) -> Vec<S
             lines.push("  Model requests".to_string());
             for (index, request) in requests.iter().enumerate() {
                 lines.push(format!(
-                    "    {}. {} · duration {} · TTFT {} · {}{}",
+                    "    {}. {} · duration {} · TTFT {} · {}{}{}",
                     index + 1,
                     request.detail,
                     format_optional_duration(request.duration_ms),
                     format_optional_duration(request.ttft_ms),
                     timing_quality_label(request.timing),
                     format_request_cache(request),
+                    format_input_transformations(request.input_transformations.as_ref()),
                 ));
             }
         }
@@ -1173,6 +1189,40 @@ fn format_request_cache(span: &TrajectorySpan) -> String {
             let causes: Vec<_> = cache.causes.iter().map(|c| cache_cause_label(*c)).collect();
             let _ = write!(text, " ({})", causes.join(", "));
         }
+    }
+    text
+}
+
+/// The provider's report of withheld inputs, as recorded: nothing when the
+/// response carried no report, `none` for an empty one.
+fn format_input_transformations(report: Option<&zdx_types::InputTransformations>) -> String {
+    let Some(report) = report else {
+        return String::new();
+    };
+    let removed = &report.removed_reasoning;
+    let parts: Vec<String> = [
+        (removed.turn_boundary, "turn boundary"),
+        (removed.prefix_mismatch, "prefix mismatch"),
+        (removed.model_mismatch, "model mismatch"),
+        (removed.end_user_mismatch, "end-user mismatch"),
+        (removed.organization_mismatch, "organization mismatch"),
+        (removed.other, "other reason"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, reason)| format!("{count} {reason}"))
+    .collect();
+    let mut text = if parts.is_empty() {
+        " · provider withheld no reasoning".to_string()
+    } else {
+        format!(" · provider withheld reasoning: {}", parts.join(", "))
+    };
+    if report.unrecognized > 0 {
+        let _ = write!(
+            text,
+            " · {} unrecognized input change(s)",
+            report.unrecognized
+        );
     }
     text
 }
@@ -1325,6 +1375,7 @@ mod tests {
             prefix_key: None,
             cache_ttl_secs: None,
             cache_read_reported: None,
+            input_transformations: None,
             ts: completed_at.unwrap_or("2026-01-01T00:00:01Z").to_string(),
         }
     }
@@ -1443,6 +1494,7 @@ mod tests {
                 prefix_key: None,
                 cache_ttl_secs: None,
                 cache_read_reported: None,
+                input_transformations: None,
                 ts: "2026-01-01T10:00:00.100Z".to_string(),
             },
             ThreadEvent::Usage {
@@ -1459,6 +1511,7 @@ mod tests {
                 prefix_key: None,
                 cache_ttl_secs: None,
                 cache_read_reported: None,
+                input_transformations: None,
                 ts: "2026-01-01T10:00:05.266Z".to_string(),
             },
         ];
@@ -1553,5 +1606,97 @@ mod tests {
                 .iter()
                 .any(|line| line.contains("Tool work") && line.contains("0/1 measured"))
         );
+    }
+    /// Model spans carry the stored report as is: absent stays absent, `{}`
+    /// says none were withheld, and the text lists counts by reason only.
+    #[test]
+    fn model_spans_show_the_recorded_input_transformation_report() {
+        let with_report = |report: Option<zdx_types::InputTransformations>| {
+            usage(
+                Some(500),
+                Some("2026-01-01T10:00:00.100Z"),
+                Some("2026-01-01T10:00:00.600Z"),
+            )
+            .with_input_transformations(report)
+        };
+        let removed = zdx_types::InputTransformations {
+            removed_reasoning: zdx_types::ReasoningRemovals {
+                turn_boundary: 3,
+                prefix_mismatch: 2,
+                ..Default::default()
+            },
+            unrecognized: 1,
+        };
+        let events = vec![
+            user("2026-01-01T10:00:00.000Z"),
+            with_report(None),
+            user("2026-01-01T10:01:00.000Z"),
+            with_report(Some(zdx_types::InputTransformations::default())),
+            user("2026-01-01T10:02:00.000Z"),
+            with_report(Some(removed)),
+        ];
+        let report = inspect(&events);
+        let model_span = |turn: usize| {
+            report.turns[turn]
+                .spans
+                .iter()
+                .find(|span| span.kind == TrajectorySpanKind::Model)
+                .unwrap()
+        };
+        assert_eq!(model_span(0).input_transformations, None);
+        assert_eq!(
+            model_span(1).input_transformations,
+            Some(zdx_types::InputTransformations::default())
+        );
+        assert_eq!(model_span(2).input_transformations, Some(removed));
+
+        let json = serde_json::to_value(&report).unwrap();
+        let span_json = |turn: usize| {
+            json["turns"][turn]["spans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|span| span["kind"] == "model")
+                .unwrap()
+                .clone()
+        };
+        assert!(span_json(0).get("input_transformations").is_none());
+        assert_eq!(span_json(1)["input_transformations"], json!({}));
+        assert_eq!(
+            span_json(2)["input_transformations"],
+            json!({
+                "removed_reasoning": { "turn_boundary": 3, "prefix_mismatch": 2 },
+                "unrecognized": 1
+            })
+        );
+
+        let lines = format_thread_trajectory_report(&report);
+        let request_lines: Vec<_> = lines
+            .iter()
+            .filter(|line| line.contains("provider-a:model-a"))
+            .collect();
+        assert_eq!(request_lines.len(), 3);
+        assert!(!request_lines[0].contains("withheld"));
+        assert!(request_lines[1].ends_with(" · provider withheld no reasoning"));
+        assert!(request_lines[2].ends_with(
+            " · provider withheld reasoning: 3 turn boundary, 2 prefix mismatch · 1 unrecognized input change(s)"
+        ));
+        // A report never changes the cache diagnostics or cost.
+        let without: Vec<_> = events
+            .iter()
+            .cloned()
+            .map(|event| event.with_input_transformations(None))
+            .collect();
+        let baseline = inspect(&without);
+        for turn in 0..3 {
+            let base = baseline.turns[turn]
+                .spans
+                .iter()
+                .find(|span| span.kind == TrajectorySpanKind::Model)
+                .unwrap();
+            assert_eq!(model_span(turn).cache, base.cache);
+            assert_eq!(model_span(turn).cost, base.cost);
+        }
+        assert_eq!(report.cache, baseline.cache);
     }
 }

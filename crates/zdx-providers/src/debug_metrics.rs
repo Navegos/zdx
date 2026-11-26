@@ -292,7 +292,8 @@ impl StreamMetrics {
             | StreamEvent::InputJsonDelta { .. }
             | StreamEvent::ReasoningDelta { .. }
             | StreamEvent::ReasoningSignatureDelta { .. }
-            | StreamEvent::ReasoningCompleted { .. } => {}
+            | StreamEvent::ReasoningCompleted { .. }
+            | StreamEvent::InputTransformations(_) => {}
         }
     }
 
@@ -310,6 +311,7 @@ impl StreamMetrics {
             StreamEvent::ReasoningDelta { .. } => "ReasoningDelta".to_string(),
             StreamEvent::ReasoningSignatureDelta { .. } => "ReasoningSignatureDelta".to_string(),
             StreamEvent::ReasoningCompleted { .. } => "ReasoningCompleted".to_string(),
+            StreamEvent::InputTransformations(_) => "InputTransformations".to_string(),
             StreamEvent::Error { .. } => "Error".to_string(),
         }
     }

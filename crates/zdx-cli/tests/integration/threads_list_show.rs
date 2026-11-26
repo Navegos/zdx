@@ -1050,3 +1050,81 @@ fn test_threads_list_workers_filters_to_worker_lineage() {
         .success()
         .stdout(predicate::str::contains("worker-one").and(predicate::str::contains("[worker ←")));
 }
+
+#[test]
+fn test_threads_inspect_shows_recorded_input_transformation_reports() {
+    let temp_dir = TempDir::new().unwrap();
+    let usage = |second: u32, report: Option<serde_json::Value>| {
+        let mut event = json!({
+            "type": "usage",
+            "input_tokens": 3_000,
+            "output_tokens": 10,
+            "cache_read_tokens": 1_024,
+            "cache_write_tokens": 0,
+            "model": "model-c",
+            "provider": "openai-codex",
+            "duration_ms": 1000,
+            "ttft_ms": 100,
+            "started_at": format!("2026-01-01T00:00:{second:02}.000Z"),
+            "completed_at": format!("2026-01-01T00:00:{:02}.000Z", second + 1),
+            "ts": format!("2026-01-01T00:00:{:02}.000Z", second + 1),
+        });
+        if let Some(report) = report {
+            event["input_transformations"] = report;
+        }
+        event
+    };
+    create_thread_with_raw_events(
+        &temp_dir,
+        "codex-transformations",
+        Some("Codex transformations"),
+        &[
+            json!({"type":"message","role":"user","text":"inspect","ts":"2026-01-01T00:00:00Z"}),
+            // Recorded before ZDX kept the report.
+            usage(1, None),
+            usage(5, Some(json!({}))),
+            usage(
+                10,
+                Some(json!({
+                    "removed_reasoning": { "prefix_mismatch": 2, "turn_boundary": 1 },
+                    "unrecognized": 1
+                })),
+            ),
+        ],
+    );
+
+    let output = crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "inspect", "codex-transformations", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let spans: Vec<&serde_json::Value> = report["trajectory"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["spans"].as_array().unwrap())
+        .filter(|span| span["kind"] == "model")
+        .collect();
+    assert_eq!(spans.len(), 3);
+    assert!(spans[0].get("input_transformations").is_none());
+    assert_eq!(spans[1]["input_transformations"], json!({}));
+    assert_eq!(
+        spans[2]["input_transformations"],
+        json!({
+            "removed_reasoning": { "turn_boundary": 1, "prefix_mismatch": 2 },
+            "unrecognized": 1
+        })
+    );
+
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "inspect", "codex-transformations"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(" · provider withheld no reasoning"))
+        .stdout(predicate::str::contains(
+            " · provider withheld reasoning: 1 turn boundary, 2 prefix mismatch · 1 unrecognized input change(s)",
+        ));
+}

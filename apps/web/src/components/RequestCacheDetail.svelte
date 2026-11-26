@@ -11,6 +11,7 @@
     shortKey,
     tokens,
     usd,
+    withheldInputsText,
   } from "$lib/cacheView";
   import type { ModelCacheSummary, TrajectorySpan } from "$lib/types";
 
@@ -32,6 +33,7 @@
   );
   let missed = $derived(c.flags.includes("cache_lost") || c.flags.includes("miss_after_idle"));
   let cold = $derived(c.flags.includes("cold_start"));
+  let withheld = $derived(withheldInputsText(span.input_transformations));
 </script>
 
 <div class="cache-detail">
@@ -137,6 +139,7 @@
       {#if c.prefix_changed === true}<span class="bad">changed</span>{:else if c.prefix_changed === false}unchanged{/if}
     {/if}
   </p>
+  {#if withheld}<p class="meta">{withheld}</p>{/if}
 
   {#if hasCost && cost}
     <dl class="facts cost">
