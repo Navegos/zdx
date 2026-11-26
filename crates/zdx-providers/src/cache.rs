@@ -32,7 +32,8 @@ pub enum CacheReporting {
     ReadsAndWrites,
     /// Cache reads are reported on every request; writes happen implicitly
     /// and are not reported (`OpenAI` Responses, Gemini). A zero read is a
-    /// real miss.
+    /// real miss, unless the profile's `may_omit_read` says the response can
+    /// leave the read out.
     Reads,
     /// The route may or may not send cache fields (Chat Completions and
     /// routes ZDX cannot classify). A zero is not evidence of a miss.
@@ -48,6 +49,11 @@ pub struct CacheProfile {
     /// How long an unused cache entry is expected to live. `None` when the
     /// provider does not document a fixed lifetime.
     pub ttl_secs: Option<u64>,
+    /// A response can leave out the cache-read count. Usage events of the
+    /// route record whether each response reported it (`cache_read_reported`);
+    /// a recorded 0 without that record, or with `false`, is unknown, not a
+    /// miss.
+    pub may_omit_read: bool,
 }
 
 impl CacheProfile {
@@ -55,6 +61,7 @@ impl CacheProfile {
         api: None,
         reporting: CacheReporting::Unreliable,
         ttl_secs: None,
+        may_omit_read: false,
     };
 }
 
@@ -66,6 +73,7 @@ pub fn cache_profile_for_api(api: &str) -> CacheProfile {
             api: Some(API_ANTHROPIC_MESSAGES),
             reporting: CacheReporting::ReadsAndWrites,
             ttl_secs: Some(ANTHROPIC_EPHEMERAL_TTL_SECS),
+            may_omit_read: false,
         },
         // OpenAI keeps cached prefixes for 5-10 minutes of inactivity, up to
         // an hour off-peak: no fixed TTL.
@@ -73,12 +81,15 @@ pub fn cache_profile_for_api(api: &str) -> CacheProfile {
             api: Some(API_OPENAI_RESPONSES),
             reporting: CacheReporting::Reads,
             ttl_secs: None,
+            may_omit_read: false,
         },
         // Implicit caching; Gemini documents no lifetime for it.
+        // `cachedContentTokenCount` is optional in `usageMetadata`.
         API_GOOGLE_GENERATIVE_AI => CacheProfile {
             api: Some(API_GOOGLE_GENERATIVE_AI),
             reporting: CacheReporting::Reads,
             ttl_secs: None,
+            may_omit_read: true,
         },
         API_OPENAI_COMPLETIONS => CacheProfile {
             api: Some(API_OPENAI_COMPLETIONS),
@@ -171,6 +182,9 @@ mod tests {
         let gemini = cache_profile("gemini", "model-b", None);
         assert_eq!(gemini.reporting, CacheReporting::Reads);
         assert_eq!(gemini.api, Some(API_GOOGLE_GENERATIVE_AI));
+        assert!(gemini.may_omit_read);
+        assert!(cache_profile("google-antigravity", "model-b", None).may_omit_read);
+        assert!(!responses.may_omit_read);
     }
 
     #[test]

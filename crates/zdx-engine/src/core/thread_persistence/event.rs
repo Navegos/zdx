@@ -253,6 +253,12 @@ pub enum ThreadEvent {
         /// older transcripts.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix_key: Option<String>,
+        /// Whether the provider reported this request's cache-read count.
+        /// `Some(false)`: `cache_read_tokens` is 0 but unknown, not a
+        /// confirmed 0. `None` on routes that do not record it and on older
+        /// transcripts, where a Gemini-wire 0 stays ambiguous.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_reported: Option<bool>,
         ts: String,
     },
 
@@ -502,6 +508,7 @@ impl ThreadEvent {
             started_at,
             completed_at,
             prefix_key: None,
+            cache_read_reported: None,
             ts: chrono_timestamp(),
         }
     }
@@ -512,6 +519,21 @@ impl ThreadEvent {
     pub fn with_prefix_key(mut self, key: Option<String>) -> Self {
         if let Self::Usage { prefix_key, .. } = &mut self {
             *prefix_key = key;
+        }
+        self
+    }
+
+    /// Sets whether the provider reported the cache read of a usage event
+    /// (see [`ThreadEvent::Usage`]'s `cache_read_reported`). Other events are
+    /// unchanged.
+    #[must_use]
+    pub fn with_cache_read_reported(mut self, reported: Option<bool>) -> Self {
+        if let Self::Usage {
+            cache_read_reported,
+            ..
+        } = &mut self
+        {
+            *cache_read_reported = reported;
         }
         self
     }

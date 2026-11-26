@@ -1,6 +1,17 @@
 <script lang="ts">
   import CacheBar from "./CacheBar.svelte";
-  import { CAUSE_TEXT, FLAG_INFO, gap, hitState, percent, REPORTING_TEXT, shortKey, tokens, usd } from "$lib/cacheView";
+  import {
+    CAUSE_TEXT,
+    FLAG_INFO,
+    gap,
+    hitState,
+    percent,
+    READ_UNKNOWN_TEXT,
+    REPORTING_TEXT,
+    shortKey,
+    tokens,
+    usd,
+  } from "$lib/cacheView";
   import type { ModelCacheSummary, TrajectorySpan } from "$lib/types";
 
   /** Cache and cost facts of one model request, as the engine derived them. */
@@ -31,6 +42,9 @@
     {:else if hit === "empty"}
       <strong class="unknown">—</strong>
       <span>No prompt tokens recorded for this request.</span>
+    {:else if c.read_unknown}
+      <strong class="unknown">?</strong>
+      <span>Hit unknown: the cache read of this request is not known.</span>
     {:else}
       <strong class="unknown">?</strong>
       <span>Hit unknown: this route does not report cache usage.</span>
@@ -51,7 +65,11 @@
       <span><i class="dot write"></i>write {(span.cache_write_tokens ?? 0).toLocaleString()}</span>
       <span><i class="dot uncached"></i>uncached {(span.input_tokens ?? 0).toLocaleString()}</span>
     {:else}
-      <span><i class="dot unknown"></i>{c.prompt_tokens.toLocaleString()} prompt tokens, split not reported</span>
+      <span
+        ><i class="dot unknown"></i>{c.prompt_tokens.toLocaleString()} prompt tokens, {c.read_unknown
+          ? "cache read unknown"
+          : "split not reported"}</span
+      >
     {/if}
     <span>out {(span.output_tokens ?? 0).toLocaleString()}</span>
   </p>
@@ -92,6 +110,9 @@
     <div class={`why ${FLAG_INFO[flag].tone}`}>
       <b>{FLAG_INFO[flag].title}</b>
       <p>{FLAG_INFO[flag].text}</p>
+      {#if flag === "read_unknown" && c.read_unknown}
+        <p>{READ_UNKNOWN_TEXT[c.read_unknown]}</p>
+      {/if}
       {#if flag === "cache_lost" && c.ttl_secs === undefined}
         <p>This route has no fixed cache TTL, so a normal expiry would look the same.</p>
       {:else if flag === "cache_lost" && c.cache_age_ms === undefined}
@@ -103,7 +124,7 @@
           {model.median_warm_write_tokens.toLocaleString()}.
         </p>
       {/if}
-      {#if flag !== "write_spike" && flag !== "no_cache_data" && c.causes.length > 0}
+      {#if flag !== "write_spike" && flag !== "no_cache_data" && flag !== "read_unknown" && c.causes.length > 0}
         <p class="cause">Why: {c.causes.map((cause) => CAUSE_TEXT[cause]).join(" ")}</p>
       {/if}
     </div>

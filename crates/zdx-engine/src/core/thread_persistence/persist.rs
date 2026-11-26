@@ -6,6 +6,7 @@ use super::event::{ThreadEvent, Usage};
 use super::replay::emit_message_events;
 use super::storage::Thread;
 use crate::core::agent::AgentEventRx;
+use crate::providers::merge_cache_read_reported;
 
 #[derive(Debug)]
 struct ToolTimingMetadata {
@@ -66,6 +67,9 @@ pub(crate) struct UsagePersistor {
     /// Request prefix fingerprint of the buffered `pending` usage, kept with
     /// it so a flush never attaches the next request's key.
     pending_prefix_key: Option<String>,
+    /// Whether the provider reported the buffered `pending` usage's cache
+    /// read, kept with it like `pending_prefix_key`.
+    pending_cache_read_reported: Option<bool>,
     /// Index into `messages` already flushed to disk for this run.
     /// Combined with the run-entry `prior_message_count` cursor (carried on
     /// every `TurnCheckpoint`/`TurnFinished`), this makes flushes idempotent
@@ -100,6 +104,7 @@ impl UsagePersistor {
                 started_at,
                 completed_at,
                 prefix_key,
+                cache_read_reported,
             } => {
                 self.current_model = (!model.is_empty()).then(|| model.clone());
                 self.current_provider = (!provider.is_empty()).then(|| provider.clone());
@@ -116,6 +121,12 @@ impl UsagePersistor {
                         *cache_creation_input_tokens,
                     ));
                     self.pending_prefix_key.clone_from(prefix_key);
+                    self.pending_cache_read_reported = *cache_read_reported;
+                } else if self.pending.is_some() {
+                    self.pending_cache_read_reported = merge_cache_read_reported(
+                        self.pending_cache_read_reported,
+                        *cache_read_reported,
+                    );
                 }
 
                 if *output_tokens > 0 {
@@ -125,6 +136,7 @@ impl UsagePersistor {
                             .pending_prefix_key
                             .take()
                             .or_else(|| prefix_key.clone());
+                        let reported = self.pending_cache_read_reported.take();
                         events.push(
                             self.usage_event(
                                 usage,
@@ -133,7 +145,8 @@ impl UsagePersistor {
                                 started_at.clone(),
                                 completed_at.clone(),
                             )
-                            .with_prefix_key(key),
+                            .with_prefix_key(key)
+                            .with_cache_read_reported(reported),
                         );
                     } else {
                         events.push(
@@ -144,7 +157,8 @@ impl UsagePersistor {
                                 started_at.clone(),
                                 completed_at.clone(),
                             )
-                            .with_prefix_key(prefix_key.clone()),
+                            .with_prefix_key(prefix_key.clone())
+                            .with_cache_read_reported(*cache_read_reported),
                         );
                     }
                 } else if duration_ms.is_some() || (started_at.is_some() && completed_at.is_some())
@@ -154,6 +168,10 @@ impl UsagePersistor {
                         .pending_prefix_key
                         .take()
                         .or_else(|| prefix_key.clone());
+                    let reported = merge_cache_read_reported(
+                        self.pending_cache_read_reported.take(),
+                        *cache_read_reported,
+                    );
                     events.push(
                         self.usage_event(
                             usage,
@@ -162,7 +180,8 @@ impl UsagePersistor {
                             started_at.clone(),
                             completed_at.clone(),
                         )
-                        .with_prefix_key(key),
+                        .with_prefix_key(key)
+                        .with_cache_read_reported(reported),
                     );
                 }
             }
@@ -257,12 +276,14 @@ impl UsagePersistor {
 
     fn flush_pending(&mut self, events: &mut Vec<ThreadEvent>) {
         let key = self.pending_prefix_key.take();
+        let reported = self.pending_cache_read_reported.take();
         if let Some(usage) = self.pending.take()
             && usage.total() > 0
         {
             events.push(
                 self.usage_event(usage, None, None, None, None)
-                    .with_prefix_key(key),
+                    .with_prefix_key(key)
+                    .with_cache_read_reported(reported),
             );
         }
     }
@@ -306,6 +327,7 @@ mod tests {
             output_tokens: output,
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
+            cache_read_reported: None,
             model: "model-a".to_string(),
             provider: "provider-a".to_string(),
             duration_ms: terminal.then_some(10),
@@ -347,5 +369,69 @@ mod tests {
         persistor.handle_event(&update(100, 0, false, None));
         let terminal = persistor.handle_event(&update(0, 5, true, None));
         assert_eq!(keys(&terminal), vec![None]);
+    }
+
+    fn reported(mut event: AgentEvent, flag: Option<bool>) -> AgentEvent {
+        if let AgentEvent::UsageUpdate {
+            cache_read_reported,
+            ..
+        } = &mut event
+        {
+            *cache_read_reported = flag;
+        }
+        event
+    }
+
+    fn reported_flags(events: &[ThreadEvent]) -> Vec<Option<bool>> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                ThreadEvent::Usage {
+                    cache_read_reported,
+                    ..
+                } => Some(*cache_read_reported),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn usage_keeps_whether_the_cache_read_was_reported() {
+        let mut persistor = UsagePersistor::new();
+        // Request 1 omits its read; request 2's input flushes it with that mark.
+        persistor.handle_event(&reported(update(100, 0, false, None), Some(false)));
+        let flushed = persistor.handle_event(&reported(update(200, 0, false, None), Some(true)));
+        assert_eq!(reported_flags(&flushed), vec![Some(false)]);
+        // The output-only terminal event of request 2 carries no mark of its own.
+        let terminal = persistor.handle_event(&update(0, 5, true, None));
+        assert_eq!(reported_flags(&terminal), vec![Some(true)]);
+
+        // One combined event, as the Gemini route sends it.
+        let mut persistor = UsagePersistor::new();
+        let single = persistor.handle_event(&reported(update(300, 5, true, None), Some(false)));
+        assert_eq!(reported_flags(&single), vec![Some(false)]);
+        let line = serde_json::to_value(&single[0]).unwrap();
+        assert_eq!(line["cache_read_reported"], serde_json::json!(false));
+
+        // Routes that do not record the mark write no field.
+        let mut persistor = UsagePersistor::new();
+        let plain = persistor.handle_event(&update(300, 5, true, None));
+        let line = serde_json::to_value(&plain[0]).unwrap();
+        assert!(line.get("cache_read_reported").is_none());
+    }
+
+    #[test]
+    fn legacy_usage_events_read_without_the_mark() {
+        let legacy: ThreadEvent = serde_json::from_value(serde_json::json!({
+            "type": "usage",
+            "input_tokens": 10,
+            "output_tokens": 2,
+            "cache_read_tokens": 0,
+            "cache_write_tokens": 0,
+            "provider": "google-antigravity",
+            "ts": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        assert_eq!(reported_flags(&[legacy]), vec![None]);
     }
 }

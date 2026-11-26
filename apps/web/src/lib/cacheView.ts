@@ -4,6 +4,7 @@ import type {
   CacheFlag,
   CacheReporting,
   ModelCacheSummary,
+  ReadUnknown,
   ThreadTrajectoryReport,
   TrajectorySpan,
 } from "./types";
@@ -40,14 +41,18 @@ export function cacheRequests(trajectory: ThreadTrajectoryReport): CacheRequest[
   return out;
 }
 
-/** Most serious first. `cold_start` is expected; `no_cache_data` is unknown, not bad. */
+/** Most serious first. `cold_start` is expected; `read_unknown` and `no_cache_data` are unknown, not bad. */
 const FLAG_RANK: Record<CacheFlag, number> = {
   cache_lost: 0,
   miss_after_idle: 1,
   write_spike: 2,
   cold_start: 3,
-  no_cache_data: 4,
+  read_unknown: 4,
+  no_cache_data: 5,
 };
+
+/** Flags whose rows fold into one row per model: they say "unknown", not "this request stands out". */
+const FOLDED_FLAGS: ReadonlySet<CacheFlag> = new Set(["read_unknown", "no_cache_data"]);
 
 export type FlagTone = "bad" | "warn" | "muted";
 
@@ -72,11 +77,21 @@ export const FLAG_INFO: Record<CacheFlag, { title: string; tone: FlagTone; text:
     tone: "muted",
     text: "Nothing to read yet. Expected on the first request and after a model switch.",
   },
+  read_unknown: {
+    title: "Cache read unknown",
+    tone: "muted",
+    text: "This route reports cache reads, but not for this request. Its read is unknown, not a miss, and it is left out of the hit rate.",
+  },
   no_cache_data: {
     title: "No cache data",
     tone: "muted",
     text: "This route does not report cache usage, so its zeros are unknown, not misses.",
   },
+};
+
+export const READ_UNKNOWN_TEXT: Record<ReadUnknown, string> = {
+  omitted: "The provider's response did not include a cache-read count.",
+  not_recorded: "Recorded before ZDX kept whether the provider reported the cache read, so its stored 0 may not be a real 0.",
 };
 
 export const CAUSE_TEXT: Record<CacheCause, string> = {
@@ -123,7 +138,8 @@ export interface FlagRow {
 /**
  * Flagged requests, most serious first; within a flag, the largest shortfall
  * cost, then the largest shortfall in tokens, then thread order. Requests of a
- * model with no cache data fold into one row per model.
+ * model with no cache data, or with an unknown cache read, fold into one row
+ * per model and flag.
  */
 export function flagRows(requests: CacheRequest[]): FlagRow[] {
   const rows: FlagRow[] = [];
@@ -131,8 +147,8 @@ export function flagRows(requests: CacheRequest[]): FlagRow[] {
   for (const request of requests) {
     const flag = worstFlag(request.span.cache?.flags);
     if (!flag) continue;
-    if (flag === "no_cache_data") {
-      const key = modelKey(request.span.provider, request.span.model);
+    if (FOLDED_FLAGS.has(flag)) {
+      const key = `${flag}|${modelKey(request.span.provider, request.span.model)}`;
       const row = noData.get(key);
       if (row) row.count += 1;
       else {

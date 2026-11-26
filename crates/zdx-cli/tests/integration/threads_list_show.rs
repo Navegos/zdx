@@ -142,6 +142,89 @@ fn test_threads_inspect_reports_request_and_tool_timings() {
 }
 
 #[test]
+fn test_threads_inspect_keeps_unknown_gemini_cache_reads_unknown() {
+    let temp_dir = TempDir::new().unwrap();
+    let usage = |read: u64, uncached: u64, second: u32, reported: Option<bool>| {
+        let mut event = json!({
+            "type": "usage",
+            "input_tokens": uncached,
+            "output_tokens": 10,
+            "cache_read_tokens": read,
+            "cache_write_tokens": 0,
+            "model": "model-g",
+            "provider": "google-antigravity",
+            "duration_ms": 1000,
+            "ttft_ms": 100,
+            "started_at": format!("2026-01-01T00:00:{second:02}.000Z"),
+            "completed_at": format!("2026-01-01T00:00:{:02}.000Z", second + 1),
+            "ts": format!("2026-01-01T00:00:{:02}.000Z", second + 1),
+        });
+        if let Some(reported) = reported {
+            event["cache_read_reported"] = json!(reported);
+        }
+        event
+    };
+    create_thread_with_raw_events(
+        &temp_dir,
+        "gemini-cache",
+        Some("Gemini cache"),
+        &[
+            json!({"type":"message","role":"user","text":"inspect","ts":"2026-01-01T00:00:00Z"}),
+            usage(0, 40_000, 1, Some(false)),
+            usage(38_000, 2_500, 5, Some(true)),
+            usage(0, 42_000, 10, Some(true)),
+            usage(0, 43_000, 15, None),
+        ],
+    );
+
+    let output = crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "inspect", "gemini-cache", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let caches: Vec<&serde_json::Value> = report["trajectory"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|turn| turn["spans"].as_array().unwrap())
+        .filter(|span| span["kind"] == "model")
+        .map(|span| &span["cache"])
+        .collect();
+    assert_eq!(caches.len(), 4);
+    assert_eq!(caches[0]["read_unknown"], "omitted");
+    assert_eq!(caches[0]["data"], "not_reported");
+    assert_eq!(caches[0]["flags"], json!(["read_unknown"]));
+    assert!(caches[0].get("hit_ratio").is_none());
+    assert!(caches[1].get("read_unknown").is_none());
+    assert_eq!(caches[2]["flags"], json!(["cache_lost"]));
+    assert_eq!(caches[2]["hit_ratio"], 0.0);
+    assert_eq!(caches[3]["read_unknown"], "not_recorded");
+
+    let totals = &report["trajectory"]["cache"];
+    assert_eq!(totals["requests"], 4);
+    assert_eq!(totals["reported_requests"], 2);
+    assert_eq!(totals["prompt_tokens"], 40_500 + 42_000);
+    assert_eq!(totals["unreported_prompt_tokens"], 40_000 + 43_000);
+    assert_eq!(totals["flag_counts"]["read_unknown"], 2);
+
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "inspect", "gemini-cache"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("(2/4 requests report it)"))
+        .stdout(predicate::str::contains(
+            "cache read unknown (not reported)",
+        ))
+        .stdout(predicate::str::contains(
+            "cache read unknown (recorded before ZDX tracked it)",
+        ))
+        .stdout(predicate::str::contains("cache read unknown 2"));
+}
+
+#[test]
 fn test_threads_inspect_json_exposes_shared_trajectory() {
     let temp_dir = TempDir::new().unwrap();
     create_thread_with_raw_events(

@@ -384,10 +384,19 @@ export interface TrajectoryInput {
 
 /** `reported`: the route always reports cache usage. `observed`: it may omit
  *  it, but this model reported cache tokens in this thread. `not_reported`:
- *  zeros are unknown, not misses. */
+ *  zeros are unknown, not misses (the route gives no cache data, or this
+ *  request's read is unknown: see `read_unknown`). */
 export type CacheData = "reported" | "observed" | "not_reported";
 export type CacheReporting = "reads_and_writes" | "reads" | "unreliable";
-export type CacheFlag = "no_cache_data" | "cold_start" | "cache_lost" | "miss_after_idle" | "write_spike";
+export type CacheFlag =
+  | "no_cache_data"
+  | "read_unknown"
+  | "cold_start"
+  | "cache_lost"
+  | "miss_after_idle"
+  | "write_spike";
+/** Why one request's cache read is unknown on a route that reports reads. */
+export type ReadUnknown = "omitted" | "not_recorded";
 export type CacheCause = "first_request" | "model_switch" | "prefix_changed" | "ttl_expired" | "ttl_unknown" | "unknown";
 
 export interface RequestCache {
@@ -410,6 +419,8 @@ export interface RequestCache {
   model_switch: boolean;
   prefix_key?: string;
   prefix_changed?: boolean;
+  /** Set when this request's cache read is unknown; `data` is then `not_reported`. */
+  read_unknown?: ReadUnknown;
   flags: CacheFlag[];
   causes: CacheCause[];
 }

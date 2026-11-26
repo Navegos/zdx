@@ -51,7 +51,16 @@
     return room;
   });
 
-  const FLAG_ORDER: CacheFlag[] = ["cache_lost", "miss_after_idle", "write_spike", "cold_start", "no_cache_data"];
+  const FLAG_ORDER: CacheFlag[] = [
+    "cache_lost",
+    "miss_after_idle",
+    "write_spike",
+    "cold_start",
+    "read_unknown",
+    "no_cache_data",
+  ];
+  /** Flags that mean "unknown", not a problem: no severity colour. */
+  const NEUTRAL_FLAGS: CacheFlag[] = ["no_cache_data", "read_unknown", "cold_start"];
   function order(flag: CacheFlag): number {
     return FLAG_ORDER.indexOf(flag);
   }
@@ -84,6 +93,7 @@
       return `wrote ${tokens(request.span.cache_write_tokens)}${median !== undefined ? ` · usual ${tokens(median)}` : ""}`;
     }
     if (flag === "no_cache_data") return modelName(request.span);
+    if (flag === "read_unknown") return `${modelName(request.span)} · read unknown, not counted as a miss`;
     return `${tokens(c.prompt_tokens)}-token prompt, nothing cached yet`;
   }
 
@@ -222,7 +232,7 @@
               class:turn-start={request.newTurn && index > 0}
               class:idle={c?.ttl_expired === true}
               class:selected={selectedKey === request.span.key}
-              aria-label={`Turn ${request.turn} request ${request.number}, ${hit === "unreported" ? "no cache data" : hit === "empty" ? "no prompt tokens" : `${percent(c?.hit_ratio)} hit`}${flag ? `, ${FLAG_INFO[flag].title}` : ""}`}
+              aria-label={`Turn ${request.turn} request ${request.number}, ${hit === "unreported" ? (c?.read_unknown ? "cache read unknown" : "no cache data") : hit === "empty" ? "no prompt tokens" : `${percent(c?.hit_ratio)} hit`}${flag ? `, ${FLAG_INFO[flag].title}` : ""}`}
               onclick={() => onselect(request.span)}
             >
               <span class="marks">
@@ -253,7 +263,7 @@
                 {/if}
               </span>
               <span class="num">{request.number}</span>
-              <span class={`flag-dot ${flag && flag !== "no_cache_data" && flag !== "cold_start" ? FLAG_INFO[flag].tone : ""}`}></span>
+              <span class={`flag-dot ${flag && !NEUTRAL_FLAGS.includes(flag) ? FLAG_INFO[flag].tone : ""}`}></span>
             </button>
           {/each}
         </div>

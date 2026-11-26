@@ -309,6 +309,10 @@ pub struct Usage {
     pub cache_read_input_tokens: u64,
     /// Tokens written to cache
     pub cache_creation_input_tokens: u64,
+    /// Whether the response reported its cache-read count. `None` on routes
+    /// that do not record it; `Some(false)` when the response omitted it, so
+    /// `cache_read_input_tokens` is 0 but unknown, not a confirmed 0.
+    pub cache_read_reported: Option<bool>,
 }
 
 impl Usage {
@@ -321,6 +325,17 @@ impl Usage {
     }
 }
 
+/// Combines two `cache_read_reported` marks of one request: a report in any
+/// part makes the read known.
+#[must_use]
+pub fn merge_cache_read_reported(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (None, None) => None,
+    }
+}
+
 /// Possibly-partial cumulative usage update from a streaming `message_delta`.
 /// Missing fields mean "unchanged", not zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -329,6 +344,8 @@ pub struct UsageDelta {
     pub output_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
+    /// See [`Usage::cache_read_reported`]; `None` means unchanged.
+    pub cache_read_reported: Option<bool>,
 }
 
 impl From<Usage> for UsageDelta {
@@ -338,6 +355,7 @@ impl From<Usage> for UsageDelta {
             output_tokens: Some(value.output_tokens),
             cache_read_input_tokens: Some(value.cache_read_input_tokens),
             cache_creation_input_tokens: Some(value.cache_creation_input_tokens),
+            cache_read_reported: value.cache_read_reported,
         }
     }
 }
@@ -363,6 +381,7 @@ impl UsageDelta {
                 .cache_creation_input_tokens
                 .unwrap_or(previous.cache_creation_input_tokens)
                 .saturating_sub(previous.cache_creation_input_tokens),
+            cache_read_reported: self.cache_read_reported,
         }
     }
 
@@ -376,6 +395,8 @@ impl UsageDelta {
         previous.cache_creation_input_tokens = self
             .cache_creation_input_tokens
             .unwrap_or(previous.cache_creation_input_tokens);
+        previous.cache_read_reported =
+            merge_cache_read_reported(previous.cache_read_reported, self.cache_read_reported);
     }
 }
 

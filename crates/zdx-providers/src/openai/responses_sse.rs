@@ -265,6 +265,7 @@ fn usage_from_response(response: &Value) -> Usage {
         output_tokens,
         cache_read_input_tokens,
         cache_creation_input_tokens,
+        cache_read_reported: None,
     }
 }
 
@@ -954,6 +955,7 @@ mod tests {
                 output_tokens: 262,
                 cache_read_input_tokens: 4,
                 cache_creation_input_tokens: 0,
+                cache_read_reported: None,
             };
             assert_eq!(events, terminal_events(&usage, "stop"), "{event_type}");
             assert_eq!(mapper.terminal_outcome(), Some(TerminalOutcome::Completed));
@@ -987,6 +989,7 @@ mod tests {
             output_tokens: 7,
             cache_read_input_tokens: 2,
             cache_creation_input_tokens: 3,
+            cache_read_reported: None,
         };
         assert_eq!(events, terminal_events(&usage, "max_tokens"));
         assert_eq!(mapper.terminal_outcome(), Some(TerminalOutcome::Incomplete));

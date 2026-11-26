@@ -1055,6 +1055,7 @@ fn parse_usage(usage: &Value) -> Usage {
         output_tokens: completion_tokens,
         cache_read_input_tokens: cached_tokens,
         cache_creation_input_tokens: 0,
+        cache_read_reported: None,
     }
 }
 

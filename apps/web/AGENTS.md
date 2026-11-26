@@ -49,7 +49,7 @@ has been removed.
 - `src/lib/currentThread.svelte.ts`: what the open `ThreadView` already fetched (title, live `run`, worker count and list, git, model, context %), published for the menu's thread card so opening the menu costs no request for it. Unfetched parts stay null and the card leaves them out
 - `src/lib/artifactList.ts`: Artifacts tab order (newest / oldest / name; rows without a time last) and local day groups and labels. No `$lib` imports; tested by `artifact-list.test.mjs` (`bun test apps/web/artifact-list.test.mjs`)
 - `src/lib/sentMessage.ts`: splits a user message for display: the sender from the `[Sent by the orchestrator in thread <id>]` line ZDX adds to worker prompts, then the `User request:` / `Orchestrator notes:` sections. Those labels are only the orchestrator prompt's convention, so they are parsed only after that line, and `labeled` says whether the body came from one; anything else stays plain text. No `$lib` imports; tested by `sent-message.test.mjs` (`bun test apps/web/sent-message.test.mjs`)
-- `src/lib/cacheView.ts`: wording and order for the Trajectory Cache tab: model requests in thread order with turn starts, flagged rows (most serious flag first, then the largest shortfall; `no_cache_data` folded per model), flag and cause text, and number formats (gaps up to days). Every cache fact (hit ratio, expected read, shortfall, flags, causes, cost) comes from the engine's `thread_trajectory::cache`; never compute one here. No `$lib` imports; tested by `cache-view.test.mjs` (`bun test apps/web/cache-view.test.mjs`)
+- `src/lib/cacheView.ts`: wording and order for the Trajectory Cache tab: model requests in thread order with turn starts, flagged rows (most serious flag first, then the largest shortfall; `read_unknown` and `no_cache_data` folded per model), flag and cause text, and number formats (gaps up to days). Every cache fact (hit ratio, expected read, shortfall, flags, causes, cost) comes from the engine's `thread_trajectory::cache`; never compute one here. No `$lib` imports; tested by `cache-view.test.mjs` (`bun test apps/web/cache-view.test.mjs`)
 - `src/lib/workers.ts`: worker roll-up shaping/formatting shared by the thread list, the Agent
   summary and the Workers pane. `failed` is always its own bucket — folding it into `settled` hides
   the one state the reader has to act on. Empty buckets are omitted, and a roll-up whose workers are
@@ -125,7 +125,8 @@ has been removed.
   expected-read dash, turn starts, model switches, `ttl_expired` idle gaps), and the flagged requests with
   their recorded causes. A model span's sheet shows the same facts through `RequestCacheDetail`. A route
   with `data: "not_reported"` shows its hit as unknown, never as 0% (`cacheView.ts` `hitState`; a reporting
-  request with no prompt tokens shows `—`, not "unknown"). Savings and miss cost on subscription routes are
+  request with no prompt tokens shows `—`, not "unknown"). A request with `read_unknown` set also says why its
+  read is unknown (`READ_UNKNOWN_TEXT`). Savings and miss cost on subscription routes are
   labelled as list price. `ThreadView` remounts the pane per thread (`{#key id}`), so expanded prompts and the
   selection never carry over. A tool span's sheet keeps the span timing and renders the call through `ToolDetail`
   (found in the thread activity with `transcript.ts` `findToolNode`, so the shared `view` and

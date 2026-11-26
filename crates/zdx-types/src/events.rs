@@ -197,6 +197,11 @@ pub enum AgentEvent {
         /// cache. Absent on events produced by older builds.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         prefix_key: Option<String>,
+        /// Whether the response reported its cache-read count (see
+        /// `Usage::cache_read_reported`). `Some(false)`: the read is unknown,
+        /// not 0. Absent on routes that do not record it and on older builds.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_read_reported: Option<bool>,
     },
 }
 

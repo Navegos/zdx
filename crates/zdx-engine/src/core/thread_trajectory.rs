@@ -11,8 +11,8 @@ mod cache;
 
 pub use cache::{
     CacheCause, CacheData, CacheFlag, CacheRollup, CacheSummary, MIN_CACHEABLE_TOKENS,
-    ModelCacheSummary, RequestCache, RequestCost, TrajectoryModelInfo, WRITE_SPIKE_MEDIAN_FACTOR,
-    WRITE_SPIKE_MIN_TOKENS,
+    ModelCacheSummary, ReadUnknown, RequestCache, RequestCost, TrajectoryModelInfo,
+    WRITE_SPIKE_MEDIAN_FACTOR, WRITE_SPIKE_MIN_TOKENS,
 };
 
 pub use crate::providers::cache::CacheReporting;
@@ -266,6 +266,7 @@ struct PendingUsage {
     started_at: Option<String>,
     completed_at: Option<String>,
     prefix_key: Option<String>,
+    cache_read_reported: Option<bool>,
 }
 
 impl PendingUsage {
@@ -286,6 +287,7 @@ impl PendingUsage {
             started_at,
             completed_at,
             prefix_key,
+            cache_read_reported,
             ..
         } = event
         else {
@@ -323,6 +325,10 @@ impl PendingUsage {
         if prefix_key.is_some() {
             self.prefix_key.clone_from(prefix_key);
         }
+        self.cache_read_reported = crate::providers::merge_cache_read_reported(
+            self.cache_read_reported,
+            *cache_read_reported,
+        );
     }
 }
 
@@ -745,7 +751,10 @@ fn flush_pending_usage(
         cache_write_tokens: Some(pending.cache_write_tokens),
         live_input: None,
         live_output_tail: None,
-        cache: Some(RequestCache::seed(pending.prefix_key)),
+        cache: Some(RequestCache::seed(
+            pending.prefix_key,
+            pending.cache_read_reported,
+        )),
         cost: None,
     };
     apply_timing(
@@ -1139,13 +1148,17 @@ fn format_request_cache(span: &TrajectorySpan) -> String {
     let Some(cache) = &span.cache else {
         return String::new();
     };
-    let mut text = match cache.hit_ratio {
-        Some(ratio) => format!(" · cache {} hit", format_percent(ratio)),
-        None if cache.data == CacheData::NotReported => " · cache unknown".to_string(),
-        None => String::new(),
+    let mut text = match (cache.hit_ratio, cache.read_unknown) {
+        (Some(ratio), _) => format!(" · cache {} hit", format_percent(ratio)),
+        (None, Some(ReadUnknown::Omitted)) => " · cache read unknown (not reported)".to_string(),
+        (None, Some(ReadUnknown::NotRecorded)) => {
+            " · cache read unknown (recorded before ZDX tracked it)".to_string()
+        }
+        (None, None) if cache.data == CacheData::NotReported => " · cache unknown".to_string(),
+        (None, None) => String::new(),
     };
     for flag in &cache.flags {
-        if *flag == CacheFlag::NoCacheData {
+        if matches!(flag, CacheFlag::NoCacheData | CacheFlag::ReadUnknown) {
             continue;
         }
         text.push_str(" · ");
@@ -1165,6 +1178,7 @@ fn format_percent(ratio: f64) -> String {
 fn cache_flag_label(flag: CacheFlag) -> &'static str {
     match flag {
         CacheFlag::NoCacheData => "no cache data",
+        CacheFlag::ReadUnknown => "cache read unknown",
         CacheFlag::ColdStart => "cold start",
         CacheFlag::CacheLost => "cache lost",
         CacheFlag::MissAfterIdle => "miss after idle",
@@ -1303,6 +1317,7 @@ mod tests {
             started_at: started_at.map(str::to_string),
             completed_at: completed_at.map(str::to_string),
             prefix_key: None,
+            cache_read_reported: None,
             ts: completed_at.unwrap_or("2026-01-01T00:00:01Z").to_string(),
         }
     }
@@ -1419,6 +1434,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_read_reported: None,
                 ts: "2026-01-01T10:00:00.100Z".to_string(),
             },
             ThreadEvent::Usage {
@@ -1433,6 +1449,7 @@ mod tests {
                 started_at: Some("2026-01-01T10:00:00.100Z".to_string()),
                 completed_at: Some("2026-01-01T10:00:05.266Z".to_string()),
                 prefix_key: None,
+                cache_read_reported: None,
                 ts: "2026-01-01T10:00:05.266Z".to_string(),
             },
         ];

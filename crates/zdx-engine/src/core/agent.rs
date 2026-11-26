@@ -2646,6 +2646,7 @@ impl StreamState {
             started_at,
             completed_at,
             prefix_key: self.prefix_key.clone(),
+            cache_read_reported: usage.cache_read_reported,
         });
     }
 }
@@ -3153,7 +3154,12 @@ fn buffer_message_delta_usage(
         let delta = u.incremental_from(&state.usage_seen);
         u.apply_to(&mut state.usage_seen);
 
-        if !delta.is_empty() {
+        if delta.is_empty() {
+            state.pending_usage.cache_read_reported = crate::providers::merge_cache_read_reported(
+                state.pending_usage.cache_read_reported,
+                delta.cache_read_reported,
+            );
+        } else {
             accumulate_usage(&mut state.pending_usage, &delta);
         }
     }
@@ -3176,6 +3182,10 @@ fn accumulate_usage(target: &mut crate::providers::Usage, delta: &crate::provide
     target.cache_creation_input_tokens = target
         .cache_creation_input_tokens
         .saturating_add(delta.cache_creation_input_tokens);
+    target.cache_read_reported = crate::providers::merge_cache_read_reported(
+        target.cache_read_reported,
+        delta.cache_read_reported,
+    );
 }
 
 fn apply_openai_reasoning_completion(
@@ -4587,6 +4597,7 @@ mod tests {
                     output_tokens: 2,
                     cache_read_input_tokens: 5,
                     cache_creation_input_tokens: 1,
+                    cache_read_reported: None,
                 },
             },
             &sender,
@@ -4601,6 +4612,7 @@ mod tests {
                     output_tokens: Some(10),
                     cache_read_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    cache_read_reported: None,
                 }),
             },
             &sender,
@@ -4615,6 +4627,7 @@ mod tests {
                     output_tokens: Some(15),
                     cache_read_input_tokens: Some(8),
                     cache_creation_input_tokens: Some(1),
+                    cache_read_reported: None,
                 }),
             },
             &sender,
@@ -4650,6 +4663,60 @@ mod tests {
             .collect();
         assert_eq!(usage_updates, vec![(120, 15, 8, 1)]);
         assert!(state.pending_usage.is_empty());
+    }
+
+    #[test]
+    fn usage_update_keeps_whether_the_cache_read_was_reported() {
+        fn reported_flag(start: Option<bool>, delta: Option<bool>) -> Option<bool> {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+            let mut state = StreamState::new(String::new());
+            let usage = crate::providers::Usage {
+                input_tokens: 40_000,
+                output_tokens: 5,
+                cache_read_input_tokens: 0,
+                cache_creation_input_tokens: 0,
+                cache_read_reported: start,
+            };
+            handle_stream_event(
+                StreamEvent::MessageStart {
+                    model: "model-a".to_string(),
+                    usage: usage.clone(),
+                },
+                &sender,
+                &mut state,
+            )
+            .unwrap();
+            // Same cumulative counters: only the mark can change.
+            let mut delta_usage: crate::providers::UsageDelta = usage.into();
+            delta_usage.cache_read_reported = delta;
+            handle_stream_event(
+                StreamEvent::MessageDelta {
+                    stop_reason: Some("end_turn".to_string()),
+                    usage: Some(delta_usage),
+                },
+                &sender,
+                &mut state,
+            )
+            .unwrap();
+            state.flush_pending_usage(&sender);
+            let flags: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|event| match &*event {
+                    AgentEvent::UsageUpdate {
+                        cache_read_reported,
+                        ..
+                    } => Some(*cache_read_reported),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(flags.len(), 1);
+            flags[0]
+        }
+
+        assert_eq!(reported_flag(Some(false), Some(false)), Some(false));
+        assert_eq!(reported_flag(Some(false), Some(true)), Some(true));
+        assert_eq!(reported_flag(Some(true), None), Some(true));
+        assert_eq!(reported_flag(None, None), None);
     }
 
     /// Feeds a `redacted_thinking` `content_block_start` (with opaque
@@ -6102,6 +6169,7 @@ mod tests {
             output_tokens: 7,
             cache_read_input_tokens: 3,
             cache_creation_input_tokens: 2,
+            cache_read_reported: None,
         };
 
         state.flush_pending_usage(&sender);

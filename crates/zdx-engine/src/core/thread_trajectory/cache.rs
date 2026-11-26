@@ -53,9 +53,22 @@ pub enum CacheData {
     /// The route may omit cache fields, but this model reported cache
     /// tokens in this thread, so its zeros are treated as real.
     Observed,
-    /// No evidence the route reports cache usage: zeros are unknown, not
-    /// misses, and no hit ratio is given.
+    /// No evidence the route reports cache usage, or this request's cache
+    /// read is unknown (see `RequestCache::read_unknown`): zeros are unknown,
+    /// not misses, and no hit ratio is given.
     NotReported,
+}
+
+/// Why one request's cache read is unknown on a route that otherwise
+/// reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReadUnknown {
+    /// The provider's response did not include the cache-read count.
+    Omitted,
+    /// The request was recorded before ZDX kept whether the provider
+    /// reported its cache read, so its recorded 0 may not be a real 0.
+    NotRecorded,
 }
 
 /// Why a request stands out.
@@ -64,6 +77,9 @@ pub enum CacheData {
 pub enum CacheFlag {
     /// The route gives no cache data for this model.
     NoCacheData,
+    /// The route reports cache reads, but not for this request
+    /// (`read_unknown` says why). Unknown, not a miss.
+    ReadUnknown,
     /// Nothing was read, and nothing was expected: the first request, or the
     /// first after a model switch. Expected.
     ColdStart,
@@ -142,6 +158,13 @@ pub struct RequestCache {
     /// either key is missing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefix_changed: Option<bool>,
+    /// Set when this request's cache read is unknown on a route that
+    /// otherwise reports it; `data` is then `not_reported`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub read_unknown: Option<ReadUnknown>,
+    /// The usage event's `cache_read_reported`, input to `read_unknown`.
+    #[serde(skip)]
+    pub(super) read_reported: Option<bool>,
     pub flags: Vec<CacheFlag>,
     /// Recorded signals behind a `cold_start`, `cache_lost`, or
     /// `miss_after_idle` flag; empty otherwise.
@@ -149,7 +172,7 @@ pub struct RequestCache {
 }
 
 impl RequestCache {
-    pub(super) fn seed(prefix_key: Option<String>) -> Self {
+    pub(super) fn seed(prefix_key: Option<String>, read_reported: Option<bool>) -> Self {
         Self {
             data: CacheData::NotReported,
             reporting: CacheReporting::Unreliable,
@@ -166,6 +189,8 @@ impl RequestCache {
             model_switch: false,
             prefix_key,
             prefix_changed: None,
+            read_unknown: None,
+            read_reported,
             flags: Vec::new(),
             causes: Vec::new(),
         }
@@ -391,6 +416,7 @@ pub(super) fn derive(
             matches!(
                 flag,
                 CacheFlag::NoCacheData
+                    | CacheFlag::ReadUnknown
                     | CacheFlag::ColdStart
                     | CacheFlag::CacheLost
                     | CacheFlag::MissAfterIdle
@@ -455,8 +481,13 @@ fn derive_request(
     let mut cache = span
         .cache
         .take()
-        .unwrap_or_else(|| RequestCache::seed(None));
-    cache.data = group.data;
+        .unwrap_or_else(|| RequestCache::seed(None, None));
+    cache.read_unknown = read_unknown(read, cache.read_reported, &profile);
+    cache.data = if cache.read_unknown.is_some() {
+        CacheData::NotReported
+    } else {
+        group.data
+    };
     cache.reporting = profile.reporting;
     cache.prompt_tokens = prompt;
     cache.ttl_secs = profile.ttl_secs;
@@ -465,7 +496,7 @@ fn derive_request(
         .context_limit
         .filter(|limit| *limit > 0)
         .map(|limit| prompt as f64 / limit as f64);
-    let reported = group.data != CacheData::NotReported;
+    let reported = cache.data != CacheData::NotReported;
     if reported {
         cache.hit_ratio = ratio(read, prompt);
     }
@@ -515,7 +546,9 @@ fn derive_request(
         }
     }
 
-    if !reported {
+    if cache.read_unknown.is_some() {
+        cache.flags.push(CacheFlag::ReadUnknown);
+    } else if !reported {
         cache.flags.push(CacheFlag::NoCacheData);
     } else if let Some(expected) = cache.expected_read_tokens {
         if expected >= MIN_CACHEABLE_TOKENS && read.saturating_mul(2) < expected {
@@ -569,6 +602,20 @@ fn derive_request(
         }
     });
     span.cache = Some(cache);
+}
+
+/// Why a request's cache read is unknown, if it is. A positive read is always
+/// known; a 0 is unknown when the response omitted the count, or, on a route
+/// that may omit it, when the event does not record whether it did.
+fn read_unknown(read: u64, reported: Option<bool>, profile: &CacheProfile) -> Option<ReadUnknown> {
+    if read > 0 {
+        return None;
+    }
+    match reported {
+        Some(true) => None,
+        Some(false) => Some(ReadUnknown::Omitted),
+        None => profile.may_omit_read.then_some(ReadUnknown::NotRecorded),
+    }
 }
 
 /// A request that read at least half of what it was expected to read.
@@ -729,6 +776,7 @@ mod tests {
             started_at: Some(at(r.start_s)),
             completed_at: Some(at(r.start_s + r.duration_s)),
             prefix_key: r.prefix_key.map(str::to_string),
+            cache_read_reported: None,
             ts: at(r.start_s + r.duration_s),
         }
     }
@@ -973,6 +1021,94 @@ mod tests {
     }
 
     #[test]
+    fn an_unknown_gemini_read_is_not_a_miss_and_stays_out_of_the_hit_rate() {
+        let gemini = |read, uncached, start_s, reported: Option<bool>| {
+            usage(Req {
+                provider: "google-antigravity",
+                model: "model-g",
+                uncached,
+                read,
+                write: 0,
+                start_s,
+                duration_s: 2.0,
+                prefix_key: None,
+            })
+            .with_cache_read_reported(reported)
+        };
+        let report = inspect(&[
+            user(&at(0.0)),
+            // The response omitted the read.
+            gemini(0, 40_000, 0.0, Some(false)),
+            gemini(38_000, 2_500, 5.0, Some(true)),
+            // A reported 0 is a real miss.
+            gemini(0, 42_000, 10.0, Some(true)),
+            // Legacy events: a 0 is ambiguous, a positive read is not.
+            gemini(0, 43_000, 15.0, None),
+            gemini(41_000, 3_000, 20.0, None),
+        ]);
+        let caches = caches(&report);
+
+        assert_eq!(caches[0].read_unknown, Some(ReadUnknown::Omitted));
+        assert_eq!(caches[0].data, CacheData::NotReported);
+        assert_eq!(caches[0].hit_ratio, None);
+        assert_eq!(caches[0].flags, vec![CacheFlag::ReadUnknown]);
+        assert!(caches[0].causes.is_empty());
+
+        assert_eq!(caches[1].read_unknown, None);
+        assert_eq!(caches[1].data, CacheData::Reported);
+        assert_eq!(caches[1].expected_read_tokens, Some(40_000));
+        assert!(caches[1].flags.is_empty());
+
+        assert_eq!(caches[2].read_unknown, None);
+        assert_eq!(caches[2].hit_ratio, Some(0.0));
+        assert_eq!(caches[2].flags, vec![CacheFlag::CacheLost]);
+
+        assert_eq!(caches[3].read_unknown, Some(ReadUnknown::NotRecorded));
+        assert_eq!(caches[3].data, CacheData::NotReported);
+        assert_eq!(caches[3].read_shortfall_tokens, None);
+        assert_eq!(caches[3].flags, vec![CacheFlag::ReadUnknown]);
+
+        assert_eq!(caches[4].read_unknown, None);
+        assert_eq!(caches[4].expected_read_tokens, Some(43_000));
+        assert!(caches[4].flags.is_empty());
+
+        let totals = &report.cache.totals;
+        assert_eq!(totals.requests, 5);
+        assert_eq!(totals.reported_requests, 3);
+        assert_eq!(totals.prompt_tokens, 40_500 + 42_000 + 44_000);
+        assert_eq!(totals.cache_read_tokens, 79_000);
+        assert_eq!(totals.unreported_prompt_tokens, 40_000 + 43_000);
+        assert!((totals.hit_ratio.unwrap() - 79_000.0 / 126_500.0).abs() < 1e-9);
+        assert_eq!(totals.flag_counts.get(&CacheFlag::ReadUnknown), Some(&2));
+        assert_eq!(totals.flag_counts.get(&CacheFlag::CacheLost), Some(&1));
+        assert_eq!(report.cache.models[0].data, CacheData::Reported);
+
+        let omitted = serde_json::to_value(caches[0]).unwrap();
+        assert_eq!(omitted["read_unknown"], json!("omitted"));
+        assert_eq!(omitted["flags"], json!(["read_unknown"]));
+        assert!(omitted.get("read_reported").is_none());
+        let legacy = serde_json::to_value(caches[3]).unwrap();
+        assert_eq!(legacy["read_unknown"], json!("not_recorded"));
+        assert!(
+            serde_json::to_value(caches[1])
+                .unwrap()
+                .get("read_unknown")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn a_legacy_zero_on_a_route_that_always_reports_stays_known() {
+        let report = inspect(&thread(&[
+            req(3, 30_000, 2_000, 0.0),
+            req(5, 0, 32_000, 5.0),
+        ]));
+        let lost = caches(&report)[1];
+        assert_eq!(lost.read_unknown, None);
+        assert_eq!(lost.flags, vec![CacheFlag::CacheLost]);
+    }
+
+    #[test]
     fn small_prompts_below_the_cacheable_minimum_are_not_flagged() {
         let report = inspect(&thread(&[req(800, 0, 0, 0.0), req(900, 0, 0, 5.0)]));
         let second = caches(&report)[1];
@@ -1108,6 +1244,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_read_reported: None,
                 ts: "2025-01-01T10:00:01Z".to_string(),
             },
             ThreadEvent::Usage {
@@ -1122,6 +1259,7 @@ mod tests {
                 started_at: None,
                 completed_at: None,
                 prefix_key: None,
+                cache_read_reported: None,
                 ts: "2025-01-01T10:00:02Z".to_string(),
             },
         ];

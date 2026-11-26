@@ -234,6 +234,7 @@ impl From<SseUsage> for Usage {
             output_tokens: u.output,
             cache_read_input_tokens: u.cache_read,
             cache_creation_input_tokens: u.cache_write,
+            cache_read_reported: None,
         }
     }
 }
@@ -315,6 +316,7 @@ impl From<SsePartialUsage> for UsageDelta {
             output_tokens: u.output,
             cache_read_input_tokens: u.cache_read,
             cache_creation_input_tokens: u.cache_write,
+            cache_read_reported: None,
         }
     }
 }
@@ -644,6 +646,7 @@ data: {"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_toke
                     output_tokens: Some(89),
                     cache_read_input_tokens: None,
                     cache_creation_input_tokens: None,
+                    cache_read_reported: None,
                 })
             }
         );

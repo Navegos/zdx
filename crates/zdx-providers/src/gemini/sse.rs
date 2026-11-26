@@ -35,6 +35,10 @@ pub struct GeminiSseParser<S> {
     saw_tool: bool,
     emitted_tool_calls: HashSet<String>,
     final_usage: Option<Usage>,
+    /// Latest cache-read count a usage chunk reported. A chunk without one
+    /// leaves it unchanged; `None` until a chunk reports it, and the read is
+    /// unknown (not 0) while it stays `None`.
+    reported_cache_read: Option<u64>,
     final_finish_reason: Option<String>,
     emitted_done: bool,
 }
@@ -77,6 +81,7 @@ impl<S> GeminiSseParser<S> {
             saw_tool: false,
             emitted_tool_calls: HashSet::new(),
             final_usage: None,
+            reported_cache_read: None,
             final_finish_reason: None,
             emitted_done: false,
         }
@@ -186,16 +191,20 @@ impl<S> GeminiSseParser<S> {
         let cached_from_details = usage
             .get("cacheTokensDetails")
             .and_then(|v| v.as_array())
-            .map_or(0, |details| {
+            .map(|details| {
                 details
                     .iter()
                     .filter_map(|item| item.get("tokenCount").and_then(serde_json::Value::as_u64))
                     .sum::<u64>()
             });
-        let cached = usage
+        if let Some(cached) = usage
             .get("cachedContentTokenCount")
             .and_then(serde_json::Value::as_u64)
-            .unwrap_or(cached_from_details);
+            .or(cached_from_details)
+        {
+            self.reported_cache_read = Some(cached);
+        }
+        let cached = self.reported_cache_read.unwrap_or(0);
         // Cached tokens are already included in `promptTokenCount`; subtract them
         // to avoid double-counting (they're reported separately in
         // `cache_read_input_tokens`). `toolUsePromptTokenCount` is input-side but
@@ -206,6 +215,7 @@ impl<S> GeminiSseParser<S> {
             output_tokens: completion.saturating_add(thoughts),
             cache_read_input_tokens: cached,
             cache_creation_input_tokens: 0,
+            cache_read_reported: Some(self.reported_cache_read.is_some()),
         });
     }
 
@@ -1690,6 +1700,111 @@ mod tests {
         );
         assert_eq!(usage.cache_read_input_tokens, 20);
         assert_eq!(usage.cache_creation_input_tokens, 0);
+        assert_eq!(usage.cache_read_reported, Some(true));
+    }
+
+    fn final_usage_of(chunks: &[serde_json::Value]) -> Usage {
+        let mut parser = create_test_parser();
+        for chunk in chunks {
+            parser.handle_chunk(chunk.clone()).unwrap();
+        }
+        let started: Vec<_> = parser
+            .pending
+            .drain(..)
+            .filter_map(|event| match event {
+                StreamEvent::MessageStart { usage, .. } => Some(usage),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(started.len(), 1, "one MessageStart per response");
+        started[0].clone()
+    }
+
+    fn usage_chunk(usage: serde_json::Value, finish: bool) -> serde_json::Value {
+        let mut candidate = json!({ "content": { "parts": [{ "text": "x" }] } });
+        if finish {
+            candidate["finishReason"] = json!("STOP");
+        }
+        // Antigravity wraps the Gemini payload in `response`.
+        let mut chunk = json!({ "response": { "candidates": [candidate] } });
+        chunk["response"]["usageMetadata"] = usage;
+        chunk
+    }
+
+    /// Test: a response without `cachedContentTokenCount` (or
+    /// `cacheTokensDetails`) records its read as unknown, not as a reported 0;
+    /// an explicit 0 and a positive count are reported.
+    #[test]
+    fn test_usage_tells_an_omitted_cache_read_from_a_reported_zero() {
+        let omitted = final_usage_of(&[usage_chunk(
+            json!({ "promptTokenCount": 40_000, "candidatesTokenCount": 5 }),
+            true,
+        )]);
+        assert_eq!(omitted.cache_read_input_tokens, 0);
+        assert_eq!(omitted.cache_read_reported, Some(false));
+        assert_eq!(omitted.input_tokens, 40_000);
+
+        let zero = final_usage_of(&[usage_chunk(
+            json!({ "promptTokenCount": 40_000, "candidatesTokenCount": 5, "cachedContentTokenCount": 0 }),
+            true,
+        )]);
+        assert_eq!(zero.cache_read_input_tokens, 0);
+        assert_eq!(zero.cache_read_reported, Some(true));
+
+        let positive = final_usage_of(&[usage_chunk(
+            json!({ "promptTokenCount": 40_000, "candidatesTokenCount": 5, "cachedContentTokenCount": 32_000 }),
+            true,
+        )]);
+        assert_eq!(positive.cache_read_input_tokens, 32_000);
+        assert_eq!(positive.input_tokens, 8_000);
+        assert_eq!(positive.cache_read_reported, Some(true));
+
+        let details = final_usage_of(&[usage_chunk(
+            json!({ "promptTokenCount": 100, "cacheTokensDetails": [] }),
+            true,
+        )]);
+        assert_eq!(details.cache_read_input_tokens, 0);
+        assert_eq!(details.cache_read_reported, Some(true));
+    }
+
+    /// Test: across several usage chunks of one response, a chunk without the
+    /// cache-read count leaves the last reported count in place, and a later
+    /// report makes an earlier omission known.
+    #[test]
+    fn test_usage_keeps_the_cache_read_across_chunks() {
+        let later_omits = final_usage_of(&[
+            usage_chunk(
+                json!({ "promptTokenCount": 50_000, "cachedContentTokenCount": 45_000 }),
+                false,
+            ),
+            usage_chunk(
+                json!({ "promptTokenCount": 50_000, "candidatesTokenCount": 9 }),
+                true,
+            ),
+        ]);
+        assert_eq!(later_omits.cache_read_input_tokens, 45_000);
+        assert_eq!(later_omits.input_tokens, 5_000);
+        assert_eq!(later_omits.cache_read_reported, Some(true));
+
+        let later_reports = final_usage_of(&[
+            usage_chunk(json!({ "promptTokenCount": 50_000 }), false),
+            usage_chunk(
+                json!({ "promptTokenCount": 50_000, "candidatesTokenCount": 9, "cachedContentTokenCount": 0 }),
+                true,
+            ),
+        ]);
+        assert_eq!(later_reports.cache_read_input_tokens, 0);
+        assert_eq!(later_reports.cache_read_reported, Some(true));
+
+        let never = final_usage_of(&[
+            usage_chunk(json!({ "promptTokenCount": 50_000 }), false),
+            usage_chunk(
+                json!({ "promptTokenCount": 50_000, "candidatesTokenCount": 9 }),
+                true,
+            ),
+        ]);
+        assert_eq!(never.cache_read_reported, Some(false));
+        assert_eq!(never.input_tokens, 50_000);
     }
 
     /// Test: After a chunk with `finishReason` has already emitted the completion

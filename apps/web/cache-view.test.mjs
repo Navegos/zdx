@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { cacheRequests, flagRows, gap, hitState, percent, tokens, usd, worstFlag } from "./src/lib/cacheView.ts";
+import {
+  cacheRequests,
+  FLAG_INFO,
+  flagRows,
+  gap,
+  hitState,
+  percent,
+  READ_UNKNOWN_TEXT,
+  tokens,
+  usd,
+  worstFlag,
+} from "./src/lib/cacheView.ts";
 
 const model = (key, flags, extra = {}) => ({
   key,
@@ -53,8 +64,42 @@ test("flag rows rank by severity, then shortfall cost, and fold no-data per mode
   ]);
 });
 
+test("unknown cache reads fold per model, apart from no-data rows", () => {
+  const unknown = (key, name) => ({
+    ...model(key, ["read_unknown"], { model: name }),
+    cache: { flags: ["read_unknown"], causes: [], data: "not_reported", read_unknown: "omitted" },
+  });
+  const rows = flagRows(
+    cacheRequests({
+      turns: [
+        {
+          index: 1,
+          spans: [
+            unknown("u1", "model-g"),
+            unknown("u2", "model-g"),
+            model("n1", ["no_cache_data"], { model: "model-g" }),
+            unknown("u3", "model-h"),
+            model("c1", ["cold_start"], { model: "model-g" }),
+          ],
+        },
+      ],
+    }),
+  );
+  expect(rows.map((r) => [r.request.span.key, r.flag, r.count])).toEqual([
+    ["c1", "cold_start", 1],
+    ["u1", "read_unknown", 2],
+    ["u3", "read_unknown", 1],
+    ["n1", "no_cache_data", 1],
+  ]);
+  expect(FLAG_INFO.read_unknown.tone).toBe("muted");
+  expect(READ_UNKNOWN_TEXT.omitted).toContain("did not include");
+  expect(READ_UNKNOWN_TEXT.not_recorded).toContain("may not be a real 0");
+  expect(hitState({ data: "not_reported", read_unknown: "omitted" })).toBe("unreported");
+});
+
 test("worst flag picks the most serious one", () => {
   expect(worstFlag(["cold_start", "write_spike"])).toBe("write_spike");
+  expect(worstFlag(["read_unknown", "cold_start"])).toBe("cold_start");
   expect(worstFlag([])).toBeUndefined();
 });
 
