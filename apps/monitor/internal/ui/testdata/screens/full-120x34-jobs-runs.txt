@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Services  4 Config  5 Jobs 2!  6 Usage  7 Logs  8 Background
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs 2!  7 Background  8 Logs
 
  Jobs › daily-report  recent runs, newest first · esc back
   scheduled · 0 8 * * 1-5 · next Sun 15 Nov 08:00 (in 17h 30m)

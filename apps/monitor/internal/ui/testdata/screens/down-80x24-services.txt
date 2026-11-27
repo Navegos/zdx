@@ -1,4 +1,4 @@
- 1 Agents  2 Threads  3 Svcs !  4 Config  5 Jobs  6 Usage  7 Logs  8 Procs
+ 1 Agents  2 Threads  3 Svcs !  4 Config  5 Usage  6 Jobs  7 Procs  8 Logs
 
  Services  launchd · read only
      SERVICE    STATUS     PID  UPTIME  LAUNCHD

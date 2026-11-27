@@ -47,7 +47,7 @@ func quotaFrame(t *testing.T, scenario fixture.Scenario, width int, answers ...q
 	m := New(ctx, &quotaBackend{Backend: fixture.New(scenario, clock), answers: answers}, Options{Root: "/r", Home: "/h", Now: clock})
 	m.Update(tea.WindowSizeMsg{Width: width, Height: 40})
 	pump(m, m.refresh(clock()))
-	_, cmd := m.Update(key("6"))
+	_, cmd := m.Update(key("5"))
 	pump(m, cmd)
 	return m, func() string { return strings.Join(strings.Fields(stripANSI(m.render())), " ") }
 }

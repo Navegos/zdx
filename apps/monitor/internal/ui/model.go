@@ -23,15 +23,15 @@ const (
 	tabThreads
 	tabServices
 	tabConfig
-	tabJobs
 	tabUsage
-	tabLogs
+	tabJobs
 	tabBackground
+	tabLogs
 	tabCount
 )
 
 func (t tab) label() string {
-	return [...]string{"Agents", "Threads", "Services", "Config", "Jobs", "Usage", "Logs", "Background"}[t]
+	return [...]string{"Agents", "Threads", "Services", "Config", "Usage", "Jobs", "Background", "Logs"}[t]
 }
 
 // Options are the monitor's settings, shown in the header.

@@ -347,7 +347,7 @@ func TestViewsRootMismatchIsShown(t *testing.T) {
 	if out := plain(m); strings.Contains(out, "scope") || strings.Contains(out, "/elsewhere") {
 		t.Fatalf("the Agents tab does not depend on the views root:\n%s", out)
 	}
-	for _, k := range []string{"6", "4"} {
+	for _, k := range []string{"5", "4"} {
 		_, cmd := m.Update(key(k))
 		pump(m, cmd)
 		if foot := lastLine(plain(m)); !strings.Contains(foot, "! scope /elsewhere/Documents · ● connected · ? help") {
@@ -579,7 +579,7 @@ func TestLogsDoNotWaitForAStalledServiceStatusOrTheEngine(t *testing.T) {
 		t.Fatalf("a stalled service status must show as loading, not as a state\n%s", services)
 	}
 
-	_, cmd = m.Update(key("7"))
+	_, cmd = m.Update(key("8"))
 	pump(m, cmd)
 	logs := plain(m)
 	for _, want := range []string{"Skill skipped", "○ disconnected"} {
@@ -602,7 +602,7 @@ func TestLogsFilterByLevelAndQuery(t *testing.T) {
 		}}, nil
 	}}
 	m, _ := newModel(t, f)
-	_, cmd := m.Update(key("7"))
+	_, cmd := m.Update(key("8"))
 	pump(m, cmd)
 	if got := len(m.logs.visible); got != 3 {
 		t.Fatalf("the continuation belongs to the warning entry; visible %d", got)
@@ -638,7 +638,7 @@ func TestLogEntryOpensInFullAndKeepsPlace(t *testing.T) {
 	}}
 	m, _ := newModel(t, f)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
-	_, cmd := m.Update(key("7"))
+	_, cmd := m.Update(key("8"))
 	pump(m, cmd)
 	m.Update(key("k"))
 	if m.logs.follow {
@@ -875,7 +875,7 @@ func TestAttachmentOnlyMessageShowsItsFiles(t *testing.T) {
 // TestTabOrderMatchesKeysAndCycling: number keys, the tab bar, and tab /
 // shift+tab cycling all follow one order.
 func TestTabOrderMatchesKeysAndCycling(t *testing.T) {
-	order := []string{"Agents", "Threads", "Services", "Config", "Jobs", "Usage", "Logs", "Background"}
+	order := []string{"Agents", "Threads", "Services", "Config", "Usage", "Jobs", "Background", "Logs"}
 	m, _ := newModel(t, &fake{})
 	m.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
 	bar := strings.SplitN(plain(m), "\n", 2)[0]
@@ -896,7 +896,7 @@ func TestTabOrderMatchesKeysAndCycling(t *testing.T) {
 		}
 	}
 	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab, Mod: tea.ModShift}))
-	if got := m.tab.label(); got != "Background" {
+	if got := m.tab.label(); got != "Logs" {
 		t.Fatalf("shift+tab from Agents: %s", got)
 	}
 }
