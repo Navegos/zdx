@@ -22,16 +22,16 @@ const (
 	tabAgents tab = iota
 	tabThreads
 	tabServices
+	tabConfig
 	tabJobs
 	tabUsage
 	tabLogs
 	tabBackground
-	tabConfig
 	tabCount
 )
 
 func (t tab) label() string {
-	return [...]string{"Agents", "Threads", "Services", "Jobs", "Usage", "Logs", "Background", "Config"}[t]
+	return [...]string{"Agents", "Threads", "Services", "Config", "Jobs", "Usage", "Logs", "Background"}[t]
 }
 
 // Options are the monitor's settings, shown in the header.

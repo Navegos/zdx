@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -346,7 +347,7 @@ func TestViewsRootMismatchIsShown(t *testing.T) {
 	if out := plain(m); strings.Contains(out, "scope") || strings.Contains(out, "/elsewhere") {
 		t.Fatalf("the Agents tab does not depend on the views root:\n%s", out)
 	}
-	for _, k := range []string{"5", "8"} {
+	for _, k := range []string{"6", "4"} {
 		_, cmd := m.Update(key(k))
 		pump(m, cmd)
 		if foot := lastLine(plain(m)); !strings.Contains(foot, "! scope /elsewhere/Documents · ● connected · ? help") {
@@ -578,7 +579,7 @@ func TestLogsDoNotWaitForAStalledServiceStatusOrTheEngine(t *testing.T) {
 		t.Fatalf("a stalled service status must show as loading, not as a state\n%s", services)
 	}
 
-	_, cmd = m.Update(key("6"))
+	_, cmd = m.Update(key("7"))
 	pump(m, cmd)
 	logs := plain(m)
 	for _, want := range []string{"Skill skipped", "○ disconnected"} {
@@ -601,7 +602,7 @@ func TestLogsFilterByLevelAndQuery(t *testing.T) {
 		}}, nil
 	}}
 	m, _ := newModel(t, f)
-	_, cmd := m.Update(key("6"))
+	_, cmd := m.Update(key("7"))
 	pump(m, cmd)
 	if got := len(m.logs.visible); got != 3 {
 		t.Fatalf("the continuation belongs to the warning entry; visible %d", got)
@@ -637,7 +638,7 @@ func TestLogEntryOpensInFullAndKeepsPlace(t *testing.T) {
 	}}
 	m, _ := newModel(t, f)
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
-	_, cmd := m.Update(key("6"))
+	_, cmd := m.Update(key("7"))
 	pump(m, cmd)
 	m.Update(key("k"))
 	if m.logs.follow {
@@ -868,5 +869,34 @@ func TestAttachmentOnlyMessageShowsItsFiles(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("transcript lacks %q:\n%s", want, out)
 		}
+	}
+}
+
+// TestTabOrderMatchesKeysAndCycling: number keys, the tab bar, and tab /
+// shift+tab cycling all follow one order.
+func TestTabOrderMatchesKeysAndCycling(t *testing.T) {
+	order := []string{"Agents", "Threads", "Services", "Config", "Jobs", "Usage", "Logs", "Background"}
+	m, _ := newModel(t, &fake{})
+	m.Update(tea.WindowSizeMsg{Width: 200, Height: 30})
+	bar := strings.SplitN(plain(m), "\n", 2)[0]
+	for i, label := range order {
+		m.Update(key(string(rune('1' + i))))
+		if got := m.tab.label(); got != label {
+			t.Fatalf("key %d opens %s, want %s", i+1, got, label)
+		}
+		if !strings.Contains(bar, fmt.Sprintf("%d %s", i+1, label)) {
+			t.Fatalf("tab bar lacks %q: %q", fmt.Sprintf("%d %s", i+1, label), bar)
+		}
+	}
+	m.Update(key("1"))
+	for i := 1; i <= len(order); i++ {
+		m.Update(special(tea.KeyTab))
+		if got, want := m.tab.label(), order[i%len(order)]; got != want {
+			t.Fatalf("tab %d: %s, want %s", i, got, want)
+		}
+	}
+	m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyTab, Mod: tea.ModShift}))
+	if got := m.tab.label(); got != "Background" {
+		t.Fatalf("shift+tab from Agents: %s", got)
 	}
 }

@@ -1,4 +1,4 @@
- 1  2  3  4  5 Usage  6  7  8
+ 1  2  3  4  5  6 Usage  7  8
  Subscription quotas  fetched 0s ago · every 5m · Q refresh
     WINDOW   USED                 RESETS
   Claude (work)  claude-cli · max plan

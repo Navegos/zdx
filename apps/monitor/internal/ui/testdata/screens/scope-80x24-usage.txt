@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Svcs  4 Jobs  5 Usage  6 Logs  7 Procs  8 Config
+ 1 Agents 6  2 Threads  3 Svcs  4 Config  5 Jobs  6 Usage  7 Logs  8 Procs
 
  Subscription quotas  fetched 0s ago · every 5m · Q refresh
     WINDOW                 USED                 RESETS

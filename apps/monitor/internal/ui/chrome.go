@@ -190,7 +190,7 @@ func (m *Model) badge(t tab) (string, bool) {
 	return "", false
 }
 
-var shortLabels = [...]string{"Agents", "Threads", "Svcs", "Jobs", "Usage", "Logs", "Procs", "Config"}
+var shortLabels = [...]string{"Agents", "Threads", "Svcs", "Config", "Jobs", "Usage", "Logs", "Procs"}
 
 // tabBar fits the tabs to width: full labels with badges, then without
 // badges, then short labels.
@@ -410,13 +410,13 @@ func (m *Model) helpLines() []string {
 		"  " + bold.Render("Tabs"),
 		key("Agents  ↵", "open the selected run's transcript"),
 		key("Threads  ↵  t", "open transcript · all threads or workers only"),
+		key("Config  ↵ x / [ ]", "edit · reset · find a scope by typing · previous/next scope"),
 		key("Jobs  ↵ R t", "run history · run now (asks first) · last run's thread"),
 		key("Job runs  ↵ R esc", "open the run's thread · run now · back to the jobs"),
 		key("Usage  Q  [ ]", "fetch quotas now · token window 1/7/30/90/365 days"),
 		key("Usage  m  p", "daily chart: tokens, tokens without cache reads, or requests · split by provider"),
 		key("Logs  ↵ l / esc [ ] G", "open entry · level · filter text · clear · older/newer day · follow"),
 		key("Log entry  n p  esc", "next/previous entry · back to the list in the same place"),
-		key("Config  ↵ x / [ ]", "edit · reset · find a scope by typing · previous/next scope"),
 		"",
 		"  " + bold.Render("Transcript"),
 		key("n p  tab", "next/previous tool"),

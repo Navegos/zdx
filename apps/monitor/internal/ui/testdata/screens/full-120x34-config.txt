@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background 3  8 Config
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Jobs  6 Usage  7 Logs  8 Background 3
 
  Config  ↵ edit · x reset · writes /Users/example/Documents/.zdx/config.toml
   Default    claude-cli:claude-opus-5-5@high via mode:deep · thinking high · 3 modes · subagents on
