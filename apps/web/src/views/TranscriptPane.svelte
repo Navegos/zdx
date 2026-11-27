@@ -109,9 +109,9 @@
   <button
     type="button"
     onclick={() => (showWork = !showWork)}
-    class="rounded-sm px-2 py-0.5 font-mono text-xxs text-muted-foreground hover:bg-accent"
+    class="rounded-sm px-2 py-0.5 text-xs text-muted-foreground hover:bg-accent"
   >
-    {showWork ? "showing all" : "answers only"}
+    {showWork ? "Hide agent work" : "Show agent work"}
   </button>
 </div>
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { WorkNode, UsageNode } from "$lib/transcript";
+  import type { WorkNode } from "$lib/transcript";
   import { formatDuration } from "$lib/transcript";
   import { selectionChanged } from "$lib/telegram";
   import ToolLine from "./ToolLine.svelte";
@@ -26,17 +26,6 @@
   function toggle() {
     userOpen = !open;
     selectionChanged();
-  }
-
-  function tokens(n: number): string {
-    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
-    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
-    return String(n);
-  }
-
-  function usageDetail(u: UsageNode["activity"]): string {
-    const total = tokens(u.input_tokens + u.output_tokens);
-    return u.model ? `${total} tokens · ${u.model}` : `${total} tokens`;
   }
 </script>
 
@@ -79,19 +68,6 @@
                 {item.text}
               </div>
             {/if}
-          </Collapse>
-        {:else}
-          <Collapse label="usage" detail={usageDetail(item.activity)}>
-            <dl class="grid grid-cols-2 gap-x-4 gap-y-1 font-mono text-xxs">
-              <dt class="text-muted-foreground">input</dt>
-              <dd class="m-0 text-right">{item.activity.input_tokens.toLocaleString()}</dd>
-              <dt class="text-muted-foreground">output</dt>
-              <dd class="m-0 text-right">{item.activity.output_tokens.toLocaleString()}</dd>
-              <dt class="text-muted-foreground">cache read</dt>
-              <dd class="m-0 text-right">{item.activity.cache_read_tokens.toLocaleString()}</dd>
-              <dt class="text-muted-foreground">cache write</dt>
-              <dd class="m-0 text-right">{item.activity.cache_write_tokens.toLocaleString()}</dd>
-            </dl>
           </Collapse>
         {/if}
       {/each}

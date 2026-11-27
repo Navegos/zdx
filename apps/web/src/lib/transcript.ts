@@ -18,6 +18,7 @@ import type {
   ToolRunningActivity,
   ToolUseActivity,
   ToolView,
+  UsageActivity,
 } from "./types";
 
 export interface ToolNode {
@@ -62,13 +63,7 @@ export interface ReasoningNode {
   redacted: boolean;
 }
 
-export interface UsageNode {
-  kind: "usage";
-  key: string;
-  activity: Extract<ThreadActivity, { type: "usage" }>;
-}
-
-export type WorkItem = ToolNode | GroupNode | ReasoningNode | UsageNode;
+export type WorkItem = ToolNode | GroupNode | ReasoningNode;
 
 export interface WorkNode {
   kind: "work";
@@ -276,6 +271,11 @@ export function findToolNode(
 
 /* --------------------------------- grouping --------------------------------- */
 
+/** Still running: kept as its own row so the live call stays visible. */
+function isLive(node: ToolNode): boolean {
+  return !!node.running && !node.running.completed_at;
+}
+
 function foldRuns(items: WorkItem[]): WorkItem[] {
   const out: WorkItem[] = [];
   let i = 0;
@@ -283,7 +283,7 @@ function foldRuns(items: WorkItem[]): WorkItem[] {
   while (i < items.length) {
     const item = items[i];
 
-    if (item.kind !== "tool") {
+    if (item.kind !== "tool" || isLive(item)) {
       out.push(item);
       i++;
       continue;
@@ -295,7 +295,7 @@ function foldRuns(items: WorkItem[]): WorkItem[] {
       const run: ToolNode[] = [];
       while (j < items.length) {
         const next = items[j];
-        if (next.kind !== "tool" || !EXPLORE.has(next.name)) break;
+        if (next.kind !== "tool" || isLive(next) || !EXPLORE.has(next.name)) break;
         run.push(next);
         j++;
       }
@@ -323,7 +323,7 @@ function foldRuns(items: WorkItem[]): WorkItem[] {
       const run: ToolNode[] = [];
       while (j < items.length) {
         const next = items[j];
-        if (next.kind !== "tool" || next.name !== "bash") break;
+        if (next.kind !== "tool" || isLive(next) || next.name !== "bash") break;
         run.push(next);
         j++;
       }
@@ -349,11 +349,11 @@ function foldRuns(items: WorkItem[]): WorkItem[] {
 }
 
 /** Wall-clock estimate for a turn: model time plus tool time. */
-function workDuration(items: WorkItem[]): number {
+function workDuration(items: WorkItem[], usage: UsageActivity[]): number {
   let total = 0;
+  for (const u of usage) total += u.duration_ms ?? 0;
   for (const item of items) {
-    if (item.kind === "usage") total += item.activity.duration_ms ?? 0;
-    else if (item.kind === "tool") total += item.result?.duration_ms ?? 0;
+    if (item.kind === "tool") total += item.result?.duration_ms ?? 0;
     else if (item.kind === "group")
       for (const t of item.items) total += t.result?.duration_ms ?? 0;
   }
@@ -364,18 +364,24 @@ export function buildNodes(activity: ThreadActivity[]): Node[] {
   const tools = pairTools(activity);
   const nodes: Node[] = [];
   let pending: WorkItem[] = [];
+  // Usage events only feed the turn's duration. Token counts live in the
+  // Agent and Trajectory tabs, and as items they would split folded runs.
+  let pendingUsage: UsageActivity[] = [];
 
   const flush = () => {
-    if (pending.length === 0) return;
-    const items = foldRuns(pending);
-    nodes.push({
-      kind: "work",
-      key: `work:${pending[0].key}`,
-      durationMs: workDuration(items),
-      running: pending.some((p) => p.kind === "tool" && !!p.running),
-      items,
-    });
+    // A turn with usage but no visible work (a plain answer) gets no divider.
+    if (pending.length > 0) {
+      const items = foldRuns(pending);
+      nodes.push({
+        kind: "work",
+        key: `work:${pending[0].key}`,
+        durationMs: workDuration(items, pendingUsage),
+        running: pending.some((p) => p.kind === "tool" && !!p.running),
+        items,
+      });
+    }
     pending = [];
+    pendingUsage = [];
   };
 
   for (const item of activity) {
@@ -401,7 +407,7 @@ export function buildNodes(activity: ThreadActivity[]): Node[] {
         break;
 
       case "usage":
-        pending.push({ kind: "usage", key: `usage:${item.sequence}`, activity: item });
+        pendingUsage.push(item);
         break;
 
       case "tool_use":

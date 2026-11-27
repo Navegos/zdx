@@ -109,3 +109,44 @@ test("edit line counts come from the view's diff", () => {
   expect(node.summary.additions).toBe(1);
   expect(node.summary.deletions).toBe(1);
 });
+
+const usage = (sequence, input, output, model = "model-a") => ({
+  type: "usage",
+  sequence,
+  time: "",
+  ts: "",
+  input_tokens: input,
+  output_tokens: output,
+  cache_read_tokens: 0,
+  cache_write_tokens: 0,
+  model,
+  duration_ms: 1000,
+});
+
+test("usage adds no rows, does not split a run of commands, and counts toward duration", () => {
+  const turn = [
+    usage(1, 10, 0),
+    use("c1", 2),
+    result("c1", 3),
+    usage(4, 20, 5),
+    use("c2", 5),
+    result("c2", 6),
+    usage(7, 30, 5, "model-b"),
+  ];
+  const [work] = buildNodes(turn);
+  expect(work.items.map((i) => i.kind)).toEqual(["group"]);
+  expect(work.items[0].label).toBe("Ran 2 commands");
+  expect(work.durationMs).toBe(3000);
+});
+
+test("a live call stays its own row after a folded run", () => {
+  const turn = [use("c1", 1), result("c1", 2), use("c2", 3), result("c2", 4), running("c3", 5)];
+  const [work] = buildNodes(turn);
+  expect(work.items.map((i) => i.kind)).toEqual(["group", "tool"]);
+  expect(work.items[1].running).toBeDefined();
+});
+
+test("usage alone adds no work divider", () => {
+  const nodes = buildNodes([usage(1, 10, 5)]);
+  expect(nodes).toEqual([]);
+});
