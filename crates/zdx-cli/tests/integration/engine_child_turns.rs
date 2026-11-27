@@ -940,6 +940,13 @@ async fn test_child_crash_requeues_an_unread_steer() {
     assert!(last_request.contains("keep this note"), "{last_request}");
     let saved = service.thread_events(&thread);
     assert_eq!(count_text(&saved, "keep this note"), 1, "{saved:?}");
+    // The child saved the message; the service adds only the failure.
+    assert_eq!(
+        user_texts(&saved),
+        ["run it", "keep this note"],
+        "{saved:?}"
+    );
+    assert_eq!(notices(&saved, "turn_failed"), 1, "{saved:?}");
     service.process.kill().await.ok();
 }
 
@@ -1449,5 +1456,194 @@ async fn test_child_image_turn_and_rerun_match_the_in_process_turns() {
     );
     let dir = service.home.path().join("run").join("chat-turns");
     wait_until(|| fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none())).await;
+    service.process.kill().await.ok();
+}
+
+/// Puts `script` at `program` as `just install` puts a new build there:
+/// written beside it, then renamed over it. `{real}` names this build.
+fn install_program(program: &std::path::Path, script: &str) {
+    let next = program.with_extension("new");
+    fs::write(&next, script.replace("{real}", env!("CARGO_BIN_EXE_zdx"))).unwrap();
+    fs::set_permissions(&next, <fs::Permissions as PermissionsExt>::from_mode(0o755)).unwrap();
+    fs::rename(&next, program).unwrap();
+}
+
+/// Every line `conn` gets until the service closes it.
+async fn rest_of(conn: &mut Conn) -> Vec<Value> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let mut rest = Vec::new();
+        while let Some(line) = conn.lines.next_line().await.unwrap() {
+            rest.push(serde_json::from_str(&line).unwrap());
+        }
+        rest
+    })
+    .await
+    .expect("the connection closed")
+}
+
+fn notices(saved: &[Value], kind: &str) -> usize {
+    saved
+        .iter()
+        .filter(|event| event["type"] == "notice" && event["kind"] == kind)
+        .count()
+}
+
+fn user_texts(saved: &[Value]) -> Vec<String> {
+    saved
+        .iter()
+        .filter(|event| event["type"] == "message" && event["role"] == "user")
+        .filter_map(|event| event["text"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// The child dies after it wrote the turn's `turn_finished` (the turn is on
+/// disk) but before `"persisted"`. The saved, successful turn is what the
+/// subscriber gets: one `turn_finished`, completed, and no failure saved.
+#[tokio::test]
+async fn test_child_death_after_the_saved_turn_keeps_its_result() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(answer_with(None, "SAVED-ANSWER"))
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+    install_program(
+        &program,
+        "#!/bin/sh\n\"{real}\" \"$@\" | while IFS= read -r line; do\n  \
+         [ \"$line\" = '\"persisted\"' ] && exit 0\n  printf '%s\\n' \"$line\"\ndone\n",
+    );
+
+    let mut conn = service
+        .open(&service.submit(None, "answer me", "turn"))
+        .await;
+    let thread = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events = conn.agent_events().await;
+    let finished = events.last().unwrap();
+    assert_eq!(finished["status"]["status"], "completed", "{events:?}");
+    assert_eq!(finished["final_text"], "SAVED-ANSWER");
+    let rest = rest_of(&mut conn).await;
+    assert!(
+        !rest
+            .iter()
+            .any(|line| line["event"]["event"]["type"] == "turn_finished"),
+        "a second outcome: {rest:?}"
+    );
+    let saved = service.thread_events(&thread);
+    assert_eq!(notices(&saved, "turn_failed"), 0, "{saved:?}");
+    assert_eq!(count_text(&saved, "SAVED-ANSWER"), 1, "{saved:?}");
+    assert_eq!(user_texts(&saved), ["answer me"]);
+    service.process.kill().await.ok();
+}
+
+/// The child fails before it records the message (here: a build that
+/// refuses its arguments). The service saves the message and the failure,
+/// as a turn in the service saves a turn that could not start, so a rerun
+/// (the TUI's and the bot's retry) answers this message, not the one before.
+#[tokio::test]
+async fn test_child_failure_before_the_message_is_saved_saves_it_for_the_rerun() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(String::from_utf8_lossy(&req.body).to_string());
+            sse_response(&text_sse(&format!("ANSWER-{}", bodies.len())))
+        })
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+
+    let (reply, first) = service.chat_turn(None, "OLDER-MESSAGE").await;
+    let thread = reply["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(first.last().unwrap()["final_text"], "ANSWER-1");
+
+    install_program(
+        &program,
+        "#!/bin/sh\necho \"error: unexpected argument '--from-the-future'\" >&2\nexit 2\n",
+    );
+    let mut conn = service
+        .open(&service.submit(Some(&thread), "NEWER-MESSAGE", "turn"))
+        .await;
+    conn.submitted().await;
+    let failed = conn.agent_events().await;
+    assert_eq!(
+        failed.last().unwrap()["status"]["status"],
+        "failed",
+        "{failed:?}"
+    );
+    let rest = rest_of(&mut conn).await;
+    assert!(
+        !rest
+            .iter()
+            .any(|line| line["event"]["event"]["type"] == "turn_finished"),
+        "a second outcome: {rest:?}"
+    );
+    let saved = service.thread_events(&thread);
+    assert_eq!(
+        user_texts(&saved),
+        ["OLDER-MESSAGE", "NEWER-MESSAGE"],
+        "{saved:?}"
+    );
+    assert_eq!(notices(&saved, "turn_failed"), 1, "{saved:?}");
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        1,
+        "the failed turn sent nothing"
+    );
+
+    // A rerun that fails the same way adds its failure and no message.
+    let mut rerun = service.submit(Some(&thread), "", "turn");
+    rerun["rerun"] = json!(true);
+    let mut conn = service.open(&rerun).await;
+    conn.submitted().await;
+    let failed = conn.agent_events().await;
+    assert_eq!(failed.last().unwrap()["status"]["status"], "failed");
+    let saved = service.thread_events(&thread);
+    assert_eq!(
+        user_texts(&saved),
+        ["OLDER-MESSAGE", "NEWER-MESSAGE"],
+        "{saved:?}"
+    );
+    assert_eq!(notices(&saved, "turn_failed"), 2, "{saved:?}");
+
+    install_program(&program, "#!/bin/sh\nexec \"{real}\" \"$@\"\n");
+    let mut rerun = service.submit(Some(&thread), "", "turn");
+    rerun["rerun"] = json!(true);
+    let mut conn = service.open(&rerun).await;
+    conn.submitted().await;
+    let again = conn.agent_events().await;
+    assert_eq!(again.last().unwrap()["final_text"], "ANSWER-2", "{again:?}");
+    let request: Value = serde_json::from_str(&bodies.lock().unwrap()[1]).unwrap();
+    let last = request["messages"].as_array().unwrap().last().unwrap();
+    assert!(
+        last.to_string().contains("NEWER-MESSAGE"),
+        "the rerun answers the newer message: {last}"
+    );
+    let saved = service.thread_events(&thread);
+    assert_eq!(
+        user_texts(&saved),
+        ["OLDER-MESSAGE", "NEWER-MESSAGE"],
+        "{saved:?}"
+    );
     service.process.kill().await.ok();
 }

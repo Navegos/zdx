@@ -43,6 +43,7 @@ use crate::core::agent::{AgentEventTx, create_event_channel};
 use crate::core::events::AgentEvent;
 use crate::core::steer::{SteerFile, SteerInbox, SteerItem, SteerSource};
 use crate::core::thread_lease::ThreadRunLease;
+use crate::core::thread_persistence::ThreadEvent;
 
 /// How long a cancelled child gets to save its interrupted turn.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
@@ -55,7 +56,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildLine {
-    /// An agent event of the turn, in order.
+    /// An agent event of the turn, in order. `TurnFinished` comes last, and
+    /// only once the turn is on disk.
     Event(Box<AgentEvent>),
     /// The turn is on disk and every event and steer report was written.
     Persisted,
@@ -144,6 +146,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     write_private(&files.input, &serde_json::to_vec(&input)?)
         .with_context(|| format!("write {}", files.input.display()))?;
 
+    let saved_lines = line_count(&thread_file(&thread_id));
     let program = std::env::current_exe().context("locate the zdx binary")?;
     let mut command = SupervisedCommand::new(&program);
     command
@@ -182,6 +185,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     let mut lines = BufReader::new(stdout).lines();
     let mut injected: HashSet<String> = HashSet::new();
     let mut persisted = false;
+    let mut finished = false;
     let mut interrupted_at: Option<tokio::time::Instant> = None;
     let mut steer_tick = tokio::time::interval(STEER_POLL);
     loop {
@@ -196,8 +200,12 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
                 let Ok(Some(line)) = line else { break };
                 match serde_json::from_str::<ChildLine>(&line) {
                     Ok(ChildLine::Event(event)) => {
-                        if let AgentEvent::UserMessageInjected { id, .. } = &*event {
-                            injected.insert(id.clone());
+                        match &*event {
+                            AgentEvent::UserMessageInjected { id, .. } => {
+                                injected.insert(id.clone());
+                            }
+                            AgentEvent::TurnFinished { .. } => finished = true,
+                            _ => {}
                         }
                         let _ = events.send(Arc::new(*event));
                     }
@@ -241,6 +249,12 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     let _ = child.wait().await;
     let stderr = stderr_task.await.unwrap_or_default();
     files.remove();
+    if finished {
+        // Its `TurnFinished` is the saved outcome; only the line after it
+        // is missing.
+        tracing::warn!(thread = %thread_id, "The chat turn process exited after its turn was saved");
+        return Ok(());
+    }
     let tail: String = stderr
         .lines()
         .rev()
@@ -250,7 +264,69 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         .rev()
         .collect::<Vec<_>>()
         .join("\n");
-    anyhow::bail!("the chat turn process exited before the turn was saved: {tail}")
+    let err = anyhow::anyhow!("the chat turn process exited before the turn was saved: {tail}");
+    // The child is gone and the lease is still this turn's, so nothing else
+    // wrote the thread since `saved_lines`.
+    let written = events_after(&thread_file(&thread_id), saved_lines);
+    let input_saved = written
+        .iter()
+        .any(|event| matches!(event, ThreadEvent::Message { role, .. } if role == "user"));
+    let failure_saved = written.iter().any(|event| {
+        matches!(event, ThreadEvent::Notice { kind, .. } if *kind == zdx_types::NoticeKind::TurnFailed)
+    });
+    if !failure_saved {
+        let unsaved =
+            (!input.rerun && !input_saved).then_some((input.text, input.images.as_slice()));
+        super::runtime::save_unfinished_turn(
+            &thread_id,
+            &config_root,
+            client,
+            unsaved,
+            lease,
+            &err,
+        );
+    }
+    Err(err)
+}
+
+fn thread_file(thread_id: &str) -> PathBuf {
+    crate::core::thread_persistence::Thread::with_id(thread_id.to_string())
+        .map(|thread| thread.path().clone())
+        .unwrap_or_default()
+}
+
+/// Lines in the thread file, counted as [`events_after`] skips them (a
+/// missing file has none). A meta rewrite keeps the count.
+fn line_count(path: &std::path::Path) -> usize {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return 0;
+    };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = Vec::new();
+    let mut count = 0;
+    while reader
+        .read_until(b'\n', &mut line)
+        .is_ok_and(|read| read > 0)
+    {
+        count += 1;
+        line.clear();
+    }
+    count
+}
+
+/// The events of the thread file after its first `skip` lines.
+fn events_after(path: &std::path::Path, skip: usize) -> Vec<ThreadEvent> {
+    use std::io::BufRead as _;
+    let Ok(file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    std::io::BufReader::new(file)
+        .lines()
+        .skip(skip)
+        .map_while(Result::ok)
+        .filter_map(|line| serde_json::from_str(&line).ok())
+        .collect()
 }
 
 /// Writes `bytes` to a new file only this user can read: it holds the
@@ -383,8 +459,6 @@ pub struct ChildTurnArgs {
 /// `TurnFinished` event, not an error.
 #[cfg(unix)]
 pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
-    use std::io::Write as _;
-
     let lease = Arc::new(ThreadRunLease::adopt_inherited(
         &args.thread_id,
         args.run_lease_fd,
@@ -401,29 +475,41 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
         on_interrupt.cancel();
     });
     let (events, mut rx) = create_event_channel();
+    // `TurnFinished` is held back until the turn is on disk, so the service
+    // can take a received one as the saved outcome.
     let printer = tokio::spawn(async move {
         let mut ok = true;
+        let mut finished = None;
         while let Some(event) = rx.recv().await {
             let Some(line) = child_line(&event) else {
                 continue;
             };
-            let mut out = std::io::stdout().lock();
-            ok &= serde_json::to_writer(&mut out, &line).is_ok()
-                && out.write_all(b"\n").is_ok()
-                && out.flush().is_ok();
+            if matches!(event.as_ref(), AgentEvent::TurnFinished { .. }) {
+                finished = Some(line);
+                continue;
+            }
+            ok &= write_line(&line).is_ok();
         }
-        ok
+        (ok, finished)
     });
     run_child(&args, input, events, cancel, Arc::clone(&lease)).await;
-    let events_written = printer.await.unwrap_or(false);
+    let (events_written, finished) = printer.await.unwrap_or((false, None));
     interrupt.abort();
     drop(lease);
     anyhow::ensure!(events_written, "write the chat turn events");
-    let mut out = std::io::stdout().lock();
-    serde_json::to_writer(&mut out, &ChildLine::Persisted)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
+    if let Some(finished) = finished {
+        write_line(&finished)?;
+    }
+    write_line(&ChildLine::Persisted)?;
     Ok(())
+}
+
+fn write_line(line: &ChildLine) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, line)?;
+    out.write_all(b"\n")?;
+    out.flush()
 }
 
 #[cfg(unix)]

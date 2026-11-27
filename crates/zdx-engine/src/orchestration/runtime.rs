@@ -2188,12 +2188,7 @@ pub async fn run_ordinary(turn: OrdinaryTurn) {
         run_lease,
     } = turn;
     let input = (!rerun).then_some((text, images.as_slice()));
-    let layer = match (route, client) {
-        (Some(_), _) => OrdinaryLayer::Telegram,
-        (None, OrdinaryClient::Chat) => OrdinaryLayer::Chat,
-        (None, OrdinaryClient::Acp) => OrdinaryLayer::Acp,
-        (None, OrdinaryClient::Service) => OrdinaryLayer::Exec,
-    };
+    let layer = ordinary_layer(route.is_some(), client);
     let prepared = match prepare_ordinary_turn(&thread_id, &config_root, layer, input, run_lease) {
         Ok(prepared) => prepared,
         Err(err) => {
@@ -2236,6 +2231,47 @@ pub async fn run_ordinary(turn: OrdinaryTurn) {
         cancel,
     )
     .await;
+}
+
+fn ordinary_layer(routed: bool, client: OrdinaryClient) -> OrdinaryLayer {
+    match (routed, client) {
+        (true, _) => OrdinaryLayer::Telegram,
+        (false, OrdinaryClient::Chat) => OrdinaryLayer::Chat,
+        (false, OrdinaryClient::Acp) => OrdinaryLayer::Acp,
+        (false, OrdinaryClient::Service) => OrdinaryLayer::Exec,
+    }
+}
+
+/// Saves an unrouted ordinary turn whose runner stopped before it saved the
+/// turn's message: the message (unless `input` is `None`, a rerun or a
+/// message already saved) and `err` as the turn's failure, as a turn in the
+/// service saves a turn that could not start. A rerun then answers this
+/// message.
+pub(super) fn save_unfinished_turn(
+    thread_id: &str,
+    config_root: &Path,
+    client: OrdinaryClient,
+    input: Option<(String, &[InputImage])>,
+    run_lease: Arc<ThreadRunLease>,
+    err: &anyhow::Error,
+) {
+    if input.is_none() {
+        match Thread::with_id(thread_id.to_string()) {
+            Ok(mut thread) => record_failure(&mut thread, err),
+            Err(open_err) => {
+                tracing::warn!(thread = %thread_id, err = %format!("{open_err:#}"), "Failed to save the turn failure");
+            }
+        }
+        return;
+    }
+    let layer = ordinary_layer(false, client);
+    match prepare_ordinary_turn(thread_id, config_root, layer, input, Some(run_lease)) {
+        Ok(mut prepared) => record_failure(&mut prepared.thread, err),
+        // Preparing saved the message and its own failure when it could.
+        Err(prep_err) => {
+            tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
+        }
+    }
 }
 
 struct ReadyOrdinaryTurn {
