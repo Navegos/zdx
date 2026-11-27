@@ -5,6 +5,8 @@ import (
 	"math"
 	"strings"
 
+	"charm.land/lipgloss/v2"
+
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
 	"github.com/tallesborges/zdx/apps/shared/quota"
 )
@@ -58,14 +60,17 @@ func (m *Model) renderUsage(width, h int) []string {
 }
 
 // quotaStyle colors a window by how much of it is used.
-func quotaStyle(used float64) func(...string) string {
+func quotaStyle(used float64) func(...string) string { return quotaColor(used).Render }
+
+// quotaColor is the style of a share used: red from 90%, yellow from 70%.
+func quotaColor(used float64) lipgloss.Style {
 	switch {
 	case used >= 90:
-		return bad.Render
+		return bad
 	case used >= 70:
-		return warn.Render
+		return warn
 	}
-	return ok.Render
+	return ok
 }
 
 // quotaLines are the subscription quotas: each account's windows as the

@@ -1199,10 +1199,17 @@ pub struct LatestContextUsage {
 /// # Errors
 /// Returns an error if the thread file exists but cannot be read.
 pub fn read_latest_context_usage(id: &str) -> Result<Option<LatestContextUsage>> {
+    read_latest_context_usage_at(&threads_dir().join(format!("{id}.jsonl")))
+}
+
+/// [`read_latest_context_usage`] of the thread file at `path`.
+///
+/// # Errors
+/// Returns an error if the file exists but cannot be read.
+pub(crate) fn read_latest_context_usage_at(path: &Path) -> Result<Option<LatestContextUsage>> {
     const TAIL_BYTES: u64 = 256 * 1024;
 
-    let path = threads_dir().join(format!("{id}.jsonl"));
-    let mut file = match fs::File::open(&path) {
+    let mut file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).context("Failed to open thread usage tail"),
@@ -1226,6 +1233,12 @@ pub fn read_latest_context_usage(id: &str) -> Result<Option<LatestContextUsage>>
     // Only newline-terminated records are complete, including during concurrent appends.
     lines.next_back();
     for line in lines.rev() {
+        // A usage event's tag is the JSON string "usage"; skipping lines
+        // without it avoids parsing every message and tool record (the
+        // indexer runs this for each changed thread).
+        if !line.windows(7).any(|w| w == b"\"usage\"") {
+            continue;
+        }
         let Ok(ThreadEvent::Usage {
             input_tokens,
             cache_read_tokens,

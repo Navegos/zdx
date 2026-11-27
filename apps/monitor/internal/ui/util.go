@@ -23,6 +23,10 @@ var (
 	activeTab = lipgloss.NewStyle().Bold(true).Reverse(true)
 )
 
+// muted is secondary text that must stay readable (dim is for hints and
+// placeholders): a mid gray brighter than bright black.
+var muted = lipgloss.NewStyle().Foreground(lipgloss.ANSIColor(246))
+
 // fit cuts a styled line to width cells.
 func fit(s string, width int) string {
 	if width <= 0 {

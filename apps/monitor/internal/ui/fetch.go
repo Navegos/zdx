@@ -46,11 +46,12 @@ const (
 	keyLogs
 	keyTrajectory
 	keyParents
+	keyContext
 	keyCount
 )
 
 func (k fetchKey) String() string {
-	return [...]string{"status", "services", "snapshot", "agents", "threads", "transcript", "usage", "quotas", "workspaces", "jobs", "logs", "trajectory", "parents"}[k]
+	return [...]string{"status", "services", "snapshot", "agents", "threads", "transcript", "usage", "quotas", "workspaces", "jobs", "logs", "trajectory", "parents", "context"}[k]
 }
 
 // fetchBudget bounds one fetch. Quotas ask every provider over the network.
@@ -191,6 +192,16 @@ func (m *Model) fetcher(k fetchKey) fetchFunc {
 		}
 	case keyParents:
 		return m.parentsFetcher()
+	case keyContext:
+		reader, _ := b.(ThreadContextReader)
+		id := m.threads.ctxID
+		if reader == nil || id == "" {
+			return nil
+		}
+		return func(ctx context.Context) (any, source.Origin, error) {
+			r, origin, err := reader.ThreadContext(ctx, id)
+			return contextResult{id: id, body: r}, origin, err
+		}
 	case keyTrajectory:
 		t := m.transcript
 		if t == nil || t.thread == nil {
@@ -258,6 +269,17 @@ type quotaResult struct {
 	history []data.QuotaHistory
 }
 
+// ThreadContextReader is a backend that also reads one thread's context
+// estimate (`thread_context`, optional).
+type ThreadContextReader interface {
+	ThreadContext(ctx context.Context, id string) (data.ThreadContext, source.Origin, error)
+}
+
+type contextResult struct {
+	id   string
+	body data.ThreadContext
+}
+
 type trajectoryResult struct {
 	id     string
 	report data.Trajectory
@@ -292,10 +314,14 @@ func tabKeys(t tab) []fetchKey {
 	return nil
 }
 
-// due lists the keys to fetch now: status always, the shown tab's keys, and
-// the open transcript.
+// due lists the keys to fetch now: status always, the shown tab's keys,
+// the selected thread's context on Threads, and the open transcript.
 func (m *Model) due(now time.Time) []fetchKey {
 	keys := append([]fetchKey{keyStatus}, tabKeys(m.tab)...)
+	if m.tab == tabThreads {
+		// Not a tab key: its failure shows in the detail, not the footer.
+		keys = append(keys, keyContext)
+	}
 	if m.transcript != nil {
 		keys = append(keys, keyTranscript)
 		if m.transcript.traj != nil {

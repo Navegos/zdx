@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zdx_types::tool_view::{ToolView, ViewLimits, tool_view};
 
+use super::thread_context::ContextLimits;
 use super::{
     EngineViews, LiveWorkers, internal, invalid, refused, resolve_alias_id, resolve_telegram_link,
     resolve_thread_param, valid_thread_id,
@@ -72,6 +73,9 @@ pub struct ThreadResponse {
 #[derive(Serialize)]
 pub struct ThreadListResponse {
     pub threads: Vec<ThreadListItem>,
+    /// Why some context readings may be missing or lack a limit: the index
+    /// lookup failed, or the views root's config did not load.
+    pub context_error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -148,6 +152,10 @@ pub struct ThreadListItem {
     pub is_worker: bool,
     /// Shared live status when a turn is running on this thread.
     pub run: Option<RunStatus>,
+    /// The context reading of the thread (one alias hop) as the index last
+    /// recorded it, the same shape and estimate as the `thread_context`
+    /// view's `context`; `None` when the index has no reading for it.
+    pub context: Option<Value>,
 }
 
 #[derive(Serialize)]
@@ -328,6 +336,7 @@ impl EngineViews {
     /// `Internal` when the thread list cannot be read.
     pub async fn threads(&self, kind: ThreadListKind) -> Result<ThreadListResponse, ViewError> {
         let manager = Arc::clone(&self.workers);
+        let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
             let now = SystemTime::now();
             let summaries = match kind {
@@ -358,6 +367,18 @@ impl EngineViews {
                     );
                     HashMap::new()
                 });
+            let mut context_error = None;
+            let readings = thread_index::context_readings_for_ids(&ids).unwrap_or_else(|error| {
+                tracing::warn!(error = %format!("{error:#}"), "Failed to read thread contexts for the thread list");
+                context_error = Some(format!("Context readings unavailable: {error:#}"));
+                HashMap::new()
+            });
+            let mut limits = ContextLimits::new(&root);
+            let contexts: HashMap<&str, Value> = readings
+                .iter()
+                .map(|(id, usage)| (id.as_str(), limits.context(usage)))
+                .collect();
+            context_error = context_error.or_else(|| limits.config_error());
             let live_statuses = manager.statuses_by_owner();
             let runs = agent_activity::list_active();
             let run_now = chrono::Utc::now();
@@ -365,6 +386,7 @@ impl EngineViews {
             let threads = summaries
                 .into_iter()
                 .map(|summary| ThreadListItem {
+                    context: contexts.get(summary.id.as_str()).cloned(),
                     run: agent_activity::run_for_thread(&runs, &summary.id)
                         .map(|run| run.status(run_now)),
                     is_worker: summary.is_worker(),
@@ -390,7 +412,10 @@ impl EngineViews {
                     id: summary.id,
                 })
                 .collect();
-            Ok(ThreadListResponse { threads })
+            Ok(ThreadListResponse {
+                threads,
+                context_error,
+            })
         })
         .await
         .map_err(|error| {

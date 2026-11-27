@@ -23,6 +23,23 @@ type RunStatus struct {
 // ThreadList is `threads_list`: the Mini App's recent list (at most 50).
 type ThreadList struct {
 	Threads []ThreadListItem `json:"threads"`
+	// ContextError says why rows may lack a context reading or its limit:
+	// the index lookup failed, or the views root's config did not load.
+	ContextError *string `json:"context_error"`
+}
+
+// ContextReading is a thread's last request that recorded input tokens
+// (`threads_list` rows, `thread_context`). Nil fields are unknown: no model
+// or provider recorded, or a model whose context limit is not known.
+type ContextReading struct {
+	// InputTokens counts input, cache reads, and cache writes.
+	InputTokens  uint64   `json:"input_tokens"`
+	Model        *string  `json:"model"`
+	Provider     *string  `json:"provider"`
+	ContextLimit *uint64  `json:"context_limit"`
+	PercentUsed  *float64 `json:"percent_used"`
+	RecordedAt   string   `json:"recorded_at"`
+	Basis        string   `json:"basis"`
 }
 
 // WorkerRollup is the worker count of an orchestrator row.
@@ -46,6 +63,9 @@ type ThreadListItem struct {
 	Workers      *WorkerRollup `json:"workers"`
 	IsWorker     bool          `json:"is_worker"`
 	Run          *RunStatus    `json:"run"`
+	// Context is the indexed context reading (one alias hop); nil when the
+	// index has none.
+	Context *ContextReading `json:"context"`
 }
 
 // Thread is `thread_view`.

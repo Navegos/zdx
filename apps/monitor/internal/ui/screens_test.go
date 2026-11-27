@@ -7,13 +7,16 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"github.com/tallesborges/zdx/apps/monitor/internal/data"
 	"github.com/tallesborges/zdx/apps/monitor/internal/fixture"
+	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 )
 
 // screen is one captured frame: the steps that reach it from a fresh model.
@@ -26,6 +29,7 @@ var screens = []screen{
 	{"agents", nil},
 	{"agents-j", []tea.Msg{key("j")}},
 	{"threads", []tea.Msg{key("2")}},
+	{"threads-j", []tea.Msg{key("2"), key("j")}},
 	{"services", []tea.Msg{key("3")}},
 	{"jobs", []tea.Msg{key("4")}},
 	{"jobs-runs", []tea.Msg{key("4"), special(tea.KeyEnter)}},
@@ -157,6 +161,9 @@ var golden = []struct {
 	{fixture.Full, 80, 24, "agents"},
 	{fixture.Full, 120, 34, "agents"},
 	{fixture.Full, 80, 24, "threads"},
+	{fixture.Full, 120, 34, "threads"},
+	{fixture.Full, 60, 16, "threads"},
+	{fixture.Full, 80, 24, "threads-j"},
 	{fixture.Full, 120, 34, "services"},
 	{fixture.Full, 120, 34, "jobs"},
 	{fixture.Full, 120, 34, "jobs-runs"},
@@ -351,7 +358,7 @@ func TestDurationColumnsAreNeverCut(t *testing.T) {
 		}
 	}
 	frame := stripANSI(capture(t, fixture.Full, 80, 30, []tea.Msg{key("2"), key("j"), key("j"), key("j")}))
-	if !strings.Contains(frame, "Last write 17h 58m ago") {
+	if !strings.Contains(frame, "Updated    17h 58m ago") {
 		t.Fatalf("the detail must keep the full age:\n%s", frame)
 	}
 }
@@ -392,5 +399,129 @@ func TestChromeIsTabsOnTopStatusAtTheBottom(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// contextCounter is the fixture backend that records which threads'
+// contexts were read.
+type contextCounter struct {
+	*fixture.Backend
+	mu  sync.Mutex
+	ids []string
+}
+
+func (b *contextCounter) ThreadContext(ctx context.Context, id string) (data.ThreadContext, source.Origin, error) {
+	b.mu.Lock()
+	b.ids = append(b.ids, id)
+	b.mu.Unlock()
+	return b.Backend.ThreadContext(ctx, id)
+}
+
+// TestThreadContextIsReadForTheSelectedThreadOnly: the Threads tab reads
+// one context per selection (never one per listed thread) and shows a known
+// limit, an unknown limit, no reading, and a failure as such.
+func TestThreadContextIsReadForTheSelectedThreadOnly(t *testing.T) {
+	clock := func() time.Time { return fixture.Base }
+	b := &contextCounter{Backend: fixture.New(fixture.Full, clock)}
+	m := New(context.Background(), b, Options{Root: "/Users/example/Documents", Home: "/Users/example/.zdx", Now: clock})
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
+	pump(m, m.refresh(clock()))
+	detail := func() string {
+		_, d, _ := strings.Cut(stripANSI(m.render()), "── Selected thread")
+		return d
+	}
+	steps := []struct {
+		want string
+		id   string
+	}{
+		{"Context    ████░░░░░░ 42%  84.1k of 200.0k tokens", "telegram--1001234567890-topic-42"},
+		{"Context    31.9k tokens · model limit unknown", "9c3fef80-e9c8-4eb3-be2f-6d5cf0eaf22e"},
+		{"Context    unknown: no recorded request input", "telegram--1001234567890-topic-512"},
+		{"Context    unavailable: internal: Thread context unavailable", "6e1b7a2c-0f34-4d8e-9a61-3c5b8d2e7f90"},
+		{"Context    ██████████ 95%  951.4k of 1.0M tokens", "b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f"},
+	}
+	for i, s := range steps {
+		if i == 0 {
+			_, cmd := m.Update(key("2"))
+			pump(m, cmd)
+		} else {
+			_, cmd := m.Update(key("j"))
+			pump(m, cmd)
+		}
+		if d := detail(); !strings.Contains(d, s.want) {
+			t.Fatalf("step %d: detail lacks %q:\n%s", i, s.want, d)
+		}
+	}
+	if !strings.Contains(detail(), "(13d ago) · openai-codex:gpt-6-astra") {
+		t.Fatalf("detail lacks the reading's time and model:\n%s", detail())
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.ids) != len(steps) {
+		t.Fatalf("read %d contexts, want one per selection: %q", len(b.ids), b.ids)
+	}
+	for i, s := range steps {
+		if b.ids[i] != s.id {
+			t.Fatalf("read %d was %q, want %q", i, b.ids[i], s.id)
+		}
+	}
+}
+
+// freshContext answers `thread_context` for the first thread with a newer
+// reading than the list's indexed one.
+type freshContext struct{ *fixture.Backend }
+
+func (b freshContext) ThreadContext(ctx context.Context, id string) (data.ThreadContext, source.Origin, error) {
+	body, origin, err := b.Backend.ThreadContext(ctx, id)
+	if id == "telegram--1001234567890-topic-42" && body.Context != nil {
+		r := *body.Context
+		r.InputTokens, r.PercentUsed = 180_000, ptrTo(90.0)
+		body.Context = &r
+	}
+	return body, origin, err
+}
+
+func ptrTo[T any](v T) *T { return &v }
+
+// TestCTXColumnAgreesWithTheDetail: CTX shows the indexed reading of each
+// row (percent, tokens when the limit is unknown, "—" for none), and the
+// selected row shows the reading its detail read, so the two never differ.
+func TestCTXColumnAgreesWithTheDetail(t *testing.T) {
+	clock := func() time.Time { return fixture.Base }
+	m := New(context.Background(), freshContext{fixture.New(fixture.Full, clock)}, Options{Root: "/Users/example/Documents", Home: "/Users/example/.zdx", Now: clock})
+	rowOf := func(title string) string {
+		for _, l := range strings.Split(stripANSI(m.render()), "\n") {
+			if strings.Contains(l, title) {
+				return l
+			}
+		}
+		t.Fatalf("no row %q", title)
+		return ""
+	}
+	for _, w := range []int{60, 80, 120} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 30})
+		pump(m, m.refresh(clock()))
+		_, cmd := m.Update(key("2"))
+		pump(m, cmd)
+		for title, want := range map[string]string{
+			"Go monitor: polish":      " 90% ",
+			"Remove the Rust bot":     " 32k ",
+			"Weekly English practice": "   — ",
+			"b0d7e6f5-1a2b-4c3d":      " 95% ",
+		} {
+			if row := rowOf(title); !strings.Contains(row, want) {
+				t.Errorf("%d: row %q lacks %q", w, row, want)
+			}
+		}
+		if d := stripANSI(m.render()); !strings.Contains(d, "90%  180.0k of 200.0k tokens") {
+			t.Fatalf("%d: detail:\n%s", w, d)
+		}
+		_, cmd = m.Update(key("j"))
+		pump(m, cmd)
+		if row := rowOf("Go monitor: polish"); !strings.Contains(row, " 42% ") {
+			t.Errorf("%d: unselected row %q must show its indexed reading", w, row)
+		}
+		_, cmd = m.Update(key("k"))
+		pump(m, cmd)
 	}
 }

@@ -1,6 +1,6 @@
  1 Agents 0  2 Threads  3 Svcs  4 Jobs  5 Usage  6 Logs  7 Procs  8 Config
 
- Threads  all threads · latest 0 (recent list, no full browse yet)
+ Threads  all threads
 
   No threads.
 

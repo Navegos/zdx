@@ -8,6 +8,7 @@
 
 mod artifacts;
 mod monitor;
+mod thread_context;
 mod thread_root;
 mod threads;
 
@@ -23,6 +24,7 @@ pub use self::artifacts::{
 pub use self::monitor::{
     MAX_USAGE_DAYS, MonitorAgent, MonitorResponse, UsageResponse, WorkspacesResponse,
 };
+pub use self::thread_context::ThreadContextResponse;
 pub use self::thread_root::ThreadRootResponse;
 pub use self::threads::{
     ThreadActivity, ThreadListItem, ThreadListKind, ThreadListResponse, ThreadResponse, WorkerItem,

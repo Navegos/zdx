@@ -30,8 +30,9 @@ type (
 
 // Capabilities the monitor's views need.
 const (
-	CapThreadViews  = protocol.CapThreadViews
-	CapMonitorViews = protocol.CapMonitorViews
+	CapThreadViews   = protocol.CapThreadViews
+	CapMonitorViews  = protocol.CapMonitorViews
+	CapThreadContext = protocol.CapThreadContext
 )
 
 // View ops the monitor uses.
@@ -43,6 +44,7 @@ const (
 	ViewActiveAgents     = protocol.ViewActiveAgents
 	ViewWorkspaces       = protocol.ViewWorkspaces
 	ViewUsageReport      = protocol.ViewUsageReport
+	ViewThreadContext    = protocol.ViewThreadContext
 )
 
 // ReplyTimeout bounds one reply.

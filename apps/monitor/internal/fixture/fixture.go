@@ -95,7 +95,7 @@ func (b *Backend) Status(ctx context.Context) (*wire.StatusReport, error) {
 	if err := b.gate(ctx, "status", true); err != nil {
 		return nil, err
 	}
-	r := &wire.StatusReport{Protocol: ptr(uint32(2)), Capabilities: []string{wire.CapThreadViews, wire.CapMonitorViews},
+	r := &wire.StatusReport{Protocol: ptr(uint32(2)), Capabilities: []string{wire.CapThreadViews, wire.CapMonitorViews, wire.CapThreadContext},
 		ViewsRoot: ptr("/Users/example/Documents")}
 	if b.Scenario == Scope {
 		r.ViewsRoot = ptr(ScopeRoot)
@@ -220,10 +220,50 @@ func (b *Backend) Threads(ctx context.Context, kind string) (data.ThreadList, so
 		{ID: "b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f", Title: "b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f", Age: ptr("12d 4h")},
 		{ID: "telegram--1009876543210-topic-3", Title: "Plan a weekend trip: hotels and flights", Project: ptr("Documents"), Age: ptr("365d 23h")},
 	}
+	for i := range all {
+		all[i].Context, _ = b.contextFor(all[i].ID)
+	}
 	if kind == "workers" {
 		return data.ThreadList{Threads: all[1:2]}, source.OriginSocket, nil
 	}
 	return data.ThreadList{Threads: all}, source.OriginSocket, nil
+}
+
+// contextFor is the fixture's context reading of a thread: a known limit,
+// an unknown limit, none, and a nearly full one. ok is false for the thread
+// whose `thread_context` read fails.
+func (b *Backend) contextFor(id string) (r *data.ContextReading, ok bool) {
+	reading := func(input uint64, provider, model string, limit uint64, ago time.Duration) *data.ContextReading {
+		r := &data.ContextReading{InputTokens: input, Provider: ptr(provider), Model: ptr(model), RecordedAt: b.at(-ago), Basis: "last_recorded_request_input"}
+		if limit > 0 {
+			r.ContextLimit = ptr(limit)
+			r.PercentUsed = ptr(float64(input) / float64(limit) * 100)
+		}
+		return r
+	}
+	switch id {
+	case "telegram--1001234567890-topic-42":
+		return reading(84_120, "claude-cli", "claude-opus-5-5", 200_000, 40*time.Second), true
+	case "9c3fef80-e9c8-4eb3-be2f-6d5cf0eaf22e":
+		return reading(31_870, "example-gateway", "custom-coder-2", 0, 12*time.Minute), true
+	case "telegram--1001234567890-topic-512", "telegram--1009876543210-topic-3":
+		return nil, true
+	case "6e1b7a2c-0f34-4d8e-9a61-3c5b8d2e7f90":
+		return reading(1_200, "gemini", "gemini-3.5-flash", 1_000_000, 18*time.Hour), false
+	}
+	return reading(951_400, "openai-codex", "gpt-6-astra", 1_000_000, 13*24*time.Hour), true
+}
+
+// ThreadContext is `thread_context`, from contextFor.
+func (b *Backend) ThreadContext(ctx context.Context, id string) (data.ThreadContext, source.Origin, error) {
+	if err := b.gate(ctx, "context", true); err != nil {
+		return data.ThreadContext{}, source.OriginSocket, err
+	}
+	r, ok := b.contextFor(id)
+	if !ok {
+		return data.ThreadContext{}, source.OriginSocket, errors.New("internal: Thread context unavailable")
+	}
+	return data.ThreadContext{SourceID: id, Context: r}, source.OriginSocket, nil
 }
 
 // Thread is `thread_view` of any thread: one realistic transcript.

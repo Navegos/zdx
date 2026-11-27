@@ -317,6 +317,107 @@ fn test_thread_root_view_answers_absolute_roots() {
     assert_eq!(absolute("root_path"), root.join("sub"));
 }
 
+/// `thread_context` reads the last request that recorded input (cache reads
+/// and writes included) behind one alias hop, from `zdx views --local` too,
+/// and keeps what it does not know null. `threads_list` rows carry the same
+/// reading from the thread index.
+#[test]
+fn test_thread_context_view_reports_the_last_reading_and_unknowns() {
+    let zdx_home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let threads = zdx_home.path().join("threads");
+    fs::create_dir_all(&threads).unwrap();
+    fs::write(
+        threads.join("worker-1.jsonl"),
+        concat!(
+            "{\"type\":\"usage\",\"input_tokens\":10,\"output_tokens\":1,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"model\":\"old-model\",\"provider\":\"example\",\"ts\":\"2026-01-02T00:00:00Z\"}\n",
+            "{\"type\":\"usage\",\"input_tokens\":100,\"output_tokens\":5,\"cache_read_tokens\":900,\"cache_write_tokens\":20,\"model\":\"example-model\",\"provider\":\"example\",\"ts\":\"2026-01-02T00:01:00Z\"}\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        threads.join("telegram-1-topic-2.jsonl"),
+        "{\"type\":\"meta\",\"schema_version\":1,\"alias_to\":\"worker-1\",\"worker_topic\":true,\"ts\":\"2026-01-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    fs::write(
+        threads.join("known-limit.jsonl"),
+        "{\"type\":\"usage\",\"input_tokens\":50000,\"output_tokens\":5,\"cache_read_tokens\":0,\"cache_write_tokens\":0,\"model\":\"claude-sonnet-5-5\",\"provider\":\"anthropic\",\"ts\":\"2026-01-02T00:02:00Z\"}\n",
+    )
+    .unwrap();
+    fs::write(
+        threads.join("no-reading.jsonl"),
+        "{\"type\":\"message\",\"role\":\"user\",\"text\":\"hi\",\"ts\":\"2026-01-02T00:00:00Z\"}\n",
+    )
+    .unwrap();
+
+    let call = |args: &[&str], request: serde_json::Value| -> serde_json::Value {
+        let output = crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", zdx_home.path())
+            .args(["--root", root.path().to_str().unwrap()])
+            .args(args)
+            .write_stdin(request.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let reply: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(reply["reply"], "view", "{reply}");
+        reply["body"].clone()
+    };
+    let view = |args: &[&str], thread: &str| {
+        call(
+            args,
+            serde_json::json!({"op": "thread_context", "thread_id": thread}),
+        )
+    };
+    for args in [
+        &["views", "--file", "-"][..],
+        &["views", "--local", "--file", "-"][..],
+    ] {
+        let body = view(args, "telegram-1-topic-2");
+        assert_eq!(body["source_id"], "worker-1", "{body}");
+        let context = &body["context"];
+        assert_eq!(context["input_tokens"], 1020, "{body}");
+        assert_eq!(context["model"], "example-model", "{body}");
+        assert_eq!(context["provider"], "example", "{body}");
+        assert_eq!(context["recorded_at"], "2026-01-02T00:01:00Z", "{body}");
+        assert_eq!(context["basis"], "last_recorded_request_input", "{body}");
+        assert!(context["context_limit"].is_null(), "{body}");
+        assert!(context["percent_used"].is_null(), "{body}");
+        assert!(body["config_error"].is_null(), "{body}");
+
+        let body = view(args, "no-such-thread");
+        assert_eq!(body["source_id"], "no-such-thread", "{body}");
+        assert!(body["context"].is_null(), "{body}");
+
+        // The list carries the same reading per row, from the thread index.
+        let list = call(args, serde_json::json!({"op": "threads_list"}));
+        assert!(list["context_error"].is_null(), "{list}");
+        let rows = list["threads"].as_array().unwrap();
+        assert_eq!(rows.len(), 4, "{list}");
+        for row in rows {
+            let id = row["id"].as_str().unwrap();
+            assert_eq!(row["context"], view(args, id)["context"], "{id}: {list}");
+        }
+        let row = |id: &str| rows.iter().find(|r| r["id"] == id).unwrap().clone();
+        assert_eq!(
+            row("known-limit")["context"]["context_limit"],
+            1_000_000,
+            "{list}"
+        );
+        assert_eq!(row("known-limit")["context"]["percent_used"], 5.0, "{list}");
+        assert!(row("no-reading")["context"].is_null(), "{list}");
+        assert_eq!(
+            row("telegram-1-topic-2")["context"]["input_tokens"],
+            1020,
+            "{list}"
+        );
+    }
+}
+
 /// Starts `zdx engine serve` against a mock Anthropic endpoint and waits
 /// until its socket listens.
 async fn start_service(
@@ -589,6 +690,7 @@ async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
         "artifact_views",
         "monitor_views",
         "thread_root",
+        "thread_context",
     ] {
         assert!(
             status["capabilities"]

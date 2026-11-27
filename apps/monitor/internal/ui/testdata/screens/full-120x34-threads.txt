@@ -1,0 +1,34 @@
+ 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background  8 Config
+
+ Threads  all threads · 6 most recently updated
+     UPDATED  CTX  PROJECT         TITLE                                                WORKERS
+▌ ⠋      37s  42%  zdx             Go monitor: polish the Bubble Tea dashboard          4 workers: 1 running, 1 queued,…
+  ⠋      12m  32k  zdx             Remove the Rust bot crate and move every caller to…  worker
+          1h    —  Documents       Weekly English practice
+         17h  <1%  a-project-wit…  A very long thread title that goes on and on to ch…  2 workers: 2 unknown
+         12d  95%  —               b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f
+        365d    —  Documents       Plan a weekend trip: hotels and flights
+
+── Selected thread ─────────────────────────────────────────────────────────────────────────────────────────────────────
+  Title      Go monitor: polish the Bubble Tea dashboard
+  Context    ████░░░░░░ 42%  84.1k of 200.0k tokens
+             last request 14:29 (40s ago) · claude-cli:claude-opus-5-5
+  Updated    37s ago
+  Running    tool  bash: go test
+  Workers    4 workers: 1 running, 1 queued, 1 failed
+  Root       /Users/example/Documents/projects/zdx
+  Thread     telegram--1001234567890-topic-42
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ↵ transcript  t show workers  q quit  1-8 tabs                                   updated 0s ago · ● connected · ? help

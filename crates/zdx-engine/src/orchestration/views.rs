@@ -38,6 +38,10 @@ pub enum ViewRequest {
     ThreadTrajectory { thread_id: String },
     /// `GET /api/threads/{id}/workers`.
     ThreadWorkers { thread_id: String },
+    /// How full the thread's context window was at its last recorded
+    /// request ([`super::view_bodies::ThreadContextResponse`]). No Mini App
+    /// route; the monitor reads it for the selected thread.
+    ThreadContext { thread_id: String },
     /// `GET /api/threads/{id}/artifacts`.
     ArtifactsList { thread_id: String },
     /// The file `GET /api/threads/{id}/artifacts/file` serves:
@@ -116,6 +120,7 @@ pub fn capability(request: &ViewRequest) -> &'static str {
         | ViewRequest::Workspaces
         | ViewRequest::UsageReport { .. } => super::protocol::CAPABILITY_MONITOR_VIEWS,
         ViewRequest::ThreadRoot { .. } => super::protocol::CAPABILITY_THREAD_ROOT,
+        ViewRequest::ThreadContext { .. } => super::protocol::CAPABILITY_THREAD_CONTEXT,
     }
 }
 
@@ -168,6 +173,9 @@ async fn build(views: &EngineViews, request: ViewRequest) -> Result<ViewOutput, 
         }
         ViewRequest::ThreadWorkers { thread_id } => {
             body(&views.thread_workers(thread_id).await?, None)
+        }
+        ViewRequest::ThreadContext { thread_id } => {
+            body(&views.thread_context(thread_id).await?, None)
         }
         ViewRequest::ArtifactsList { thread_id } => body(&views.artifacts(thread_id).await?, None),
         ViewRequest::ArtifactResolve { thread_id, path } => {

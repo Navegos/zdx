@@ -568,12 +568,21 @@ pub fn thread_context_json(thread_id: &str, config: Option<&crate::config::Confi
     else {
         return Value::Null;
     };
+    latest_context_json(&usage, config)
+}
+
+/// [`thread_context_json`] for a reading already taken, so a caller can
+/// report a read failure instead of `Null`.
+pub(crate) fn latest_context_json(
+    usage: &thread_persistence::LatestContextUsage,
+    config: Option<&crate::config::Config>,
+) -> Value {
     let models = crate::models::available_models().iter().chain(
         config
             .into_iter()
             .flat_map(|config| crate::models::custom_provider_models(&config.providers)),
     );
-    usage_context_json(&usage, models)
+    usage_context_json(usage, models)
 }
 
 fn usage_context_json<'a>(

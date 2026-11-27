@@ -69,6 +69,7 @@ const (
 	CapFeedbackSubmit  = "feedback_submit"
 	CapThreadViews     = "thread_views"
 	CapThreadRoot      = "thread_root"
+	CapThreadContext   = "thread_context"
 	CapMonitorViews    = "monitor_views"
 	CapArtifactViews   = "artifact_views"
 	CapComposeUserText = "compose_user_text"

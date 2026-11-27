@@ -1,23 +1,23 @@
  1 Agents 6  2 Threads  3 Svcs  4 Jobs  5 Usage  6 Logs  7 Procs  8 Config
 
- Threads  all threads · latest 6 (recent list, no full browse yet)
-      AGE  TITLE
-▌ ⠋   37s  Go monitor: polish the Bubble Tea dashboard
-  ⠋   12m  Remove the Rust bot crate and move every caller to the Go gateway
-       1h  Weekly English practice
-      17h  A very long thread title that goes on and on to check how the list c…
-      12d  b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f
-     365d  Plan a weekend trip: hotels and flights
+ Threads  all threads · 6 most recently updated
+     UPDATED  CTX  TITLE
+▌ ⠋      37s  42%  Go monitor: polish the Bubble Tea dashboard
+  ⠋      12m  32k  Remove the Rust bot crate and move every caller to the Go ga…
+          1h    —  Weekly English practice
+         17h  <1%  A very long thread title that goes on and on to check how th…
+         12d  95%  b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f
+        365d    —  Plan a weekend trip: hotels and flights
 
 ── Selected thread ─────────────────────────────────────────────────────────────
   Title      Go monitor: polish the Bubble Tea dashboard
-  Thread     telegram--1001234567890-topic-42
-  Last write 37s ago
-  Root       /Users/example/Documents/projects/zdx
-  Workers    4 workers: 1 running, 1 queued, 1 failed
+  Context    ████░░░░░░ 42%  84.1k of 200.0k tokens
+             last request 14:29 (40s ago) · claude-cli:claude-opus-5-5
+  Updated    37s ago
   Running    tool  bash: go test
-
-
+  Workers    4 workers: 1 running, 1 queued, 1 failed
+  Root       /Users/example/Documents/projects/zdx
+  Thread     telegram--1001234567890-topic-42
 
 
 

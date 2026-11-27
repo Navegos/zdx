@@ -45,7 +45,8 @@ func TestViewCapabilityAndBudget(t *testing.T) {
 	cases := map[string]string{
 		ViewThreadsList: CapThreadViews, ViewThreadWorkers: CapThreadViews,
 		ViewArtifactCanonical: CapArtifactViews, ViewMonitorSnapshot: CapMonitorViews,
-		ViewUsageReport: CapMonitorViews, ViewThreadRoot: CapThreadRoot, "nope": "",
+		ViewUsageReport: CapMonitorViews, ViewThreadRoot: CapThreadRoot,
+		ViewThreadContext: CapThreadContext, "nope": "",
 		// Retired: quotas are read with the quota package, and the Git
 		// views run in the gateway with the gitview package.
 		"subscription_quotas": "", "git_status": "", "git_scope": "", "git_diff": "",

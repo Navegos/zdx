@@ -178,6 +178,12 @@ func (m *Model) applyResult(r resultMsg) tea.Cmd {
 	case data.ThreadList:
 		transcript.CleanAll(&v)
 		m.threads.set(v)
+		return m.syncThreadContext(true)
+	case contextResult:
+		transcript.CleanAll(&v.body)
+		if v.id == m.threads.ctxID {
+			m.threads.ctx = &v.body
+		}
 	case transcriptResult:
 		transcript.CleanAll(&v.thread)
 		if m.transcript != nil && m.transcript.threadID == v.id && !m.transcript.apply(v, m.contentWidth()) {
@@ -366,6 +372,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 			}
 			m.threads.data = nil
 			m.invalidate(keyThreads)
+			m.syncThreadContext(false)
 			return m.refresh(m.now())
 		}
 		n := 0
@@ -374,6 +381,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 		}
 		m.threads.list.key(key, n, m.threads.list.pageSize())
 		m.threads.list.remember(m.threads.ids())
+		return m.syncThreadContext(false)
 	case tabServices:
 		n := 0
 		if m.services != nil {

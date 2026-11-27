@@ -18,6 +18,7 @@ type (
 	ThreadList     = transcript.ThreadList
 	WorkerRollup   = transcript.WorkerRollup
 	ThreadListItem = transcript.ThreadListItem
+	ContextReading = transcript.ContextReading
 	Thread         = transcript.Thread
 	Activity       = transcript.Activity
 	Attachment     = transcript.Attachment
@@ -45,6 +46,18 @@ type Agent struct {
 	Thinking       *string   `json:"thinking"`
 	Uptime         string    `json:"uptime"`
 	Run            RunStatus `json:"run"`
+}
+
+// ThreadContext is `thread_context`: how full a thread's context window was
+// at its last recorded request (the orchestrator's worker context estimate).
+// Context is nil when no request recorded input tokens.
+type ThreadContext struct {
+	// SourceID is the thread the reading comes from (one alias hop).
+	SourceID string          `json:"source_id"`
+	Context  *ContextReading `json:"context"`
+	// ConfigError says why a custom provider's limit is unknown: the views
+	// root's config did not load.
+	ConfigError *string `json:"config_error"`
 }
 
 // Snapshot is `monitor_snapshot` (active agents come from their own view,

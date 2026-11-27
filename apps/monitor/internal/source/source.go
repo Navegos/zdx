@@ -162,10 +162,15 @@ func (s *Source) View(ctx context.Context, v wire.View) (wire.Output, Origin, er
 		if err == nil || !wire.Unreachable(err) || ctx.Err() != nil {
 			return out, OriginSocket, err
 		}
+		var unsupported *wire.ErrUnsupported
 		s.mu.Lock()
-		if errors.Is(err, wire.ErrViewStalled) {
+		switch {
+		case errors.As(err, &unsupported):
+			// The service answered status but lacks this view (an older
+			// build): read this one locally, keep the socket for the rest.
+		case errors.Is(err, wire.ErrViewStalled):
 			s.stalledUntil = time.Now().Add(stalledFor)
-		} else {
+		default:
 			s.down = true
 		}
 		s.mu.Unlock()
@@ -354,6 +359,12 @@ func (s *Source) Thread(ctx context.Context, id string, after *uint64) (data.Thr
 		th.SourceID = *out.SourceID
 	}
 	return th, origin, err
+}
+
+// ThreadContext is the `thread_context` view: one thread file's tail, so it
+// is asked for the selected thread only.
+func (s *Source) ThreadContext(ctx context.Context, id string) (data.ThreadContext, Origin, error) {
+	return viewAs[data.ThreadContext](ctx, s, wire.View{Op: wire.ViewThreadContext, ThreadID: &id})
 }
 
 // Trajectory is the `thread_trajectory` view.

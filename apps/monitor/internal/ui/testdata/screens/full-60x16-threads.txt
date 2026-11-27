@@ -1,0 +1,16 @@
+ 1  2 Threads  3  4  5  6  7  8
+ Threads  all threads · 6 most recently updated
+     UPDATED  CTX  TITLE
+▌ ⠋      37s  42%  Go monitor: polish the Bubble Tea dashbo…
+  ⠋      12m  32k  Remove the Rust bot crate and move every…
+          1h    —  Weekly English practice
+         17h  <1%  A very long thread title that goes on an…
+         12d  95%  b0d7e6f5-1a2b-4c3d-8e9f-0a1b2c3d4e5f
+        365d    —  Plan a weekend trip: hotels and flights
+
+── Selected thread ─────────────────────────────────────────
+  Title      Go monitor: polish the Bubble Tea dashboard
+  Context    ████░░░░░░ 42%  84.1k of 200.0k tokens
+             last request 14:29 (40s ago) · claude-cli:clau…
+  Updated    37s ago
+ ↵ transcript  t show workers  q quit  ● connected · ? help

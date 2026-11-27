@@ -249,6 +249,27 @@ func TestAServiceWithoutTheViewReadsItLocally(t *testing.T) {
 	}
 }
 
+// A service that has the thread views but not `thread_context` (built
+// before it) answers that one view locally and stays in use for the rest:
+// one missing view does not mark the socket down.
+func TestAMissingViewDoesNotTakeTheSocketDown(t *testing.T) {
+	home := tempDir(t, "h")
+	svc := fakesvc.Start(t, home, wire.CapThreadViews)
+	svc.HandleBody(wire.ViewThreadsList, map[string]any{"threads": []any{}})
+	bin, record := fakeZdx(t, `{"reply":"view","body":{"source_id":"t1","context":{"input_tokens":1200,"model":null,"provider":null,"context_limit":null,"percent_used":null,"recorded_at":"2026-01-02T00:00:00Z","basis":"last_recorded_request_input"},"config_error":null}}`, 0)
+	s := source.New(source.Config{Root: home, Home: home, Zdx: bin})
+	got, origin, err := s.ThreadContext(context.Background(), "t1")
+	if err != nil || origin != source.OriginLocal || got.Context == nil || got.Context.InputTokens != 1200 || got.Context.ContextLimit != nil {
+		t.Fatalf("got %+v %v %v", got, origin, err)
+	}
+	if rec := readRecord(t, record); !strings.Contains(rec, "views --local") || !strings.Contains(rec, `"op":"thread_context"`) {
+		t.Fatalf("record %q", rec)
+	}
+	if _, origin, err := s.Threads(context.Background(), "all"); err != nil || origin != source.OriginSocket {
+		t.Fatalf("threads: %v %v", origin, err)
+	}
+}
+
 func TestLogTailReadsNewestRollingFileOnly(t *testing.T) {
 	home := tempDir(t, "h")
 	dir := source.LogDir(home)

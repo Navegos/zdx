@@ -21,6 +21,7 @@ const (
 	ViewWorkspaces        = "workspaces"
 	ViewUsageReport       = "usage_report"
 	ViewThreadRoot        = "thread_root"
+	ViewThreadContext     = "thread_context"
 )
 
 // viewCapability is views.rs capability(): the capability each view needs.
@@ -30,9 +31,10 @@ var viewCapability = map[string]string{
 	ViewArtifactsList: CapArtifactViews, ViewArtifactResolve: CapArtifactViews,
 	ViewArtifactVersion: CapArtifactViews, ViewArtifactCanonical: CapArtifactViews,
 	ViewMonitorSnapshot: CapMonitorViews, ViewActiveAgents: CapMonitorViews,
-	ViewWorkspaces:  CapMonitorViews,
-	ViewUsageReport: CapMonitorViews,
-	ViewThreadRoot:  CapThreadRoot,
+	ViewWorkspaces:    CapMonitorViews,
+	ViewUsageReport:   CapMonitorViews,
+	ViewThreadRoot:    CapThreadRoot,
+	ViewThreadContext: CapThreadContext,
 }
 
 // ViewCapability is the capability a view op needs, or "" for an unknown op.

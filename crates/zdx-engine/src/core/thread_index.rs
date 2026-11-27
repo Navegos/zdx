@@ -45,7 +45,7 @@ use crate::core::thread_persistence::{
 };
 use crate::core::{fts_query, recency, thread_export};
 
-const SCHEMA_VERSION: &str = "6";
+const SCHEMA_VERSION: &str = "7";
 
 const CREATE_SQL: &str = "\
 CREATE TABLE IF NOT EXISTS cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -71,7 +71,15 @@ CREATE TABLE IF NOT EXISTS thread_meta (
     -- re-tokenizes the whole transcript while metadata costs one line. NULL
     -- means the row has metadata only and content has never been built.
     content_mtime_ns INTEGER,
-    content_size INTEGER
+    content_size INTEGER,
+    -- Last request that recorded input tokens, from the file's tail
+    -- (thread_persistence::read_latest_context_usage_at), kept with the
+    -- metadata so a thread list reads context without opening transcripts.
+    -- ctx_input_tokens NULL: no such request in the tail, or the read failed.
+    ctx_input_tokens INTEGER,
+    ctx_model TEXT,
+    ctx_provider TEXT,
+    ctx_recorded_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_thread_meta_content_stale
     ON thread_meta(thread_id)
@@ -559,6 +567,44 @@ pub fn list_recent_workers_cached(limit: usize) -> Result<Vec<ThreadSummary>> {
         ))?;
         let rows = stmt.query_map([limit], summary_from_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(Into::into)
+    })
+}
+
+/// Indexed context readings for a page of threads, by requested id: the
+/// thread's own reading, or for a thread with `alias_to` the reading of the
+/// thread it aliases (as `thread_context` follows one hop). Ids with no
+/// reading are absent. One indexed lookup for the page, no file reads, and
+/// no sync: callers list the page right before, which synced.
+///
+/// # Errors
+/// Returns an error when the cache cannot be opened or read.
+pub fn context_readings_for_ids(
+    ids: &[&str],
+) -> Result<HashMap<String, thread_persistence::LatestContextUsage>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    with_conn(|conn| {
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT m.thread_id, s.ctx_input_tokens, s.ctx_model, s.ctx_provider, s.ctx_recorded_at
+             FROM thread_meta m
+             JOIN thread_meta s ON s.thread_id = COALESCE(NULLIF(m.alias_to, ''), m.thread_id)
+             WHERE m.thread_id IN ({placeholders}) AND s.ctx_input_tokens IS NOT NULL"
+        ))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                thread_persistence::LatestContextUsage {
+                    input_tokens: u64::try_from(row.get::<_, i64>(1)?).unwrap_or(0),
+                    model: row.get(2)?,
+                    provider: row.get(3)?,
+                    recorded_at: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                },
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<HashMap<_, _>>>()
             .map_err(Into::into)
     })
 }
@@ -1127,7 +1173,8 @@ struct CachedThread {
     size: i64,
 }
 
-/// Upserts one thread's metadata columns, reading only its meta line.
+/// Upserts one thread's metadata columns, reading its meta line and the
+/// context reading in its last 256 KiB.
 ///
 /// Deliberately does not touch `preview`, `activity_at`, FTS or tool rows: all
 /// of those need the whole transcript parsed, and no [`SUMMARY_COLUMNS`] reader
@@ -1141,18 +1188,35 @@ fn index_thread_metadata(
 ) -> Result<()> {
     let thread = thread_persistence::thread_summary_from_file(file);
     let modified_at = thread.modified.map(format_system_time);
+    let context = thread_persistence::read_latest_context_usage_at(&file.path)
+        .unwrap_or_else(|error| {
+            tracing::warn!(thread = %file.id, error = %format!("{error:#}"), "Thread context read failed while indexing");
+            None
+        });
+    let (ctx_input, ctx_model, ctx_provider, ctx_recorded_at) = match context {
+        Some(c) => (
+            i64::try_from(c.input_tokens).ok(),
+            c.model,
+            c.provider,
+            Some(c.recorded_at),
+        ),
+        None => (None, None, None, None),
+    };
 
     conn.execute(
         "INSERT INTO thread_meta(
             thread_id, mtime_ns, size, title, root_path, handoff_from, origin_kind,
-            parent_thread_id, subagent_name, modified_at, alias_to, worker_topic
-         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            parent_thread_id, subagent_name, modified_at, alias_to, worker_topic,
+            ctx_input_tokens, ctx_model, ctx_provider, ctx_recorded_at
+         ) VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
          ON CONFLICT(thread_id) DO UPDATE SET
            mtime_ns=excluded.mtime_ns, size=excluded.size, title=excluded.title,
            root_path=excluded.root_path, handoff_from=excluded.handoff_from,
            origin_kind=excluded.origin_kind, parent_thread_id=excluded.parent_thread_id,
            subagent_name=excluded.subagent_name, modified_at=excluded.modified_at,
-           alias_to=excluded.alias_to, worker_topic=excluded.worker_topic",
+           alias_to=excluded.alias_to, worker_topic=excluded.worker_topic,
+           ctx_input_tokens=excluded.ctx_input_tokens, ctx_model=excluded.ctx_model,
+           ctx_provider=excluded.ctx_provider, ctx_recorded_at=excluded.ctx_recorded_at",
         params![
             thread.id,
             mtime_ns,
@@ -1166,6 +1230,10 @@ fn index_thread_metadata(
             modified_at,
             thread.alias_to,
             thread.worker_topic,
+            ctx_input,
+            ctx_model,
+            ctx_provider,
+            ctx_recorded_at,
         ],
     )?;
     Ok(())
@@ -1715,5 +1783,94 @@ mod tests {
         })
         .unwrap();
         assert_eq!(still_stale, 0, "content pass advances the watermark");
+    }
+
+    fn usage_event(input: u64, model: &str, provider: &str) -> ThreadEvent {
+        ThreadEvent::usage(
+            thread_persistence::Usage::new(input, 7, 0, 0),
+            Some(model.to_string()),
+            Some(provider.to_string()),
+            None,
+            None,
+        )
+    }
+
+    /// An index built by the previous schema is replaced on open, and the
+    /// rebuilt rows carry each thread's context reading: its own, the
+    /// aliased thread's for an alias, none for a thread without one.
+    #[test]
+    fn a_schema_bump_rebuilds_rows_with_context_readings() {
+        let _home = crate::test_support::temp_zdx_home();
+        let path = db_path();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        {
+            let old = Connection::open(&path).unwrap();
+            old.execute_batch(
+                "CREATE TABLE cache_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO cache_meta VALUES ('schema_version', '6');
+                 CREATE TABLE thread_meta (doc_id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL UNIQUE,
+                     mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL);
+                 INSERT INTO thread_meta VALUES (1, 'stale-row', 0, 0);",
+            )
+            .unwrap();
+        }
+        reset_cache_for_test();
+
+        let id = |p: &str| format!("{p}-{}", uuid::Uuid::new_v4());
+        let (known, none, alias) = (id("ctx-known"), id("ctx-none"), id("ctx-alias"));
+        let mut thread = thread_persistence::Thread::with_id(known.clone()).unwrap();
+        thread
+            .append(&usage_event(900, "old-model", "example"))
+            .unwrap();
+        thread
+            .append(&usage_event(1200, "example-model", "example"))
+            .unwrap();
+        thread_persistence::Thread::with_id(none.clone())
+            .unwrap()
+            .append(&ThreadEvent::user_message("no usage"))
+            .unwrap();
+        let mut mirror = thread_persistence::Thread::with_id(alias.clone()).unwrap();
+        mirror.set_alias(Some(known.clone())).unwrap();
+
+        let listed = list_recent_threads_cached(50).unwrap();
+        assert!(
+            listed.iter().all(|t| t.id != "stale-row"),
+            "old rows are gone"
+        );
+        let readings = context_readings_for_ids(&[&known, &none, &alias]).unwrap();
+        assert_eq!(readings.len(), 2, "{readings:?}");
+        for id in [&known, &alias] {
+            let r = &readings[id.as_str()];
+            assert_eq!(r.input_tokens, 1200);
+            assert_eq!(r.model.as_deref(), Some("example-model"));
+            assert_eq!(r.provider.as_deref(), Some("example"));
+        }
+        assert!(
+            !readings.contains_key(&none),
+            "no reading is absent, not zero"
+        );
+    }
+
+    /// The list's readings come from the index: a write after the last sync
+    /// shows only after the next sync, never by reading the file per row.
+    #[test]
+    fn context_readings_come_from_the_index_not_the_file() {
+        let _home = crate::test_support::temp_zdx_home();
+        let thread_id = format!("ctx-indexed-{}", uuid::Uuid::new_v4());
+        let mut thread = thread_persistence::Thread::with_id(thread_id.clone()).unwrap();
+        thread
+            .append(&usage_event(500, "example-model", "example"))
+            .unwrap();
+        with_conn(|conn| sync_scoped(conn, SyncScope::Meta)).unwrap();
+
+        thread
+            .append(&usage_event(800, "example-model", "example"))
+            .unwrap();
+        let before = context_readings_for_ids(&[&thread_id]).unwrap();
+        assert_eq!(before[&thread_id].input_tokens, 500);
+
+        with_conn(|conn| sync_scoped(conn, SyncScope::Meta)).unwrap();
+        let after = context_readings_for_ids(&[&thread_id]).unwrap();
+        assert_eq!(after[&thread_id].input_tokens, 800);
     }
 }
