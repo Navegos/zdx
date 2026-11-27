@@ -1,17 +1,190 @@
+//! `zdx service` starts the Go lifecycle in its own place (exec): `zdx-go
+//! service --root ROOT <subcommand> [TARGET] FLAGS`, with this `ZDX_HOME`
+//! and this binary as `ZDX_BIN`; its exit status is the command's. The
+//! first tests use a fake program. The rest are opt-in: with
+//! `ZDX_GO_TEST_BIN` naming a built `zdx-go`, they run the real lifecycle
+//! on temp homes where nothing is installed, with a failing `launchctl`
+//! first on PATH, so no case can reach the real services.
+
+use std::path::{Path, PathBuf};
+
 use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::tempdir;
+
+/// The built `zdx-go` of `ZDX_GO_TEST_BIN`, or `None` (the test is skipped).
+fn go_bin() -> Option<PathBuf> {
+    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
+    if bin.is_none() {
+        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    }
+    bin.map(PathBuf::from)
+}
+
+/// `zdx service ...` on the real Go lifecycle (`go_bin`), with a failing
+/// `launchctl` first on PATH.
+fn zdx_service(bin: &Path, home: &Path) -> assert_cmd::Command {
+    let fake = home.join("fake-bin");
+    std::fs::create_dir_all(&fake).unwrap();
+    write_program(
+        &fake.join("launchctl"),
+        "echo 'test: launchctl must not run' >&2; exit 97",
+    );
+    let path = format!(
+        "{}:{}",
+        fake.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = crate::fixtures::zdx_cmd();
+    cmd.env("ZDX_HOME", home)
+        .env("HOME", home)
+        .env("ZDX_GO", bin)
+        .env("PATH", path);
+    cmd
+}
+
+#[cfg(unix)]
+fn write_program(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::write(path, format!("#!/bin/sh\n{script}\n")).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A fake `zdx-go` that records its arguments and environment, then exits
+/// with `code`.
+#[cfg(unix)]
+fn fake_go(dir: &Path, code: i32) -> (PathBuf, PathBuf) {
+    let out = dir.join("go.out");
+    let program = dir.join("fake-zdx-go");
+    write_program(
+        &program,
+        &format!(
+            "{{ for a in \"$@\"; do echo \"arg=$a\"; done; echo \"home=$ZDX_HOME\"; echo \"bin=$ZDX_BIN\"; }} > '{}'\nexit {code}",
+            out.display()
+        ),
+    );
+    (program, out)
+}
+
+/// Every subcommand execs `zdx-go service --root ROOT` with its target and
+/// flags, and keeps the program's exit status. Nothing loads config first.
+#[cfg(unix)]
+#[test]
+fn test_service_subcommands_exec_the_go_lifecycle() {
+    let dir = tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let root = base.join("project");
+    std::fs::create_dir_all(&root).unwrap();
+    let (program, out) = fake_go(&base, 0);
+    let root_s = root.to_str().unwrap();
+    let cases: [(&[&str], &[&str]); 12] = [
+        (&["status"], &["status"]),
+        (
+            &["status", "--json", "--observe"],
+            &["status", "--json", "--observe"],
+        ),
+        (&["install"], &["install", "--", "all"]),
+        (
+            &["install", "bot", "--program", "/x/zdx-go"],
+            &["install", "--program", "/x/zdx-go", "--", "bot"],
+        ),
+        (&["uninstall", "engine"], &["uninstall", "--", "engine"]),
+        (&["start"], &["start", "--", "all"]),
+        (
+            &["stop", "scheduler", "--force"],
+            &["stop", "--force", "--", "scheduler"],
+        ),
+        // A target that looks like a flag stays a target.
+        (&["stop", "--", "--force"], &["stop", "--", "--force"]),
+        (
+            &["restart", "--queue", "--thread", "t-1", "--json"],
+            &[
+                "restart", "--queue", "--thread", "t-1", "--json", "--", "all",
+            ],
+        ),
+        (
+            &["restart-peers", "--force", "--json"],
+            &["restart-peers", "--force", "--json"],
+        ),
+        (
+            &["run-queued-restart", "--json"],
+            &["run-queued-restart", "--json"],
+        ),
+        (
+            &["logs", "bot", "--err"],
+            &["logs", "--lines", "40", "--err", "--", "bot"],
+        ),
+    ];
+    for (args, expected) in cases {
+        crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", base.join("zdx-home"))
+            .env("HOME", &base)
+            .env("ZDX_GO", &program)
+            .env_remove("ZDX_BIN")
+            .args(["--root", root_s, "service"])
+            .args(args)
+            .assert()
+            .success();
+        let recorded = std::fs::read_to_string(&out).unwrap();
+        let got: Vec<&str> = recorded
+            .lines()
+            .filter_map(|line| line.strip_prefix("arg="))
+            .collect();
+        // Only install reads the root; the others get `/`.
+        let root_arg = if args.first() == Some(&"install") {
+            root_s
+        } else {
+            "/"
+        };
+        let mut want = vec!["service", "--root", root_arg];
+        want.extend(expected);
+        assert_eq!(got, want, "{args:?}");
+        assert!(
+            recorded.contains(&format!("home={}\n", base.join("zdx-home").display())),
+            "{recorded}"
+        );
+        let zdx = PathBuf::from(env!("CARGO_BIN_EXE_zdx"))
+            .canonicalize()
+            .unwrap();
+        assert!(
+            recorded.contains(&format!("bin={}\n", zdx.display())),
+            "{recorded}"
+        );
+    }
+
+    let (failing, _) = fake_go(&base, 3);
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_GO", &failing)
+        .args(["--root", root_s, "service", "restart"])
+        .assert()
+        .code(3);
+}
+
+#[test]
+fn test_service_fails_closed_without_zdx_go() {
+    let dir = tempdir().unwrap();
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", dir.path())
+        .env("HOME", dir.path())
+        .env_remove("ZDX_GO")
+        .args(["service", "status"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("zdx-go not found"))
+        .stderr(predicate::str::contains("just go-install"));
+}
 
 /// On a clean ZDX home with no launchd agents installed, `zdx service status
 /// --json` reports every service as stopped and not installed, without
 /// touching launchd.
 #[test]
 fn test_service_status_json_reports_stopped_and_not_installed() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
 
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    let output = zdx_service(&bin, dir.path())
         .args(["service", "status", "--json"])
         .assert()
         .success()
@@ -42,11 +215,12 @@ fn test_service_status_json_reports_stopped_and_not_installed() {
 /// Lifecycle commands reject unknown service targets instead of guessing.
 #[test]
 fn test_service_rejects_unknown_target() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "monitor"])
         .assert()
         .failure();
@@ -55,11 +229,12 @@ fn test_service_rejects_unknown_target() {
 /// Control commands refuse to act when the launchd agent was never installed.
 #[test]
 fn test_service_restart_requires_install() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "bot"])
         .assert()
         .failure();
@@ -76,6 +251,9 @@ fn test_service_restart_help_lists_force_flag() {
 
 #[test]
 fn test_service_restart_blocks_active_agent_unless_forced() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let agents_dir = dir.path().join("run/agents");
     std::fs::create_dir_all(&agents_dir).unwrap();
@@ -95,9 +273,7 @@ fn test_service_restart_blocks_active_agent_unless_forced() {
     )
     .unwrap();
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "bot"])
         .assert()
         .failure()
@@ -105,9 +281,7 @@ fn test_service_restart_blocks_active_agent_unless_forced() {
         .stderr(predicate::str::contains("--queue"))
         .stderr(predicate::str::contains("--force"));
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "bot", "--force"])
         .assert()
         .failure()
@@ -118,11 +292,12 @@ fn test_service_restart_blocks_active_agent_unless_forced() {
 /// any, and names the install command for the missing one.
 #[test]
 fn test_service_restart_all_names_the_missing_install() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "all", "--force"])
         .assert()
         .failure()
@@ -143,11 +318,12 @@ fn fake_supervised_bot(home: &std::path::Path) {
 
 #[test]
 fn test_service_restart_queue_requires_running_bot() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "--queue"])
         .assert()
         .failure()
@@ -168,21 +344,20 @@ fn test_service_restart_queue_rejects_force() {
 /// reports it through `service status --json`.
 #[test]
 fn test_service_restart_queue_records_and_merges_request() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     fake_supervised_bot(dir.path());
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .env("ZDX_THREAD_ID", "telegram--100-topic-7")
         .args(["service", "restart", "scheduler", "--queue"])
         .assert()
         .success()
         .stdout(predicate::str::contains("Restart queued for scheduler"));
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    zdx_service(&bin, dir.path())
         .env_remove("ZDX_THREAD_ID")
         .args(["service", "restart", "bot", "--queue"])
         .assert()
@@ -191,9 +366,7 @@ fn test_service_restart_queue_records_and_merges_request() {
             "already queued; it now covers bot, scheduler",
         ));
 
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", dir.path())
-        .env("HOME", dir.path())
+    let output = zdx_service(&bin, dir.path())
         .args(["service", "status", "--json"])
         .assert()
         .success()
@@ -250,10 +423,8 @@ fn active_agent(home: &std::path::Path) {
     .unwrap();
 }
 
-fn run_queued(home: &std::path::Path) -> Value {
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", home)
-        .env("HOME", home)
+fn run_queued(bin: &Path, home: &Path) -> Value {
+    let output = zdx_service(bin, home)
         .args(["service", "run-queued-restart", "--json"])
         .assert()
         .success()
@@ -269,22 +440,25 @@ fn run_queued(home: &std::path::Path) -> Value {
 /// `launchctl`: nothing is installed in the temp home.
 #[test]
 fn test_run_queued_restart_outcomes() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let home = dir.path();
     let queue = home.join("run/restart-queue.json");
 
-    assert_eq!(run_queued(home)["status"], "none");
+    assert_eq!(run_queued(&bin, home)["status"], "none");
 
     supervised_bot(home);
     write_queue(home, &["bot"], Some("telegram--100-topic-7"));
     active_agent(home);
-    let waiting = run_queued(home);
+    let waiting = run_queued(&bin, home);
     assert_eq!(waiting["status"], "waiting");
     assert_eq!(waiting["restart_bot"], false);
     assert!(queue.is_file(), "a waiting request stays queued");
     std::fs::remove_dir_all(home.join("run/agents")).unwrap();
 
-    let done = run_queued(home);
+    let done = run_queued(&bin, home);
     assert_eq!(done["status"], "done");
     assert_eq!(done["restart_bot"], true);
     assert_eq!(done["thread_id"], "telegram--100-topic-7");
@@ -306,7 +480,7 @@ fn test_run_queued_restart_outcomes() {
     )
     .unwrap();
     write_queue(home, &["bot"], None);
-    let outdated = run_queued(home);
+    let outdated = run_queued(&bin, home);
     assert_eq!(outdated["status"], "done");
     assert_eq!(outdated["restart_bot"], false, "{outdated}");
     assert!(
@@ -321,7 +495,7 @@ fn test_run_queued_restart_outcomes() {
 
     std::fs::remove_file(home.join("run/bot.supervised")).unwrap();
     write_queue(home, &["bot"], None);
-    let dropped = run_queued(home);
+    let dropped = run_queued(&bin, home);
     assert_eq!(dropped["status"], "dropped");
     assert_eq!(dropped["restart_bot"], false);
     assert!(
@@ -334,7 +508,7 @@ fn test_run_queued_restart_outcomes() {
     assert!(!queue.exists());
 
     write_queue(home, &["scheduler"], None);
-    let failed = run_queued(home);
+    let failed = run_queued(&bin, home);
     assert_eq!(failed["status"], "failed");
     assert_eq!(failed["restart_bot"], false);
     assert!(
@@ -347,7 +521,7 @@ fn test_run_queued_restart_outcomes() {
     assert!(!queue.exists());
 
     std::fs::write(&queue, "not json").unwrap();
-    assert_eq!(run_queued(home)["status"], "dropped");
+    assert_eq!(run_queued(&bin, home)["status"], "dropped");
     assert!(!queue.exists());
 }
 
@@ -355,20 +529,19 @@ fn test_run_queued_restart_outcomes() {
 /// a failed restart (here: not installed) is an error.
 #[test]
 fn test_restart_peers_json() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let home = dir.path();
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", home)
-        .env("HOME", home)
+    zdx_service(&bin, home)
         .args(["service", "restart-peers", "--json"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("not installed"));
 
     active_agent(home);
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", home)
-        .env("HOME", home)
+    let output = zdx_service(&bin, home)
         .args(["service", "restart-peers", "--json"])
         .assert()
         .success()
@@ -390,12 +563,13 @@ fn test_restart_peers_json() {
 /// reports a merge into a pending request.
 #[test]
 fn test_queue_restart_json_with_thread() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let home = dir.path();
     let queue = |thread: &str| {
-        let output = crate::fixtures::zdx_cmd()
-            .env("ZDX_HOME", home)
-            .env("HOME", home)
+        let output = zdx_service(&bin, home)
             .env_remove("ZDX_THREAD_ID")
             .args([
                 "service", "restart", "all", "--queue", "--json", "--thread", thread,
@@ -407,9 +581,7 @@ fn test_queue_restart_json_with_thread() {
             .clone();
         serde_json::from_slice::<Value>(&output).unwrap()
     };
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", home)
-        .env("HOME", home)
+    zdx_service(&bin, home)
         .args(["service", "restart", "all", "--queue", "--json"])
         .assert()
         .failure()
@@ -435,17 +607,15 @@ fn test_queue_restart_json_with_thread() {
 #[cfg(unix)]
 #[test]
 fn test_install_bot_program_requires_a_ready_preflight() {
-    use std::os::unix::fs::PermissionsExt as _;
-
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let home = dir.path();
     let program = home.join("zdx-go-stub");
     let install = |script: &str| {
-        std::fs::write(&program, format!("#!/bin/sh\n{script}\n")).unwrap();
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        crate::fixtures::zdx_cmd()
-            .env("ZDX_HOME", home)
-            .env("HOME", home)
+        write_program(&program, script);
+        zdx_service(&bin, home)
             .args(["--root", home.to_str().unwrap()])
             .args([
                 "service",
@@ -488,12 +658,13 @@ fn test_install_bot_program_requires_a_ready_preflight() {
 #[cfg(unix)]
 #[test]
 fn test_install_checks_every_program_before_installing() {
+    let Some(bin) = go_bin() else {
+        return;
+    };
     let dir = tempdir().unwrap();
     let home = dir.path();
     let install = |args: &[&str]| {
-        let output = crate::fixtures::zdx_cmd()
-            .env("ZDX_HOME", home)
-            .env("HOME", home)
+        let output = zdx_service(&bin, home)
             .args(["--root", home.to_str().unwrap(), "service", "install"])
             .args(args)
             .assert()

@@ -3,12 +3,14 @@
 //
 // TestMain calls Main: it moves HOME, ZDX_HOME and TMPDIR into a fresh
 // directory, drops every other inherited ZDX_ variable (a real home, token,
-// engine path, or agent run) and puts a failing `zdx` first on PATH, so a
-// test never reaches real credentials or the real binary. Variables that
+// engine path, or agent run) and puts a failing `zdx` and a failing
+// `launchctl` first on PATH, so a test never reaches real credentials, the
+// real binary, or the real services (launchd labels are global: a test
+// home does not isolate them). Variables that
 // start with KeepPrefix stay. After the tests it removes the sandbox and
 // fails the run when a live-service file or the OAuth cache of the
-// inherited home changed (a live service writing one meanwhile trips it
-// too; rerun then).
+// inherited home changed, or a service plist of the inherited user home (a
+// live service writing one meanwhile trips it too; rerun then).
 package sandbox
 
 import (
@@ -67,14 +69,22 @@ func Enter() (check func() error, err error) {
 			return nil, err
 		}
 	}
-	script := "#!/bin/sh\necho 'test sandbox: a test ran zdx from PATH' >&2\nexit 97\n"
-	if err := os.WriteFile(filepath.Join(bin, "zdx"), []byte(script), 0o755); err != nil {
-		return nil, err
+	for _, name := range []string{"zdx", "launchctl"} {
+		script := "#!/bin/sh\necho 'test sandbox: a test ran " + name + " from PATH' >&2\nexit 97\n"
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			return nil, err
+		}
 	}
 	before := map[string]stamp{}
 	if realHome != "" {
 		for _, name := range watched {
 			p := filepath.Join(realHome, name)
+			before[p] = stampOf(p)
+		}
+	}
+	if userHome, err := os.UserHomeDir(); err == nil {
+		for _, name := range []string{"bot", "scheduler", "engine"} {
+			p := filepath.Join(userHome, "Library", "LaunchAgents", "dev.zdx."+name+".plist")
 			before[p] = stampOf(p)
 		}
 	}

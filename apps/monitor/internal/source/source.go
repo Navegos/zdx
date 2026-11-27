@@ -4,9 +4,9 @@
 // nothing there (no index sync, cache write, or marker cleanup).
 // Subscription quotas are read here directly (shared quota
 // package: oauth.json read-only, then each provider over HTTPS), with or
-// without the service. Service state and scheduler jobs come from their
-// read-only CLI JSON (`zdx service status --json`, `zdx jobs list --scheduler
-// --json`). Logs are read from the rolling log files. Besides Config tab
+// without the service. Service state is read here with the shared service
+// package (as `zdx service status --json --observe`), scheduler jobs from
+// their read-only CLI JSON (`zdx jobs list --scheduler --json`). Logs are read from the rolling log files. Besides Config tab
 // edits (`zdx config set-setting|reset-setting`), the one action is a job
 // run the user confirmed (StartJobRun, `zdx jobs run`).
 package source
@@ -27,6 +27,7 @@ import (
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
 	"github.com/tallesborges/zdx/apps/monitor/internal/wire"
 	"github.com/tallesborges/zdx/apps/shared/quota"
+	"github.com/tallesborges/zdx/apps/shared/service"
 	"github.com/tallesborges/zdx/apps/shared/version"
 )
 
@@ -309,11 +310,14 @@ func decode[T any](body []byte, what string) (T, error) {
 	return v, nil
 }
 
-// Services runs `zdx service status --json --observe`: launchd and pidfile
-// state without the engine, so a stopped engine still shows. `--observe`
-// leaves a stale PID file in place (plain `zdx service status` removes it).
-func (s *Source) Services(ctx context.Context) (data.ServiceStatus, error) {
-	out, err := s.run(ctx, nil, "service", "status", "--json", "--observe")
+// Services reads what `zdx service status --json --observe` prints, in
+// process with the shared service package: launchd and PID-file state
+// without the engine, so a stopped engine still shows. Observing leaves a
+// stale PID file in place (plain `zdx service status` removes it).
+func (s *Source) Services(context.Context) (data.ServiceStatus, error) {
+	h := service.FromEnv()
+	h.ZdxHome, h.Observe = s.cfg.Home, true
+	out, err := service.EncodeJSON(h.Report(), false)
 	if err != nil {
 		return data.ServiceStatus{}, err
 	}

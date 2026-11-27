@@ -1,7 +1,7 @@
 //! CLI entry and dispatch.
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -1486,13 +1486,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let root = resolve_root(&cli.root, cli.worktree.as_deref())?;
             return commands::monitor::run(&root, monitor_args);
         }
-        Some(Commands::Service {
-            command: ServiceCommands::Status { json, observe },
-        }) => {
-            if *observe {
-                zdx_engine::observe::enable();
-            }
-            return commands::service::status(*json);
+        Some(Commands::Service { command }) => {
+            return dispatch_service(command, &cli.root, cli.worktree.as_deref());
         }
         _ => {}
     }
@@ -1812,7 +1807,9 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
             commands::quota::run(&root, json)
         }
         Commands::Bg { command } => dispatch_bg(command).await,
-        Commands::Service { command } => dispatch_service(command, context),
+        Commands::Service { command } => {
+            dispatch_service(&command, context.root, context.worktree_id)
+        }
         Commands::Imagine {
             prompt,
             out,
@@ -2026,34 +2023,76 @@ async fn dispatch_bg(command: BgCommands) -> Result<()> {
     }
 }
 
-fn dispatch_service(command: ServiceCommands, context: &DispatchContext<'_>) -> Result<()> {
-    match command {
+/// Every `zdx service` subcommand is the Go lifecycle (`zdx-go service`),
+/// with its flags, then `--` and its target, so a target is never read as a
+/// flag. Only `install` reads the root (and so the worktree); the others get
+/// `/`, which always resolves, so a `--root` that does not exist never blocks
+/// them.
+fn dispatch_service(
+    command: &ServiceCommands,
+    root: &str,
+    worktree_id: Option<&str>,
+) -> Result<()> {
+    let flag = |on: bool, name: &str| on.then(|| OsString::from(name));
+    let value = |name: &str, value: Option<OsString>| {
+        value
+            .map(|value| [OsString::from(name), value])
+            .into_iter()
+            .flatten()
+    };
+    let with_target = |name: &str, flags: Vec<OsString>, target: &str| {
+        std::iter::once(OsString::from(name))
+            .chain(flags)
+            .chain([OsString::from("--"), OsString::from(target)])
+            .collect::<Vec<_>>()
+    };
+    let args: Vec<OsString> = match command {
         ServiceCommands::Install { target, program } => {
-            let root = resolve_root(context.root, context.worktree_id)?;
-            commands::service::install(&target, &root, program.as_deref())
+            let flags = value("--program", program.clone().map(OsString::from)).collect();
+            let root = resolve_root(root, worktree_id)?;
+            return commands::service::delegate(&root, with_target("install", flags, target));
         }
-        ServiceCommands::Uninstall { target } => commands::service::uninstall(&target),
-        ServiceCommands::Start { target } => commands::service::start(&target),
-        ServiceCommands::Stop { target, force } => commands::service::stop(&target, force),
+        ServiceCommands::Uninstall { target } => with_target("uninstall", Vec::new(), target),
+        ServiceCommands::Start { target } => with_target("start", Vec::new(), target),
+        ServiceCommands::Stop { target, force } => with_target(
+            "stop",
+            flag(*force, "--force").into_iter().collect(),
+            target,
+        ),
         ServiceCommands::Restart {
             target,
-            queue: true,
+            force,
+            queue,
             thread,
             json,
-            ..
-        } => commands::service::queue_restart(&target, thread, json),
-        ServiceCommands::RestartPeers { force, json } => {
-            commands::service::restart_peers(force, json)
+        } => {
+            let flags = flag(*force, "--force")
+                .into_iter()
+                .chain(flag(*queue, "--queue"))
+                .chain(value("--thread", thread.clone().map(OsString::from)))
+                .chain(flag(*json, "--json"))
+                .collect();
+            with_target("restart", flags, target)
         }
-        ServiceCommands::Restart { target, force, .. } => {
-            commands::service::restart(&target, force)
-        }
-        ServiceCommands::Status { json, .. } => commands::service::status(json),
-        ServiceCommands::RunQueuedRestart { json } => commands::service::run_queued_restart(json),
+        ServiceCommands::RestartPeers { force, json } => std::iter::once("restart-peers".into())
+            .chain(flag(*force, "--force"))
+            .chain(flag(*json, "--json"))
+            .collect(),
+        ServiceCommands::RunQueuedRestart { json } => std::iter::once("run-queued-restart".into())
+            .chain(flag(*json, "--json"))
+            .collect(),
+        ServiceCommands::Status { json, observe } => std::iter::once("status".into())
+            .chain(flag(*json, "--json"))
+            .chain(flag(*observe, "--observe"))
+            .collect(),
         ServiceCommands::Logs { target, lines, err } => {
-            commands::service::logs(&target, lines, err)
+            let flags = value("--lines", Some(lines.to_string().into()))
+                .chain(flag(*err, "--err"))
+                .collect();
+            with_target("logs", flags, target)
         }
-    }
+    };
+    commands::service::delegate(Path::new("/"), args)
 }
 
 async fn dispatch_threads(command: ThreadCommands, context: &DispatchContext<'_>) -> Result<()> {

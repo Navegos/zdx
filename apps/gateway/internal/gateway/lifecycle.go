@@ -47,9 +47,10 @@ func ExecRunner(zdx string, env []string) CommandRunner {
 }
 
 // Lifecycle is /restart and the queued restart over the zdx service CLI
-// (Rust lifecycle contract v6). Rust gates and performs every restart of
-// the other services; the gateway restarts itself only by exiting with
-// ExitRequested for launchd to start it again.
+// (lifecycle contract v6), which runs the shared Go lifecycle
+// (apps/shared/service) in its own process. That process guards and
+// performs every restart of the other services; the gateway restarts itself
+// only by exiting with ExitRequested for launchd to start it again.
 type Lifecycle struct {
 	Home string
 	Run  CommandRunner
@@ -113,13 +114,13 @@ func (l *Lifecycle) RequestExit() { l.Exit() }
 const QueuedRestartPoll = 3 * time.Second
 
 // QueuedRestarts performs a restart queued with `/restart q` or `zdx
-// service restart --queue` (Rust restart_queue.rs over the CLI).
+// service restart --queue` (`zdx service run-queued-restart`).
 type QueuedRestarts struct {
 	Lifecycle *Lifecycle
 	// Idle reports that the gateway holds no work of its own (Deps.Idle).
 	Idle func() bool
 	// Gate is closed around each check (Deps.Admission): no update or Mini
-	// App write enters between the idle check and Rust's answer.
+	// App write enters between the idle check and the check's answer.
 	Gate *bot.Admission
 	// Telegram posts the announcement; Allow decides where it may go.
 	Telegram *telegram.Client
@@ -127,7 +128,7 @@ type QueuedRestarts struct {
 	Log      *slog.Logger
 	// Every is the poll interval (default QueuedRestartPoll).
 	Every time.Duration
-	// Timeout bounds one Rust check (default QueuedRestartTimeout).
+	// Timeout bounds one check (default QueuedRestartTimeout).
 	Timeout time.Duration
 
 	// unknown is the request file as it was when a check timed out: that
@@ -153,8 +154,8 @@ type queuedRestartResult struct {
 }
 
 // Run polls until ctx ends or a done restart asks the bot to exit. It runs
-// the Rust poller only while the gateway is idle and a request file exists;
-// Rust checks agent runs and service settlement itself.
+// the check only while the gateway is idle and a request file exists; the
+// check looks at agent runs and service settlement itself.
 func (q *QueuedRestarts) Run(ctx context.Context) {
 	every := q.Every
 	if every == 0 {
@@ -183,8 +184,8 @@ func (q *QueuedRestarts) Run(ctx context.Context) {
 // write) before a check; the check is skipped and tried again later.
 const GateCloseTimeout = 10 * time.Second
 
-// check closes admission, checks that the gateway is idle, and asks Rust;
-// admission stays closed until Rust answers and opens again unless the
+// check closes admission, checks that the gateway is idle, and runs the
+// check; admission stays closed until it answers and opens again unless the
 // gateway exits. true means it is exiting.
 func (q *QueuedRestarts) check(ctx context.Context) bool {
 	cctx, cancel := context.WithTimeout(ctx, GateCloseTimeout)
@@ -205,7 +206,7 @@ func (q *QueuedRestarts) check(ctx context.Context) bool {
 	return false
 }
 
-// tick runs Rust's check; true means the gateway is exiting.
+// tick runs the check; true means the gateway is exiting.
 func (q *QueuedRestarts) tick(ctx context.Context) bool {
 	timeout := q.Timeout
 	if timeout == 0 {
@@ -217,7 +218,7 @@ func (q *QueuedRestarts) tick(ctx context.Context) bool {
 	timedOut := ctx.Err() == nil && tctx.Err() != nil
 	cancel()
 	if timedOut {
-		// Rust may have restarted services and not cleared the request:
+		// The check may have restarted services and not cleared the request:
 		// checking it again could restart them a second time.
 		q.unknown = &st
 		q.Log.Error("queued restart check did not finish in time; its outcome is unknown and this request is not checked again (queue a new restart, or restart by hand)", "timeout", timeout, "err", err)

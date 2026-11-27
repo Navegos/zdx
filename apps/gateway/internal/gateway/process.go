@@ -19,7 +19,7 @@ import (
 // Rust bot, so it keeps the bot's pidfile and supervision marker.
 const ServiceName = "bot"
 
-// SupervisorEnv is set by the launchd plist (zdx_engine::service).
+// SupervisorEnv is set by the launchd plist (apps/shared/service).
 const SupervisorEnv = "ZDX_SERVICE_SUPERVISOR"
 
 // ExitRequested is the exit code of a restart request: launchd starts the
