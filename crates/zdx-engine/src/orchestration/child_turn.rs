@@ -12,7 +12,8 @@
 //!   ([`ThreadRunLease::adopt_inherited`]): one open file, so the lock is held
 //!   while either side has it open. The child closes it once the turn is
 //!   saved, before it waits for background commands.
-//! - **Input.** A file with the message text, removed when the child exits.
+//! - **Input.** A file (`0600`) with the message text and images, or the
+//!   rerun flag, removed when the child exits.
 //! - **Steers.** The service moves steers from the turn's inbox to a steer
 //!   file the child reads at safe points; a steer the child never reported
 //!   in `user_message_injected` goes back to the inbox unread.
@@ -23,7 +24,7 @@
 //! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
 //!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
 //!
-//! Only text-only turns of the chat TUI and of editors (ACP) run here
+//! Only unrouted turns of the chat TUI and of editors (ACP) run here
 //! ([`eligible`]); every other turn stays in the service.
 
 use std::collections::HashSet;
@@ -36,6 +37,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::runtime::{OrdinaryClient, OrdinaryTurn, TurnRequest, failed, run_ordinary};
+use super::updates::InputImage;
 use crate::config::paths;
 use crate::core::agent::{AgentEventTx, create_event_channel};
 use crate::core::events::AgentEvent;
@@ -61,24 +63,27 @@ pub enum ChildLine {
 
 /// What a child turn reads from its input file. `config_root` is the
 /// service's value as is, so config layers resolve the same; `client` picks
-/// the instruction layer and the surface, as in the service.
+/// the instruction layer and the surface, as in the service. A rerun has no
+/// text or images (the service refuses them).
 #[derive(Debug, Serialize, Deserialize)]
 struct ChildInput {
     text: String,
+    #[serde(default)]
+    images: Vec<InputImage>,
+    #[serde(default)]
+    rerun: bool,
     config_root: PathBuf,
     client: OrdinaryClient,
 }
 
-/// Whether `request` runs in a child: a text-only turn of the chat TUI or an
-/// editor (ACP) on an ordinary thread, not routed and not a rerun.
+/// Whether `request` runs in a child: a turn of the chat TUI or an editor
+/// (ACP) on an ordinary thread that is not routed.
 #[must_use]
 pub fn eligible(request: &TurnRequest) -> bool {
     cfg!(unix)
         && request.ordinary
         && matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp)
         && request.route.is_none()
-        && request.images.is_empty()
-        && !request.rerun
 }
 
 /// The service side: runs `request` as a child turn and resolves once the
@@ -110,8 +115,10 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     let TurnRequest {
         thread_id,
         client,
+        rerun,
         config_root,
         text,
+        images,
         events,
         cancel,
         steer,
@@ -129,10 +136,12 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     };
     let input = ChildInput {
         text,
+        images,
+        rerun,
         config_root: config_root.clone(),
         client,
     };
-    std::fs::write(&files.input, serde_json::to_vec(&input)?)
+    write_private(&files.input, &serde_json::to_vec(&input)?)
         .with_context(|| format!("write {}", files.input.display()))?;
 
     let program = std::env::current_exe().context("locate the zdx binary")?;
@@ -242,6 +251,20 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     anyhow::bail!("the chat turn process exited before the turn was saved: {tail}")
+}
+
+/// Writes `bytes` to a new file only this user can read: it holds the
+/// user's message and images.
+#[cfg(unix)]
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
 }
 
 fn turn_files_dir() -> PathBuf {
@@ -414,11 +437,11 @@ async fn run_child(
     run_ordinary(OrdinaryTurn {
         thread_id: args.thread_id.clone(),
         client: input.client,
-        rerun: false,
+        rerun: input.rerun,
         config_root: input.config_root,
         route: None,
         text: input.text,
-        images: Vec::new(),
+        images: input.images,
         events,
         cancel,
         steer: SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone()))),
@@ -501,6 +524,19 @@ mod tests {
         assert!(messages.is_empty());
         assert_eq!(prior_message_count, 0);
         assert_eq!(final_text, "done");
+    }
+
+    /// The input file holds the user's message and images: only this user
+    /// can read it, and an existing file is never reused.
+    #[test]
+    fn the_input_file_is_private_and_new() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("turn.input.json");
+        write_private(&path, b"{}").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        assert!(write_private(&path, b"{}").is_err());
     }
 
     #[test]

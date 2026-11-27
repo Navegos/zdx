@@ -1314,3 +1314,140 @@ async fn test_detached_background_commands_report_their_exits_like_in_process() 
     assert_eq!(views[2]["stderr"], "DETACHED-FAIL-MODE\n", "{views:?}");
     assert_eq!(views[2]["waited_for"], "exit", "{views:?}");
 }
+
+/// A 1x1 PNG, as the chat TUI sends an attached image.
+const PIXEL_PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// One chat turn of `submit`, followed to its end: the agent events.
+async fn follow_turn(service: &Service, submit: &Value) -> (String, Vec<Value>) {
+    let mut conn = service.open(submit).await;
+    let thread = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    (thread, conn.agent_events().await)
+}
+
+/// A chat turn with an image whose model request fails, a rerun of it, and
+/// a next turn, run first in the service and then in a child, on one home
+/// and root. The provider gets the same requests (the image once, in the
+/// first request, as the service sends it), the turns end the same way
+/// with the same events, and the saved threads are the same: the message
+/// once, the rerun adding no message. Neither the image nor the message
+/// text reaches the logs.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_child_image_turn_and_rerun_match_the_in_process_turns() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(String::from_utf8_lossy(&req.body).to_string());
+            match bodies.len() % 3 {
+                1 => ResponseTemplate::new(400).set_body_json(json!({
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": "MOCK-REFUSED"},
+                })),
+                2 => sse_response(&text_sse("RERUN-OK")),
+                _ => sse_response(&text_sse("NEXT-OK")),
+            }
+        })
+        .mount(&mock)
+        .await;
+    let text = "describe PICTURE-NOTE";
+
+    let run = |service: &Service| {
+        let mut image = service.submit(None, text, "turn");
+        image["images"] = json!([{"mime_type": "image/png", "data": PIXEL_PNG}]);
+        image
+    };
+    let rerun = |service: &Service, thread: &str| {
+        let mut rerun = service.submit(Some(thread), "", "turn");
+        rerun["rerun"] = json!(true);
+        rerun
+    };
+
+    let mut service = Service::start("in_process", &mock).await;
+    let mut threads = Vec::new();
+    let mut turns = Vec::new();
+    for mode in ["in_process", "child"] {
+        if mode == "child" {
+            service = service.restart("child").await;
+        }
+        let (thread, first) = follow_turn(&service, &run(&service)).await;
+        let (_, again) = follow_turn(&service, &rerun(&service, &thread)).await;
+        let (_, next) =
+            follow_turn(&service, &service.submit(Some(&thread), "and next", "turn")).await;
+        assert_eq!(
+            first.last().unwrap()["status"]["status"],
+            "failed",
+            "{mode}: {first:?}"
+        );
+        assert_eq!(
+            again.last().unwrap()["final_text"],
+            "RERUN-OK",
+            "{mode}: {again:?}"
+        );
+        assert_eq!(
+            next.last().unwrap()["final_text"],
+            "NEXT-OK",
+            "{mode}: {next:?}"
+        );
+        turns.push(
+            [&first, &again, &next]
+                .map(|events| (types(events), events.last().unwrap()["status"].clone())),
+        );
+        threads.push(thread);
+    }
+    let log = service.log();
+    assert_eq!(log.matches(CHILD_LOG).count(), 3, "{log}");
+    assert!(!log.contains(PIXEL_PNG), "the image is logged: {log}");
+    assert!(
+        !log.contains("PICTURE-NOTE"),
+        "the message is logged: {log}"
+    );
+    assert_eq!(turns[0], turns[1], "events: in process vs child");
+
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 6, "one request per turn in each runner");
+    let images: Vec<usize> = bodies
+        .iter()
+        .map(|body| body.matches(PIXEL_PNG).count())
+        .collect();
+    assert_eq!(images[..3], images[3..], "image in requests: {images:?}");
+    // Today's behavior in the service: the thread saves the message text,
+    // not the image, so the rerun and later turns send the text only.
+    assert_eq!(images[..3], [1, 0, 0], "image in requests: {images:?}");
+    let notes: Vec<usize> = bodies
+        .iter()
+        .map(|body| body.matches("PICTURE-NOTE").count())
+        .collect();
+    assert_eq!(notes[..3], notes[3..], "message in requests: {notes:?}");
+
+    let saved: Vec<Vec<Value>> = threads
+        .iter()
+        .map(|thread| service.thread_events(thread))
+        .collect();
+    assert_eq!(normalized(&saved[0]), normalized(&saved[1]));
+    assert_eq!(count_text(&saved[1], "PICTURE-NOTE"), 1, "{:?}", saved[1]);
+    assert_eq!(count_text(&saved[0], PIXEL_PNG), 0, "{:?}", saved[0]);
+    let user_messages = saved[1]
+        .iter()
+        .filter(|event| event["type"] == "message" && event["role"] == "user")
+        .count();
+    assert_eq!(
+        user_messages, 2,
+        "the rerun adds no message: {:?}",
+        saved[1]
+    );
+    let dir = service.home.path().join("run").join("chat-turns");
+    wait_until(|| fs::read_dir(&dir).map_or(true, |mut entries| entries.next().is_none())).await;
+    service.process.kill().await.ok();
+}

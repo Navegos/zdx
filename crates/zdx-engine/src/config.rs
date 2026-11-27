@@ -659,7 +659,7 @@ pub enum ChatTurnRunner {
     /// In the engine service process (default).
     #[default]
     InProcess,
-    /// A child `zdx engine chat-turn` process per turn, for text-only turns
+    /// A child `zdx engine chat-turn` process per turn, for unrouted turns
     /// of the chat TUI and of editors (ACP); every other turn stays in the
     /// service.
     Child,

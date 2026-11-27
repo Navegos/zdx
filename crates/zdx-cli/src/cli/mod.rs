@@ -489,7 +489,8 @@ enum EngineCommands {
     ChatTurn {
         #[arg(long, value_name = "ID")]
         thread: String,
-        /// The turn's input file (message text, config root, and client)
+        /// The turn's input file (message text and images or rerun, config
+        /// root, and client)
         #[arg(long, value_name = "FILE")]
         input: PathBuf,
         /// Steers the service passes while the turn runs
