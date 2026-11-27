@@ -260,8 +260,8 @@ mod tests {
     #[test]
     fn one_hour_ttl_marks_every_cache_breakpoint() {
         let controls = cache_controls(Some(PromptCacheTtl::OneHour));
-        // Claude Code prelude, system prompt, last user block.
-        assert_eq!(controls.len(), 3);
+        // Claude Code prelude, system prompt, previous turn's start, last user block.
+        assert_eq!(controls.len(), 4);
         for control in controls {
             assert_eq!(control, json!({"type": "ephemeral", "ttl": "1h"}));
         }
@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn default_ttl_sends_no_ttl_field() {
         let controls = cache_controls(None);
-        assert_eq!(controls.len(), 3);
+        assert_eq!(controls.len(), 4);
         for control in controls {
             assert_eq!(control, json!({"type": "ephemeral"}));
         }

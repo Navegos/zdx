@@ -35,17 +35,25 @@ pub(crate) fn build_api_messages_with_cache_control(
     // Only the in-flight turn's reasoning is replayed. See `ReasoningReplay`
     // for why, and for the one exception (redacted thinking).
     let replay = zdx_types::ReasoningReplay::for_messages(messages);
-    let mut api_messages: Vec<ApiMessage> = messages
-        .iter()
-        .enumerate()
-        .map(|(index, message)| {
-            ApiMessage::from_chat_message(message, false, replay.allows(index, message))
-        })
-        .filter(|message| !message.has_empty_blocks())
-        .collect();
+    let anchor = turn_start_anchor(messages);
+    let mut api_messages = Vec::with_capacity(messages.len());
+    let mut anchor_index = None;
+    for (index, message) in messages.iter().enumerate() {
+        let api = ApiMessage::from_chat_message(message, false, replay.allows(index, message));
+        if api.has_empty_blocks() {
+            continue;
+        }
+        if anchor == Some(index) {
+            anchor_index = Some(api_messages.len());
+        }
+        api_messages.push(api);
+    }
 
     sanitize_tool_use_ids(&mut api_messages);
     apply_cache_control_to_last_user_block(&mut api_messages, cache_ttl);
+    if let Some(index) = anchor_index {
+        mark_last_block(&mut api_messages[index], cache_ttl);
+    }
 
     api_messages
 }
@@ -231,27 +239,48 @@ pub(crate) async fn send_streaming_request(
     Ok(maybe_wrap_with_metrics(event_stream))
 }
 
+/// The latest turn-start user message before the last user message: the
+/// current turn's start on a mid-turn request, the previous turn's start on a
+/// turn-start request. A breakpoint there reads the entry the turn's first
+/// request wrote, which the 20-block lookback from the last breakpoint cannot
+/// reach once earlier reasoning is dropped or the turn grows long, and every
+/// read refreshes that entry's lifetime for the next turn.
+///
+/// Anthropic accepts at most 4 `cache_control` breakpoints per request, and a
+/// `claude-cli` request now uses all of them (Claude Code prelude, system
+/// prompt, this anchor, last user block). A new breakpoint needs one removed.
+fn turn_start_anchor(messages: &[ChatMessage]) -> Option<usize> {
+    let last_user = messages.iter().rposition(|m| m.role == "user")?;
+    messages[..last_user]
+        .iter()
+        .rposition(ChatMessage::starts_turn)
+}
+
 fn apply_cache_control_to_last_user_block(
     api_messages: &mut [ApiMessage],
     cache_ttl: Option<PromptCacheTtl>,
 ) {
     if let Some(last_user_msg) = api_messages.iter_mut().rev().find(|m| m.role == "user") {
-        match &mut last_user_msg.content {
-            ApiMessageContent::Text(text) => {
-                last_user_msg.content = ApiMessageContent::Blocks(vec![ApiContentBlock::Text {
-                    text: std::mem::take(text),
-                    cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
-                }]);
-            }
-            ApiMessageContent::Blocks(blocks) => {
-                if let Some(
-                    ApiContentBlock::Text { cache_control, .. }
-                    | ApiContentBlock::Image { cache_control, .. }
-                    | ApiContentBlock::ToolResult { cache_control, .. },
-                ) = blocks.last_mut()
-                {
-                    *cache_control = Some(CacheControl::ephemeral_with_ttl(cache_ttl));
-                }
+        mark_last_block(last_user_msg, cache_ttl);
+    }
+}
+
+fn mark_last_block(message: &mut ApiMessage, cache_ttl: Option<PromptCacheTtl>) {
+    match &mut message.content {
+        ApiMessageContent::Text(text) => {
+            message.content = ApiMessageContent::Blocks(vec![ApiContentBlock::Text {
+                text: std::mem::take(text),
+                cache_control: Some(CacheControl::ephemeral_with_ttl(cache_ttl)),
+            }]);
+        }
+        ApiMessageContent::Blocks(blocks) => {
+            if let Some(
+                ApiContentBlock::Text { cache_control, .. }
+                | ApiContentBlock::Image { cache_control, .. }
+                | ApiContentBlock::ToolResult { cache_control, .. },
+            ) = blocks.last_mut()
+            {
+                *cache_control = Some(CacheControl::ephemeral_with_ttl(cache_ttl));
             }
         }
     }
@@ -847,5 +876,89 @@ mod tests {
             build_beta_header(&["claude-code-20250219,oauth-2025-04-20"], false),
             "claude-code-20250219,oauth-2025-04-20"
         );
+    }
+}
+
+#[cfg(test)]
+mod turn_start_anchor_tests {
+    use super::*;
+    use crate::shared::{ChatContentBlock, ChatMessage, MessageContent};
+
+    fn marked(messages: &[ChatMessage]) -> Vec<usize> {
+        build_api_messages_with_cache_control(messages, None)
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| match &m.content {
+                ApiMessageContent::Blocks(blocks) => blocks.iter().any(|b| match b {
+                    ApiContentBlock::Text { cache_control, .. }
+                    | ApiContentBlock::Image { cache_control, .. }
+                    | ApiContentBlock::ToolResult { cache_control, .. } => cache_control.is_some(),
+                    _ => false,
+                }),
+                ApiMessageContent::Text(_) => false,
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn tool_round(id: &str) -> [ChatMessage; 2] {
+        [
+            ChatMessage::assistant_blocks(vec![ChatContentBlock::ToolUse {
+                id: id.to_string(),
+                name: "bash".to_string(),
+                input: serde_json::json!({}),
+                id_origin: zdx_types::IdOrigin::default(),
+                replay: None,
+            }]),
+            ChatMessage {
+                role: "user".to_string(),
+                phase: None,
+                context: None,
+                context_key: None,
+                content: MessageContent::Blocks(vec![ChatContentBlock::ToolResult(
+                    zdx_types::ToolResult {
+                        tool_use_id: id.to_string(),
+                        content: zdx_types::ToolResultContent::Text("ok".to_string()),
+                        is_error: false,
+                    },
+                )]),
+            },
+        ]
+    }
+
+    #[test]
+    fn first_request_has_no_anchor() {
+        assert_eq!(marked(&[ChatMessage::user("one")]), vec![0]);
+    }
+
+    #[test]
+    fn mid_turn_marks_the_current_turn_start() {
+        let [a, r] = tool_round("t1");
+        assert_eq!(marked(&[ChatMessage::user("one"), a, r]), vec![0, 2]);
+    }
+
+    #[test]
+    fn turn_start_marks_the_previous_turn_start() {
+        let [a, r] = tool_round("t1");
+        let messages = [
+            ChatMessage::user("one"),
+            a,
+            r,
+            ChatMessage::assistant_text("done", None),
+            ChatMessage::user("two"),
+        ];
+        assert_eq!(marked(&messages), vec![0, 4]);
+    }
+
+    #[test]
+    fn a_steer_keeps_the_current_turn_start_marked() {
+        let [a, r] = tool_round("t1");
+        let messages = [
+            ChatMessage::user("one"),
+            a,
+            r,
+            ChatMessage::steer("also this"),
+        ];
+        assert_eq!(marked(&messages), vec![0, 3]);
     }
 }

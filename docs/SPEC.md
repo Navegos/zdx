@@ -507,6 +507,7 @@ Providers are the bridge between the agent and LLM APIs. New providers can be ad
 - Every Anthropic Messages request marks its cache breakpoints with `cache_control: {"type": "ephemeral"}`, which lives 5 minutes.
 - On the Claude subscription (`claude-cli`), requests of an orchestrator thread (persistent profile `orchestrator`) or a worker thread (top-level with a parent) add `"ttl": "1h"` to every breakpoint. The role comes from the thread's meta line, never from its name or its parent: subagent and helper runs (nested ones too), jobs, ordinary threads, and threadless runs keep 5 minutes. The API-key route and Claude models on other providers keep 5 minutes, because a 1-hour write bills 2x the input price against 1.25x.
 - A usage event records the TTL its request asked for as `cache_ttl_secs` (absent for the default, and on every event recorded before this field existed).
+- Besides the system blocks and the last user block, every request after a thread's first also marks the latest turn-start user message before its last user message (steers and tool results do not start a turn): the previous turn's start on a turn's first request, the current turn's start on later ones. Earlier turns' thinking is not sent back, so a new turn's prefix differs from the previous turn's from its first assistant message on, and the cache lookback (20 blocks from each breakpoint) cannot reach that turn's start on its own once the turn is long. With the system prompt, a `claude-cli` request uses all 4 breakpoints the API allows.
 
 ### Z.AI GLM-5.3 forced thinking
 
