@@ -347,6 +347,7 @@ impl Engine {
                     route: Some(route),
                     text,
                     images,
+                    selections: Vec::new(),
                     follow: Follow::None,
                     delivery: Delivery::Queue,
                     replay: false,

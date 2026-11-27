@@ -124,6 +124,7 @@ pub(crate) fn emit_message_events(
                 context: msg.context.clone(),
                 context_key: msg.context_key.clone(),
                 input_note: None,
+                selections: Vec::new(),
                 replay: None,
                 ts: chrono_timestamp(),
             });
@@ -149,6 +150,7 @@ pub(crate) fn emit_message_events(
                             context: context.0.take(),
                             context_key: context.1.take(),
                             input_note: None,
+                            selections: Vec::new(),
                             replay: replay.clone(),
                             ts: chrono_timestamp(),
                         });
@@ -218,6 +220,7 @@ pub(crate) fn emit_message_events(
                     context: msg.context.clone(),
                     context_key: msg.context_key.clone(),
                     input_note: None,
+                    selections: Vec::new(),
                     replay: None,
                     ts: chrono_timestamp(),
                 });
@@ -306,6 +309,7 @@ impl MessageReplay {
                 context,
                 context_key,
                 input_note,
+                selections,
                 replay,
                 ..
             } => self.handle_message(
@@ -313,7 +317,7 @@ impl MessageReplay {
                 text,
                 phase,
                 (context, context_key),
-                input_note,
+                (input_note, &selections),
                 replay,
             ),
             ThreadEvent::Reasoning { text, replay, .. } => {
@@ -358,7 +362,10 @@ impl MessageReplay {
         text: String,
         phase: Option<String>,
         (context, context_key): (Option<String>, Option<String>),
-        input_note: Option<String>,
+        (input_note, selections): (
+            Option<String>,
+            &[crate::core::code_selection::CodeSelection],
+        ),
         replay: Option<crate::providers::ReplayToken>,
     ) {
         use crate::providers::{ChatContentBlock, ChatMessage, MessageContent};
@@ -387,10 +394,13 @@ impl MessageReplay {
         } else {
             None
         };
-        let message_content = match (note, input_note) {
-            (None, None) => MessageContent::Text(text),
-            (note, input_note) => {
+        let selection_block = crate::core::code_selection::model_block(selections);
+        let message_content = match (note, input_note, selection_block) {
+            (None, None, None) => MessageContent::Text(text),
+            (note, input_note, selection_block) => {
+                // As record_user_input sent it: text, selections, input note.
                 let mut blocks = vec![ChatContentBlock::text(text)];
+                blocks.extend(selection_block.map(ChatContentBlock::text));
                 blocks.extend(input_note.map(ChatContentBlock::text));
                 match note {
                     Some(note) => user_message_with_note(&note, blocks),

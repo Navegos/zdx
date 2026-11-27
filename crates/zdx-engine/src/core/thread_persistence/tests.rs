@@ -305,6 +305,7 @@ fn test_thread_events_to_messages_preserves_replay_tokens_across_fragments() {
             context: None,
             context_key: None,
             input_note: None,
+            selections: Vec::new(),
             replay: Some(crate::providers::ReplayToken::Gemini {
                 signature: "sig-first".to_string(),
                 model: "gemini-3-pro-preview".to_string(),
@@ -318,6 +319,7 @@ fn test_thread_events_to_messages_preserves_replay_tokens_across_fragments() {
             context: None,
             context_key: None,
             input_note: None,
+            selections: Vec::new(),
             replay: Some(crate::providers::ReplayToken::Gemini {
                 signature: "sig-second".to_string(),
                 model: "gemini-3-pro-preview".to_string(),
@@ -2395,6 +2397,7 @@ fn test_message_context_serde_optional_and_backward_compatible() {
         context: Some("<runtime_context>x</runtime_context>".to_string()),
         context_key: Some("k1".to_string()),
         input_note: None,
+        selections: Vec::new(),
         replay: None,
         ts: "2026-01-01T00:00:00Z".to_string(),
     };
@@ -3142,6 +3145,7 @@ fn test_interrupted_turn_preserves_reasoning_tools_and_partial_text() {
             context: None,
             context_key: None,
             input_note: None,
+            selections: Vec::new(),
             replay: None,
             ts: chrono_timestamp(),
         },

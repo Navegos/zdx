@@ -101,6 +101,7 @@ pub async fn send(options: SendOptions<'_>) -> Result<()> {
         route: options.route,
         text: options.prompt,
         images,
+        selections: Vec::new(),
         follow: if options.wait {
             Follow::Settled
         } else {

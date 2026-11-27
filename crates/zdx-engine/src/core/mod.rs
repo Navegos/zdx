@@ -8,6 +8,7 @@
 //! - `agent`: Agent loop and event channels
 //! - `artifacts`: Shared thread artifact model (generated + sent files, preview kinds)
 //! - `artifact_feedback`: User annotations on an artifact → validated bundle + agent prompt
+//! - `code_selection`: Code an editor attached to a user message (snapshot + model block)
 //! - `delivery`: Delivery records for replies sent to chat surfaces (sent/failed/unknown)
 //! - `posted`: Messages another run posted into a chat conversation (replayed as a note)
 //! - `handoff_generation`: LLM-based handoff context generation
@@ -34,6 +35,7 @@ pub mod agent;
 pub mod artifact_feedback;
 pub mod artifacts;
 pub mod chat_turn;
+pub mod code_selection;
 pub mod context;
 pub mod delivery;
 pub mod events;

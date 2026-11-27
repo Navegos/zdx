@@ -30,11 +30,12 @@ use super::protocol::{
     ThreadState, ThreadStatus, TurnKind,
 };
 use super::thread_ops::{coded, validate_thread_id};
-use super::updates::{InputImage, record_user_input, worker_update_prompt};
+use super::updates::{InputImage, UserInput, record_user_input, worker_update_prompt};
 use crate::config::{Config, TextVerbosity, paths};
 use crate::core::agent::{
     self, AgentEventRx, AgentEventTx, AgentOptions, ToolConfig, ToolSelection, create_event_channel,
 };
+use crate::core::code_selection::{self, CodeSelection};
 use crate::core::events::{AgentEvent, ErrorKind, TurnStatus};
 use crate::core::steer::{SOURCE_USER, SOURCE_WORKER_UPDATE, SteerInbox, SteerItem, SteerSource};
 use crate::core::thread_lease::ThreadRunLease;
@@ -112,6 +113,8 @@ pub struct TurnRequest {
     pub route: Option<Route>,
     pub text: String,
     pub images: Vec<InputImage>,
+    /// Code selections of the batched user messages, in arrival order.
+    pub selections: Vec<CodeSelection>,
     /// Agent events of the turn. Dropping every sender ends the stream.
     pub events: AgentEventTx,
     pub cancel: CancellationToken,
@@ -148,6 +151,7 @@ enum InputKind {
     User {
         text: String,
         images: Vec<InputImage>,
+        selections: Vec<CodeSelection>,
     },
     WorkerUpdate {
         text: String,
@@ -522,10 +526,11 @@ impl Engine {
                     "`rerun` applies only to an ordinary thread",
                 ));
             }
-            if !submit.text.is_empty() || !submit.images.is_empty() {
+            if !submit.text.is_empty() || !submit.images.is_empty() || !submit.selections.is_empty()
+            {
                 return Err(coded(
                     ErrorCode::Invalid,
-                    "`rerun` runs the persisted history; send no text or images",
+                    "`rerun` runs the persisted history; send no text, images, or selections",
                 ));
             }
             match submit.thread_id.as_deref() {
@@ -537,9 +542,14 @@ impl Engine {
                     ));
                 }
             }
-        } else if submit.text.trim().is_empty() && submit.images.is_empty() {
+        } else if submit.text.trim().is_empty()
+            && submit.images.is_empty()
+            && submit.selections.is_empty()
+        {
             return Err(coded(ErrorCode::Invalid, "message is empty"));
         }
+        code_selection::validate(&submit.selections)
+            .map_err(|why| coded(ErrorCode::Invalid, why))?;
         if submit.chat && submit.acp {
             return Err(coded(
                 ErrorCode::Invalid,
@@ -637,10 +647,12 @@ impl Engine {
         if submit.route.is_some() {
             entry.route = submit.route;
         }
-        // A steer joins the running turn at its next safe point; images are
-        // not steered, and a closed or absent turn means the normal queue.
+        // A steer joins the running turn at its next safe point; images and
+        // selections are not steered, and a closed or absent turn means the
+        // normal queue.
         let text = if submit.delivery == Delivery::Steer
             && submit.images.is_empty()
+            && submit.selections.is_empty()
             && !submit.rerun
         {
             match admit_steer(entry, input_id, SOURCE_USER, submit.text) {
@@ -668,6 +680,7 @@ impl Engine {
                 InputKind::User {
                     text,
                     images: submit.images,
+                    selections: submit.selections,
                 }
             },
         };
@@ -1453,16 +1466,18 @@ impl Engine {
 
         let mut texts = Vec::with_capacity(batch.len());
         let mut images = Vec::new();
+        let mut selections = Vec::new();
         let mut rerun = false;
         for input in batch {
             match input.kind {
                 InputKind::User {
                     text,
                     images: input_images,
-                    ..
+                    selections: input_selections,
                 } => {
                     texts.push(text);
                     images.extend(input_images);
+                    selections.extend(input_selections);
                 }
                 InputKind::WorkerUpdate { text } => texts.push(text),
                 InputKind::Rerun => rerun = true,
@@ -1479,6 +1494,7 @@ impl Engine {
             // Batched inputs in arrival order.
             text: texts.join("\n\n"),
             images,
+            selections,
             events,
             cancel,
             registry: self.registry.clone(),
@@ -1806,6 +1822,7 @@ fn settle_steers(entry: &mut ThreadEntry, running: &Running) -> Vec<u64> {
                 InputKind::User {
                     text: item.text,
                     images: Vec::new(),
+                    selections: Vec::new(),
                 }
             },
         };
@@ -2017,6 +2034,7 @@ async fn run_profile_turn(request: TurnRequest) {
         route,
         text,
         images,
+        selections,
         events,
         cancel,
         registry,
@@ -2024,12 +2042,16 @@ async fn run_profile_turn(request: TurnRequest) {
         steer,
         run_lease,
     } = request;
+    let input = UserInput {
+        text,
+        images: &images,
+        selections: &selections,
+    };
     let prepared = match prepare_profile_turn(
         &thread_id,
         &config_root,
         route,
-        text,
-        &images,
+        input,
         &workers,
         run_lease,
     ) {
@@ -2137,6 +2159,7 @@ async fn run_ordinary_turn(request: TurnRequest) {
         route,
         text,
         images,
+        selections,
         events,
         cancel,
         registry: _,
@@ -2144,7 +2167,11 @@ async fn run_ordinary_turn(request: TurnRequest) {
         steer,
         run_lease,
     } = request;
-    let input = (!rerun).then_some((text, images.as_slice()));
+    let input = (!rerun).then_some(UserInput {
+        text,
+        images: &images,
+        selections: &selections,
+    });
     let layer = match (route, client) {
         (Some(_), _) => OrdinaryLayer::Telegram,
         (None, OrdinaryClient::Chat) => OrdinaryLayer::Chat,
@@ -2210,7 +2237,7 @@ fn prepare_ordinary_turn(
     thread_id: &str,
     config_root: &Path,
     layer: OrdinaryLayer,
-    input: Option<(String, &[InputImage])>,
+    input: Option<UserInput<'_>>,
     run_lease: Option<Arc<ThreadRunLease>>,
 ) -> Result<ReadyOrdinaryTurn> {
     let run_lease = lease_for_turn(thread_id, run_lease)?;
@@ -2250,12 +2277,11 @@ fn prepare_ordinary_turn(
         thread.set_root_path(&run_root)?;
     }
     // Recorded even when preparation failed, next to the error.
-    if let Some((text, images)) = input {
+    if let Some(input) = input {
         record_user_input(
             &mut thread,
             &mut messages,
-            text,
-            images,
+            input,
             prepared
                 .as_ref()
                 .ok()
@@ -2316,8 +2342,7 @@ fn prepare_profile_turn(
     thread_id: &str,
     config_root: &Path,
     route: Option<Route>,
-    text: String,
-    images: &[InputImage],
+    input: UserInput<'_>,
     workers: &[WorkerSnapshot],
     run_lease: Option<Arc<ThreadRunLease>>,
 ) -> Result<ReadyTurn> {
@@ -2377,8 +2402,7 @@ fn prepare_profile_turn(
     record_user_input(
         &mut thread,
         &mut messages,
-        text,
-        images,
+        input,
         prepared
             .as_ref()
             .ok()
@@ -2448,8 +2472,11 @@ mod tests {
             "orch",
             &root,
             None,
-            "is it running?".into(),
-            &[],
+            UserInput {
+                text: "is it running?".into(),
+                images: &[],
+                selections: &[],
+            },
             &live,
             None,
         )
@@ -2518,7 +2545,11 @@ mod tests {
             "broken",
             &root,
             OrdinaryLayer::Exec,
-            Some(("hello".to_string(), &[])),
+            Some(UserInput {
+                text: "hello".to_string(),
+                images: &[],
+                selections: &[],
+            }),
             None,
         )
         .err()
@@ -2604,6 +2635,7 @@ mod tests {
             route,
             text: text.to_string(),
             images: Vec::new(),
+            selections: Vec::new(),
             follow: Follow::None,
             delivery: Delivery::Queue,
             replay: false,
@@ -2730,6 +2762,85 @@ mod tests {
                 .capabilities
                 .iter()
                 .any(|name| name == super::super::protocol::CAPABILITY_ORDINARY_SUBMIT)
+        );
+    }
+
+    /// Selections reach the runner with their message, are never steered,
+    /// and a bad one is refused before anything is queued.
+    #[tokio::test]
+    async fn selections_reach_the_runner_and_bad_ones_are_refused() {
+        use crate::core::code_selection::SelectionPos;
+        type Seen = Vec<(String, Vec<CodeSelection>)>;
+        let _home = crate::test_support::temp_zdx_home();
+        let root = tempfile::tempdir().unwrap();
+        let (workers, events) = instant_workers();
+        let seen: Arc<StdMutex<Seen>> = Arc::default();
+        let recorded = Arc::clone(&seen);
+        let runner: TurnRunner = Arc::new(move |request: TurnRequest| {
+            let recorded = Arc::clone(&recorded);
+            Box::pin(async move {
+                recorded
+                    .lock()
+                    .unwrap()
+                    .push((request.text.clone(), request.selections.clone()));
+                let _ = request.events.send(Arc::new(AgentEvent::TurnFinished {
+                    status: TurnStatus::Completed,
+                    final_text: String::new(),
+                    messages: Vec::new(),
+                    prior_message_count: 0,
+                }));
+            })
+        });
+        let orchestrator = Engine::start_with(workers, events, runner);
+        let selection = |path: &str| CodeSelection {
+            path: path.to_string(),
+            start: SelectionPos { line: 1, column: 3 },
+            end: SelectionPos { line: 1, column: 6 },
+            text: "abc".to_string(),
+        };
+        let with = |text: &str, selections: Vec<CodeSelection>| Submit {
+            ordinary: true,
+            acp: true,
+            selections,
+            ..submit(root.path(), Some("sel-a"), text, None)
+        };
+        let invalid = |submit: Submit| {
+            let err = orchestrator.submit(submit).unwrap_err();
+            assert_eq!(
+                super::super::thread_ops::error_code(&err),
+                Some(ErrorCode::Invalid)
+            );
+        };
+        invalid(with("x", vec![selection("../outside.rs")]));
+        invalid(Submit {
+            rerun: true,
+            text: String::new(),
+            ..with("", vec![selection("a.rs")])
+        });
+
+        let mut subscription = orchestrator
+            .subscribe(Some("sel-a".to_string()), false, false)
+            .unwrap();
+        orchestrator
+            .submit(with("why?", vec![selection("a.rs")]))
+            .unwrap();
+        while !matches!(next_event(&mut subscription).await, Event::TurnEnded { .. }) {}
+        // A selection alone is a message; asked as a steer with no turn
+        // running, it is queued as usual.
+        let submitted = orchestrator
+            .submit(Submit {
+                delivery: Delivery::Steer,
+                ..with("", vec![selection("b.rs")])
+            })
+            .unwrap();
+        assert!(!submitted.in_turn);
+        while !matches!(next_event(&mut subscription).await, Event::TurnEnded { .. }) {}
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                ("why?".to_string(), vec![selection("a.rs")]),
+                (String::new(), vec![selection("b.rs")]),
+            ]
         );
     }
 

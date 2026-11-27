@@ -17,6 +17,7 @@ use super::{
 };
 use crate::agent_activity::{self, RunStatus};
 use crate::core::artifacts::{self, ArtifactAttachment};
+use crate::core::code_selection::CodeSelection;
 use crate::core::events::NoticeKind;
 use crate::core::thread_index;
 use crate::core::thread_persistence::{self, ThreadEvent, load_thread_events};
@@ -175,6 +176,10 @@ pub enum ThreadActivity {
         /// `None` when the message sent nothing.
         #[serde(skip_serializing_if = "Option::is_none")]
         artifacts: Option<Vec<ArtifactAttachment>>,
+        /// Code an editor attached to this user message, as saved: the
+        /// surface shows the saved text even when the file changed since.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        selections: Vec<CodeSelection>,
     },
     Reasoning {
         sequence: usize,
@@ -817,6 +822,7 @@ fn project_thread(
                 role,
                 text,
                 phase,
+                selections,
                 ts,
                 ..
             } => {
@@ -824,7 +830,7 @@ fn project_thread(
                 let attachments = artifacts::attachments_for_message(&text);
                 let artifacts = (!attachments.is_empty()).then_some(attachments);
                 let clean_text = clean_message_text(&text);
-                if !clean_text.is_empty() || artifacts.is_some() {
+                if !clean_text.is_empty() || artifacts.is_some() || !selections.is_empty() {
                     activity.push(ThreadActivity::Message {
                         sequence,
                         time: event_time(&ts),
@@ -834,6 +840,7 @@ fn project_thread(
                         text: clean_text,
                         phase,
                         artifacts,
+                        selections,
                     });
                     total_messages += 1;
                 }
@@ -1186,6 +1193,7 @@ mod tests {
                 context: None,
                 context_key: None,
                 input_note: None,
+                selections: Vec::new(),
                 replay: None,
                 ts: "2026-08-24T10:00:05Z".to_string(),
             },
@@ -1291,6 +1299,7 @@ mod tests {
             context: None,
             context_key: None,
             input_note: None,
+            selections: Vec::new(),
             replay: None,
             ts: "2026-08-24T10:00:05Z".to_string(),
         }];
@@ -1318,6 +1327,44 @@ mod tests {
         assert_eq!(attachments[0].kind, artifacts::ArtifactKind::Html);
     }
 
+    #[test]
+    fn projects_a_user_message_with_its_selections() {
+        use crate::core::code_selection::SelectionPos;
+        let selection = CodeSelection {
+            path: "src/a.rs".to_string(),
+            start: SelectionPos { line: 2, column: 5 },
+            end: SelectionPos { line: 2, column: 9 },
+            text: "a + b".to_string(),
+        };
+        let events =
+            vec![ThreadEvent::user_message("why?").with_selections(vec![selection.clone()])];
+        let response = project_thread(
+            "thread-sel".to_string(),
+            events,
+            None,
+            ThreadLineage::default(),
+        );
+        let json = serde_json::to_value(&response.activity[0]).unwrap();
+        assert_eq!(json["text"], "why?");
+        assert_eq!(
+            json["selections"],
+            serde_json::json!([{"path": "src/a.rs", "start": {"line": 2, "column": 5}, "end": {"line": 2, "column": 9}, "text": "a + b"}])
+        );
+        // A message without selections carries no field.
+        let plain = project_thread(
+            "thread-plain".to_string(),
+            vec![ThreadEvent::user_message("hi")],
+            None,
+            ThreadLineage::default(),
+        );
+        assert!(
+            serde_json::to_value(&plain.activity[0])
+                .unwrap()
+                .get("selections")
+                .is_none()
+        );
+    }
+
     /// The live poll asks for a window instead of the whole transcript. The
     /// window must drop delivered items, keep the totals a first load reports,
     /// and leave sequences untouched so the client can merge on them.
@@ -1332,6 +1379,7 @@ mod tests {
                 context: None,
                 context_key: None,
                 input_note: None,
+                selections: Vec::new(),
                 replay: None,
                 ts: "2026-08-24T10:00:01Z".to_string(),
             },
@@ -1342,6 +1390,7 @@ mod tests {
                 context: None,
                 context_key: None,
                 input_note: None,
+                selections: Vec::new(),
                 replay: None,
                 ts: "2026-08-24T10:00:02Z".to_string(),
             },

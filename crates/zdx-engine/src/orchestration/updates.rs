@@ -252,26 +252,40 @@ impl InputImage {
     }
 }
 
+/// A user message as a turn records it: the user's text, inline images (live
+/// turn only), and the code selections an editor attached.
+pub struct UserInput<'a> {
+    pub text: String,
+    pub images: &'a [InputImage],
+    pub selections: &'a [crate::core::code_selection::CodeSelection],
+}
+
 /// Appends a user message to the thread and to the in-memory history.
 ///
-/// The persisted event carries the text and the advisory runtime-context
-/// block (attached only when it differs from the last attached one). Inline
-/// images go to the live turn only. `runtime_note` (undelivered reply parts,
-/// posts by other runs) becomes the first text block and `input_note` (the
-/// orchestrator's `<live_workers>` list) the last one; the event keeps
-/// `input_note`, so replay rebuilds exactly what this turn sends.
+/// The persisted event carries the text, the code selections, and the
+/// advisory runtime-context block (attached only when it differs from the last
+/// attached one). Inline images go to the live turn only. `runtime_note`
+/// (undelivered reply parts, posts by other runs) becomes the first text
+/// block, the selections' block (`code_selection::model_block`) follows the
+/// text and images, and `input_note` (the orchestrator's `<live_workers>`
+/// list) is the last one; the event keeps the selections and `input_note`, so
+/// replay rebuilds exactly what this turn sends.
 ///
 /// # Errors
 /// Returns an error if the event cannot be appended.
 pub fn record_user_input(
     thread: &mut Thread,
     messages: &mut Vec<ChatMessage>,
-    text: String,
-    images: &[InputImage],
+    input: UserInput<'_>,
     runtime_context: Option<&RuntimeContext>,
     runtime_note: Option<&str>,
     input_note: Option<&str>,
 ) -> Result<()> {
+    let UserInput {
+        text,
+        images,
+        selections,
+    } = input;
     let last_key = thread_persistence::last_attached_context_key_from_messages(messages);
     let attach = resolve_context_to_attach(runtime_context, last_key.as_deref());
     let (block, key) = match attach {
@@ -281,16 +295,22 @@ pub fn record_user_input(
     thread
         .append(
             &ThreadEvent::user_message_with_context(text.clone(), block.clone(), key.clone())
-                .with_input_note(input_note.map(str::to_owned)),
+                .with_input_note(input_note.map(str::to_owned))
+                .with_selections(selections.to_vec()),
         )
         .context("append user message")?;
 
-    if images.is_empty() && runtime_note.is_none() && input_note.is_none() {
+    let selection_block = crate::core::code_selection::model_block(selections);
+    if images.is_empty()
+        && runtime_note.is_none()
+        && input_note.is_none()
+        && selection_block.is_none()
+    {
         messages.push(ChatMessage::user(text).with_runtime_context(block, key));
         return Ok(());
     }
 
-    let mut blocks = Vec::with_capacity(2 + images.len());
+    let mut blocks = Vec::with_capacity(3 + images.len());
     blocks.push(ChatContentBlock::text(text));
     for image in images {
         blocks.push(ChatContentBlock::Image {
@@ -298,6 +318,7 @@ pub fn record_user_input(
             data: image.data.clone(),
         });
     }
+    blocks.extend(selection_block.map(ChatContentBlock::text));
     blocks.extend(input_note.map(ChatContentBlock::text));
     let content = match runtime_note {
         Some(note) => thread_persistence::user_message_with_note(note, blocks),
@@ -580,8 +601,11 @@ mod tests {
         record_user_input(
             &mut thread,
             &mut messages,
-            "where is it?".to_string(),
-            &[],
+            UserInput {
+                text: "where is it?".to_string(),
+                images: &[],
+                selections: &[],
+            },
             None,
             Some(&note),
             None,
@@ -593,6 +617,70 @@ mod tests {
         assert_eq!(
             format!("{:?}", replayed.messages.last().map(|m| &m.content)),
             format!("{:?}", messages.last().map(|m| &m.content)),
+        );
+    }
+
+    #[test]
+    fn selections_are_saved_with_the_message_and_replayed_as_sent() {
+        use crate::core::code_selection::{CodeSelection, SelectionPos};
+        let _home = crate::test_support::temp_zdx_home();
+        let id = format!("selection-{}", uuid::Uuid::new_v4());
+        let selection = CodeSelection {
+            path: "src/cart.py".to_string(),
+            start: SelectionPos {
+                line: 19,
+                column: 5,
+            },
+            end: SelectionPos {
+                line: 20,
+                column: 12,
+            },
+            text: "discounted = apply_discount(\n    subtotal".to_string(),
+        };
+        let mut thread = Thread::with_id(id.clone()).expect("thread");
+        let mut messages = Vec::new();
+        record_user_input(
+            &mut thread,
+            &mut messages,
+            UserInput {
+                text: "why round here?".to_string(),
+                images: &[],
+                selections: std::slice::from_ref(&selection),
+            },
+            None,
+            None,
+            None,
+        )
+        .expect("record");
+
+        // The text stays the user's own; the selection is saved beside it.
+        let events = thread_persistence::load_thread_events(&id).expect("events");
+        let saved = events.iter().find_map(|event| match event {
+            ThreadEvent::Message {
+                role,
+                text,
+                selections,
+                ..
+            } if role == "user" => Some((text.clone(), selections.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            saved,
+            Some(("why round here?".to_string(), vec![selection.clone()]))
+        );
+
+        // The model gets the text, then the selection's block; replay sends
+        // the same bytes.
+        let live = format!("{:?}", messages.last().map(|m| &m.content));
+        assert!(live.contains("why round here?"), "{live}");
+        assert!(
+            live.contains("<context ref=\\\"src/cart.py:19-20\\\" selection=\\\"19:5-20:12\\\">"),
+            "{live}"
+        );
+        let replayed = thread_persistence::load_thread_replay(&id).expect("replay");
+        assert_eq!(
+            format!("{:?}", replayed.messages.last().map(|m| &m.content)),
+            live
         );
     }
 }
