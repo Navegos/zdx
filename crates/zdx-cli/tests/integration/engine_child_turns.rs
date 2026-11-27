@@ -995,3 +995,115 @@ async fn test_a_newer_child_works_under_this_service() {
     );
     service.process.kill().await.ok();
 }
+
+/// The JSON a tool returned, from the last message of a provider request.
+fn last_tool_result(body: &str) -> Value {
+    let body: Value = serde_json::from_str(body).unwrap();
+    let last = body["messages"].as_array().unwrap().last().unwrap().clone();
+    let block = last["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|block| block["type"] == "tool_result"))
+        .unwrap_or_else(|| panic!("no tool result: {last}"))
+        .clone();
+    let text = match &block["content"] {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => parts
+            .iter()
+            .filter_map(|part| part["text"].as_str())
+            .collect(),
+        other => panic!("tool result content: {other}"),
+    };
+    serde_json::from_str(&text).unwrap_or_else(|_| panic!("tool result: {text}"))
+}
+
+fn process_running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .is_ok_and(|out| out.status.success())
+}
+
+/// The engine service dies (SIGKILL) after turn 1 is saved, while a command
+/// turn 1 moved to the background still runs (in a child turn, while that
+/// child drains it). In both runners the command stops with the service; the
+/// child stops too. After the restart the next turn runs, `background_output`
+/// reports the job the same way, and the thread has the same shape.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_engine_death_during_a_background_drain_recovers_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let marker = format!("DRAIN-JOB-{mode}");
+        let mock = MockServer::start().await;
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        let command =
+            json!({"command": format!("sleep 45; echo {marker}"), "description": "long job"})
+                .to_string();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(body.clone());
+                match bodies.len() {
+                    1 => sse_response(&tool_use_sse("toolu_job_1", "bash", &command)),
+                    2 => sse_response(&text_sse("T1")),
+                    3 => {
+                        let start = body.find("bg-").expect("a bg_id in the history");
+                        let id = &body[start..start + 39];
+                        sse_response(&tool_use_sse(
+                            "toolu_out_1",
+                            "background_output",
+                            &json!({"bg_id": id}).to_string(),
+                        ))
+                    }
+                    _ => sse_response(&text_sse("T2")),
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start_with(mode, "bash_foreground_bound_secs = 1", &mock).await;
+
+        let (reply, first) = service.chat_turn(None, "start the job").await;
+        let thread = reply["thread_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            first.last().unwrap()["final_text"],
+            "T1",
+            "{mode}: {first:?}"
+        );
+        assert!(process_running(&marker), "{mode}: the job runs");
+        assert_eq!(
+            child_turn_running(&thread),
+            mode == "child",
+            "{mode}: a child drains the job"
+        );
+
+        service.process.kill().await.ok();
+        let _ = service.process.wait().await;
+        wait_until(|| !process_running(&marker)).await;
+        wait_until(|| !child_turn_running(&thread)).await;
+
+        let mut service = service.restart(mode).await;
+        let turns = service.home.path().join("run").join("chat-turns");
+        assert_eq!(fs::read_dir(&turns).map_or(0, Iterator::count), 0, "{mode}");
+        let (_, next) = service.chat_turn(Some(&thread), "after restart").await;
+        let last = next.last().unwrap();
+        assert_eq!(last["status"]["status"], "completed", "{mode}: {next:?}");
+        assert_eq!(last["final_text"], "T2", "{mode}");
+        let output = last_tool_result(&bodies.lock().unwrap()[3]);
+        let saved = service.thread_events(&thread);
+        assert_eq!(count_text(&saved, "after restart"), 1, "{mode}: {saved:?}");
+        runs.push((
+            shape(&saved),
+            output["data"]["status"].clone(),
+            output["data"]["exit_code"].clone(),
+        ));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "in process vs child");
+}
