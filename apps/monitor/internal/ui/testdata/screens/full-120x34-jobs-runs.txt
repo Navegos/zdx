@@ -1,0 +1,34 @@
+ 1 Agents 6  2 Threads  3 Services  4 Jobs 2!  5 Usage  6 Logs  7 Background  8 Config
+
+ Jobs › daily-report  recent runs, newest first · esc back
+  scheduled · 0 8 * * 1-5 · next Sun 15 Nov 08:00 (in 17h 30m)
+  WHEN              OUTCOME      TRIGGER    TOOK  TRIES  POSTS  THREAD
+▌ Sat 14 Nov 08:00  ✗ missed     scheduler  —     0      —      —
+  Fri 13 Nov 08:00  ✓ succeeded  scheduler  2m    1      1      job-daily-report-20261113-080000
+  Thu 12 Nov 11:30  ✗ failed     manual     5m    2      —      job-daily-report-20261112-113000
+
+── Selected run ────────────────────────────────────────────────────────────────────────────────────────────────────────
+  Outcome    missed · scheduler · 0 attempts
+  Scheduled  08:00 (6h 30m ago)
+  Recorded   09:30 (5h ago)
+  Error      1 occurrence(s) did not start within grace; latest scheduled for 2026-11-14T08:00:00Z
+  Thread     none: nothing ran
+  Run id     run-3
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ ↵ thread  R run now  esc back  q quit  1-8 tabs                                  updated 0s ago · ● connected · ? help

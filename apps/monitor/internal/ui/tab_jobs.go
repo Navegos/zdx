@@ -6,11 +6,22 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
+	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 )
 
 type jobsTab struct {
 	data *data.SchedulerJobs
 	list listState
+
+	// runs is the open run history of one job; confirm a run-now request.
+	runs       *jobRunsView
+	confirm    *jobConfirm
+	historyGen uint64
+	// launches are runs this monitor started that have not ended yet.
+	launches map[string]source.JobLaunch
+	// notice is the result of the last action, shown under the header.
+	notice    string
+	noticeBad bool
 }
 
 func (t *jobsTab) count() int {
@@ -106,6 +117,9 @@ func (m *Model) renderJobs(width, h int) []string {
 	if t.data == nil {
 		return append([]string{sectionTitle("Jobs", "")}, m.pending(keyJobs, "jobs")...)
 	}
+	if t.runs != nil {
+		return m.renderJobRuns(width, h)
+	}
 	meta := ""
 	d := t.data.Scheduler
 	switch {
@@ -118,6 +132,7 @@ func (m *Model) renderJobs(width, h int) []string {
 	if t.data.Error != nil {
 		out = append(out, "  "+bad.Render(oneLine(*t.data.Error)))
 	}
+	out = append(out, t.noticeLine()...)
 	if len(t.data.Jobs) == 0 {
 		return append(out, emptyState("No jobs in $ZDX_HOME/jobs.")...)
 	}
@@ -143,9 +158,26 @@ func (m *Model) renderJobs(width, h int) []string {
 	}
 	var detail []string
 	if i := t.list.selected; i < len(t.data.Jobs) {
-		detail = jobDetail(t.data.Jobs[i], width, now)
+		j := t.data.Jobs[i]
+		detail = jobDetail(j, width, now)
+		if l, ok := t.launches[j.Name]; ok {
+			detail = append(detail, fit(kv("Started", fmt.Sprintf("here, pid %d", l.PID)+dim.Render(" · log "+tildePath(l.Log))), width))
+		}
+		detail = append(detail, fit(kv("Actions", jobActionHints(j)), width))
+	}
+	if c := t.confirm; c != nil {
+		return listWithDetail(out, width, h, &tb, &t.list, jobConfirmLines(c, width), "Run "+c.job.Name+" now?")
 	}
 	return listWithDetail(out, width, h, &tb, &t.list, detail, "Selected job")
+}
+
+// jobActionHints are the keys that act on the selected job.
+func jobActionHints(j data.JobOverview) string {
+	pairs := []string{"↵", "run history", "R", "run now"}
+	if j.LastRun != nil && j.LastRun.ThreadID != nil {
+		pairs = append(pairs, "t", "last run thread")
+	}
+	return hint(pairs...)
 }
 
 func jobDetail(j data.JobOverview, width int, now time.Time) []string {

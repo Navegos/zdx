@@ -15,6 +15,7 @@
   Model      gemini:gemini-3.8-flash@low from job · thinking high from job
   Root       /Users/example/Documents from scheduler
   Declared   model gemini:gemini-3.8-flash@low
+  Actions    ↵ run history  R run now  t last run thread
 
 
 
@@ -30,5 +31,4 @@
 
 
 
-
- q quit  1-8 tabs                                                                 updated 0s ago · ● connected · ? help
+ ↵ runs  R run now  t last thread  q quit  1-8 tabs                               updated 0s ago · ● connected · ? help

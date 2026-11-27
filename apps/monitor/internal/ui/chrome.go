@@ -361,6 +361,20 @@ func (m *Model) hints(width int) string {
 		tabHints = []string{"↵", "transcript", "t", "show " + other}
 	case tabUsage:
 		tabHints = []string{"Q", "refresh quotas", "[ ]", "days", "m", "metric", "p", "split"}
+	case tabJobs:
+		tabHints = []string{"↵", "runs", "R", "run now"}
+		if j := m.jobs.selectedJob(); j != nil && j.LastRun != nil && j.LastRun.ThreadID != nil {
+			tabHints = append(tabHints, "t", "last thread")
+		}
+		switch {
+		case m.jobs.confirm != nil:
+			if m.jobs.confirm.once() {
+				return hintFit(width, "y", "run and consume", "k", "test run", "esc", "cancel")
+			}
+			return hintFit(width, "y", "run", "esc", "cancel")
+		case m.jobs.runs != nil:
+			tabHints = []string{"↵", "thread", "R", "run now", "esc", "back"}
+		}
 	case tabLogs:
 		tabHints = []string{"↵", "open", "l", "level", "/", "filter", "esc", "clear", "[ ]", "day", "G", "follow"}
 		if m.logs.open {
@@ -396,6 +410,8 @@ func (m *Model) helpLines() []string {
 		"  " + bold.Render("Tabs"),
 		key("Agents  ↵", "open the selected run's transcript"),
 		key("Threads  ↵  t", "open transcript · all threads or workers only"),
+		key("Jobs  ↵ R t", "run history · run now (asks first) · last run's thread"),
+		key("Job runs  ↵ R esc", "open the run's thread · run now · back to the jobs"),
 		key("Usage  Q  [ ]", "fetch quotas now · token window 1/7/30/90/365 days"),
 		key("Usage  m  p", "daily chart: tokens, tokens without cache reads, or requests · split by provider"),
 		key("Logs  ↵ l / esc [ ] G", "open entry · level · filter text · clear · older/newer day · follow"),
@@ -445,7 +461,7 @@ func (m *Model) helpLines() []string {
 		"    "+dim.Render("Config parts of a root whose config does not load within 2s show as unavailable, with the reason."),
 		"    "+dim.Render("Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;"),
 		"    "+dim.Render("Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:"),
-		"    "+dim.Render("Config edits (`zdx config set-setting`)."),
+		"    "+dim.Render("Config edits (`zdx config set-setting`) and Jobs R (`zdx jobs run`, detached)."),
 		"    "+dim.Render("Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),"),
 		"    "+dim.Render("full thread browse and filters."),
 	)

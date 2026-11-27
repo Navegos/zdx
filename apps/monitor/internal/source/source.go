@@ -7,8 +7,8 @@
 // without the service. Service state and scheduler jobs come from their
 // read-only CLI JSON (`zdx service status --json`, `zdx jobs list --scheduler
 // --json`). Logs are read from the rolling log files. Besides Config tab
-// edits (`zdx config set-setting|reset-setting`), nothing here writes,
-// starts, or stops anything.
+// edits (`zdx config set-setting|reset-setting`), the one action is a job
+// run the user confirmed (StartJobRun, `zdx jobs run`).
 package source
 
 import (

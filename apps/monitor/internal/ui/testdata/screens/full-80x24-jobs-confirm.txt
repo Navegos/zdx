@@ -1,0 +1,24 @@
+ 1 Agents 6  2 Threads  3 Svcs  4 Jobs 2!  5 Usage  6 Logs  7 Procs  8 Config
+
+ Jobs  resolved as the running scheduler does · root /Users/example/Documents
+  NAME                        STATUS     SCHEDULE     NEXT    LAST RUN
+▌ daily-report                scheduled  0 8 * * 1-5  in 17h  ✓ 6h ago
+  english-coach               running    30 19 * * *  in 5h   ✗ failed 19h ago
+  disk-space-housekeeping-w…  pending    once         in 1d   never
+  broken                      invalid    —            —       never
+
+── Run daily-report now? ───────────────────────────────────────────────────────
+  Command    zdx --root /Users/example/Documents jobs run daily-report
+  Runs in    /Users/example/Documents (the scheduler's root)
+  Agent      gemini:gemini-3.8-flash@low in /Users/example/Documents
+  Effect     starts the job's agent now; it may post to chats
+             a manual run: the schedule does not change
+  Output     a temp log file; the run goes on if you quit
+  y run now · esc cancel
+
+
+
+
+
+
+ y run  esc cancel                        updated 0s ago · ● connected · ? help

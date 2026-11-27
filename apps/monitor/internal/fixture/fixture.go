@@ -479,7 +479,7 @@ func (b *Backend) Jobs(ctx context.Context) (data.SchedulerJobs, error) {
 		return data.ResolvedModel{Spec: spec, Origin: origin, Thinking: "high", ThinkingOrigin: origin}
 	}
 	return data.SchedulerJobs{
-		Scheduler: data.SchedulerContextState{Status: "available", Context: &data.SchedulerContext{Source: "running", Root: "/Users/example/Documents", PID: ptr(uint32(47001))}},
+		Scheduler: data.SchedulerContextState{Status: "available", Context: &data.SchedulerContext{Source: "running", Root: "/Users/example/Documents", ConfigDir: "/Users/example/Documents", PID: ptr(uint32(47001))}},
 		Jobs: []data.JobOverview{
 			{Name: "daily-report", Path: "/Users/example/.zdx/jobs/daily-report.md", Schedule: &data.JobSchedule{Kind: "recurring", Cron: ptr("0 8 * * 1-5")}, GraceSecs: ptr(uint32(600)), Status: "scheduled",
 				NextRunAt: ptr(b.at(17*time.Hour + 30*time.Minute)), LastRun: &data.LastRun{Outcome: "succeeded", Trigger: "schedule", FinishedAt: b.at(-6*time.Hour - 28*time.Minute), ThreadID: ptr("job-daily-report-20261114")},
@@ -491,6 +491,44 @@ func (b *Backend) Jobs(ctx context.Context) (data.SchedulerJobs, error) {
 				NextRunAt: ptr(b.at(26 * time.Hour)), Settings: &data.JobRunSettings{Root: data.ResolvedRoot{Path: "/Users/example/Documents/projects/a-project-with-a-long-directory-name", Origin: "job"}, Model: model("openai:gpt-5.6-terra@low", "subagent")}},
 			{Name: "broken", Path: "/Users/example/.zdx/jobs/broken.md", Status: "invalid", Error: ptr("Invalid schedule 'bogus': expected 5 cron fields (minute hour day month weekday)")},
 		}}, nil
+}
+
+// JobHistory is `zdx jobs history NAME --json`: a missed run, a run that
+// posted to a chat, and a failed run with a retry.
+func (b *Backend) JobHistory(ctx context.Context, name string, limit int) ([]data.JobRun, error) {
+	if err := b.gate(ctx, "job-history", false); err != nil {
+		return nil, err
+	}
+	if b.Scenario == Empty {
+		return []data.JobRun{}, nil
+	}
+	day := func(n int) time.Duration { return time.Duration(n) * 24 * time.Hour }
+	runs := []data.JobRun{
+		{RunID: ptr("run-3"), Trigger: "scheduler", Outcome: "missed", ScheduledFor: ptr(b.at(-6*time.Hour - 30*time.Minute)),
+			StartedAt: b.at(-5 * time.Hour), FinishedAt: b.at(-5 * time.Hour), Posts: []data.JobPost{},
+			Error: ptr("1 occurrence(s) did not start within grace; latest scheduled for " + b.at(-6*time.Hour-30*time.Minute))},
+		{RunID: ptr("run-2"), Trigger: "scheduler", Outcome: "succeeded", Attempts: 1, ScheduledFor: ptr(b.at(-day(1) - 6*time.Hour - 30*time.Minute)),
+			StartedAt: b.at(-day(1) - 6*time.Hour - 30*time.Minute), FinishedAt: b.at(-day(1) - 6*time.Hour - 28*time.Minute),
+			ThreadID: ptr("job-" + name + "-20261113-080000"),
+			Posts: []data.JobPost{{TS: b.at(-day(1) - 6*time.Hour - 29*time.Minute), TargetThreadID: "telegram--1001234567890-topic-7", ChatID: -1001234567890,
+				TopicID: ptr(int64(7)), MessageID: 8, URL: ptr("https://t.me/c/1234567890/7/8"), UserMessagesAfter: ptr(3)}}},
+		{RunID: ptr("run-1"), Trigger: "manual", Outcome: "failed", Attempts: 2,
+			StartedAt: b.at(-day(2) - 3*time.Hour), FinishedAt: b.at(-day(2) - 2*time.Hour - 55*time.Minute),
+			ThreadID: ptr("job-" + name + "-20261112-113000"), Posts: []data.JobPost{},
+			Error: ptr("provider error: 529 overloaded after 5 retries")},
+	}
+	return runs[:min(limit, len(runs))], nil
+}
+
+// StartJobRun pretends to start `zdx jobs run`: it runs nothing and ends
+// with exit 0 after two seconds.
+func (b *Backend) StartJobRun(req source.JobRunRequest) (source.JobLaunch, error) {
+	done := make(chan source.JobExit, 1)
+	go func() {
+		time.Sleep(2 * time.Second)
+		done <- source.JobExit{Code: 0}
+	}()
+	return source.JobLaunch{PID: 47100, Log: "/tmp/zdx-monitor-job-" + req.Name + "-preview.log", Done: done}, nil
 }
 
 // LogLines are the Full scenario's log tail.

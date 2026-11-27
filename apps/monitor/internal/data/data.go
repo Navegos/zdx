@@ -114,6 +114,35 @@ type LastRun struct {
 	ThreadID     *string `json:"thread_id"`
 }
 
+// JobRun is one run (all its attempts) of a job: one entry of `zdx jobs
+// history NAME --json` (jobs::history::RecentRun), newest first.
+type JobRun struct {
+	RunID        *string   `json:"run_id"`
+	Trigger      string    `json:"trigger"`
+	Outcome      string    `json:"outcome"`
+	Attempts     uint32    `json:"attempts"`
+	ScheduledFor *string   `json:"scheduled_for"`
+	StartedAt    string    `json:"started_at"`
+	FinishedAt   string    `json:"finished_at"`
+	Error        *string   `json:"error"`
+	ThreadID     *string   `json:"thread_id"`
+	Posts        []JobPost `json:"posts"`
+}
+
+// JobPost is one message or file a run posted to a chat.
+type JobPost struct {
+	TS             string  `json:"ts"`
+	TargetThreadID string  `json:"target_thread_id"`
+	ChatID         int64   `json:"chat_id"`
+	TopicID        *int64  `json:"topic_id"`
+	MessageID      int64   `json:"message_id"`
+	URL            *string `json:"url"`
+	// FileName names a sent document; nil for a text message.
+	FileName *string `json:"file_name"`
+	// UserMessagesAfter is nil when the conversation thread was not read.
+	UserMessagesAfter *int `json:"user_messages_after"`
+}
+
 // Subscription is one account's quota row, as quota.Subscriptions builds it
 // from a quota.Fetch snapshot (the row contract the shared quota package
 // records).

@@ -114,6 +114,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case configChangeMsg:
 		return m, m.applyConfigChange(msg)
+	case jobHistoryMsg:
+		m.applyJobHistory(msg)
+		return m, nil
+	case jobStartedMsg:
+		return m, m.applyJobStarted(msg)
+	case jobExitMsg:
+		return m, m.applyJobExit(msg)
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
 	case tea.MouseWheelMsg:
@@ -199,6 +206,7 @@ func (m *Model) applyResult(r resultMsg) tea.Cmd {
 	case data.SchedulerJobs:
 		transcript.CleanAll(&v)
 		m.jobs.set(v)
+		return m.jobsChanged()
 	case source.LogTail:
 		transcript.CleanAll(&v.Files)
 		transcript.CleanAll(&v.Lines)
@@ -262,6 +270,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 	if m.tab == tabConfig && m.config.edit != nil && !m.help {
 		return m.configEditKey(msg)
 	}
+	if m.tab == tabJobs && m.jobs.confirm != nil && !m.help && m.transcript == nil {
+		return m.jobConfirmKey(msg)
+	}
 	// Vim `gg`: the first g waits, a second goes to the top.
 	if key == "g" {
 		if m.gPending {
@@ -304,6 +315,9 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) tea.Cmd {
 			m.fetch[k].force = true
 		}
 		m.fetch[keyStatus].force = true
+		if m.tab == tabJobs && m.jobs.runs != nil {
+			return tea.Batch(m.refresh(m.now()), m.loadJobRuns())
+		}
 		return m.refresh(m.now())
 	}
 	if len(key) == 1 && key[0] >= '1' && key[0] < '1'+byte(tabCount) {
@@ -370,8 +384,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 			m.svcList.remember(serviceIDs(m.services.Services))
 		}
 	case tabJobs:
-		m.jobs.list.key(key, m.jobs.count(), m.jobs.list.pageSize())
-		m.jobs.list.remember(m.jobs.ids())
+		return m.jobsKey(key)
 	case tabUsage:
 		switch key {
 		case "]", "[":

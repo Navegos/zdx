@@ -12,6 +12,8 @@
   Tabs
     Agents  ↵               open the selected run's transcript
     Threads  ↵  t           open transcript · all threads or workers only
+    Jobs  ↵ R t             run history · run now (asks first) · last run's thread
+    Job runs  ↵ R esc       open the run's thread · run now · back to the jobs
     Usage  Q  [ ]           fetch quotas now · token window 1/7/30/90/365 days
     Usage  m  p             daily chart: tokens, tokens without cache reads, or requests · split by provider
     Logs  ↵ l / esc [ ] G   open entry · level · filter text · clear · older/newer day · follow
@@ -44,7 +46,5 @@
     Config parts of a root whose config does not load within 2s show as unavailable, with the reason.
     Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;
     Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:
-    Config edits (`zdx config set-setting`).
-    Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),
-    full thread browse and filters.
+    Config edits (`zdx config set-setting`) and Jobs R (`zdx jobs run`, detached).
  esc close  j/k scroll                                                                                                                                                                      ● connected
