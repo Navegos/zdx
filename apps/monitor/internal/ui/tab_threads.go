@@ -4,8 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
 	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 )
@@ -77,8 +75,10 @@ func workersText(th data.ThreadListItem) cell {
 
 // syncThreadContext points the context reading at the selected thread.
 // again reads it again for the same thread (the list refreshed, so the
-// thread may have run since).
-func (m *Model) syncThreadContext(again bool) tea.Cmd {
+// thread may have run since). It only marks the fetch due: the caller's
+// refresh starts it. Starting fetches here would hand back a command the
+// caller could drop, which leaves a fetch in flight that never finishes.
+func (m *Model) syncThreadContext(again bool) {
 	t := &m.threads
 	id := ""
 	if th := t.selectedThread(); th != nil {
@@ -91,10 +91,7 @@ func (m *Model) syncThreadContext(again bool) tea.Cmd {
 		m.invalidate(keyContext)
 	case again:
 		m.fetch[keyContext].force = true
-	default:
-		return nil
 	}
-	return m.refresh(m.now())
 }
 
 func (m *Model) renderThreads(width, h int) []string {
