@@ -35,14 +35,6 @@ pub use zdx_types::TextVerbosity;
 /// Higher levels use more tokens but provide deeper reasoning.
 pub use zdx_types::ThinkingLevel;
 
-fn default_skill_repositories() -> Vec<String> {
-    vec![
-        "openai/skills/skills/.curated".to_string(),
-        "openai/skills/skills/.system".to_string(),
-        "anthropics/skills/skills".to_string(),
-    ]
-}
-
 fn default_subagents_enabled() -> bool {
     true
 }
@@ -69,11 +61,6 @@ pub struct SkillsConfig {
     #[serde(default = "default_skills_enabled")]
     pub enabled: bool,
     pub sources: SkillSourceToggles,
-    #[serde(
-        default = "default_skill_repositories",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub skill_repositories: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignored_skills: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -93,7 +80,6 @@ impl Default for SkillsConfig {
                 agents_user: true,
                 agents_project: true,
             },
-            skill_repositories: default_skill_repositories(),
             ignored_skills: Vec::new(),
             include_skills: Vec::new(),
         }
@@ -657,23 +643,6 @@ pub struct SpeechConfig {
     pub format: Option<String>,
 }
 
-/// Turn-completion notification configuration for the interactive TUI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct NotificationsConfig {
-    /// Emit OSC escape sequences for turn state: an OSC 9 desktop notification
-    /// when a turn finishes, plus a window/tab title showing the thread title
-    /// with an animated spinner while a turn runs. `Ghostty`, `kitty`, and
-    /// `WezTerm` surface these; other terminals ignore them.
-    pub osc: bool,
-}
-
-impl Default for NotificationsConfig {
-    fn default() -> Self {
-        Self { osc: true }
-    }
-}
-
 /// Where the engine service runs worker turns. Read once when the
 /// service starts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1071,10 +1040,6 @@ pub struct Config {
     /// Shared text-to-speech configuration for the `zdx speak` CLI and bot audio replies.
     #[serde(default)]
     pub speech: SpeechConfig,
-
-    /// Turn-completion notification configuration for the interactive TUI.
-    #[serde(default)]
-    pub notifications: NotificationsConfig,
 
     /// Orchestrator worker runner configuration.
     #[serde(default)]
@@ -2218,7 +2183,6 @@ impl Default for Config {
             memory: MemoryConfig::default(),
             transcription: TranscriptionConfig::default(),
             speech: SpeechConfig::default(),
-            notifications: NotificationsConfig::default(),
             workers: WorkersConfig::default(),
             telegram: TelegramConfig::default(),
         }
@@ -3700,6 +3664,25 @@ language = "pt"
             config.memory.effective_index_file(),
             home.join("memory-root").join("Notes").join("MEMORY.md")
         );
+    }
+
+    #[test]
+    fn test_retired_skill_and_notification_keys_are_ignored() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+
+        fs::write(
+            &config_path,
+            "model = \"claude-3-opus\"\n\n[skills]\nskill_repositories = [\"example/skills\"]\nignored_skills = [\"noisy\"]\n\n[skills.sources]\nzdx_user = true\ncodex_user = false\n\n[notifications]\nosc = false\n",
+        )
+        .unwrap();
+
+        let config = Config::load_from(&config_path).unwrap();
+
+        assert_eq!(config.model, "claude-3-opus");
+        assert_eq!(config.skills.ignored_skills, vec!["noisy"]);
+        assert!(!config.skills.sources.codex_user);
+        assert!(config.skills.sources.zdx_user);
     }
 
     #[test]

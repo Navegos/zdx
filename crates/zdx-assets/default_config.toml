@@ -117,7 +117,6 @@ enabled = true
 # Skill discovery configuration
 # Enable/disable skill sources (all enabled by default)
 [skills]
-skill_repositories = ["openai/skills/skills/.curated", "openai/skills/skills/.system", "anthropics/skills/skills"]
 enabled = true
 [skills.sources]
 zdx_user = true
@@ -305,9 +304,6 @@ enabled = true
 # api_key = "..."  # Overrides MISTRAL_API_KEY env var
 # base_url = "https://api.mistral.ai/v1"
 models = ["voxtral-mini-latest"]
-
-[notifications]
-osc = true
 
 # Where the engine service runs worker turns (read when it starts).
 # "local": a child `zdx exec` in the worker's root (default).
