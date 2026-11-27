@@ -97,10 +97,14 @@ func selectRow(t *testing.T, m *Model, id string) {
 func TestConfigShowsEveryModeAndTheWriteTarget(t *testing.T) {
 	m, _ := configModel(t)
 	got := plain(m)
-	for _, want := range []string{"Scope 2 of 2", "writes /r/.zdx/config.toml", "fast", "deep", "p:a@max", "quick · or p:b"} {
+	for _, want := range []string{"2/2", "writes .zdx/config.toml", "├ fast", "└ deep", "█ max"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("missing %q:\n%s", want, got)
 		}
+	}
+	selectRow(t, m, "model_modes#fast")
+	if got := plain(m); !strings.Contains(got, "quick  ·  or p:b") || !strings.Contains(got, "pick the model for mode fast") {
+		t.Fatalf("mode row detail:\n%s", got)
 	}
 	press(m, key("["))
 	if got := plain(m); !strings.Contains(got, "every workspace inherits it") || !strings.Contains(got, "writes /h/config.toml") {
@@ -123,7 +127,7 @@ func TestConfigEditPicksAModelThenWritesAfterTheCheck(t *testing.T) {
 	}
 	press(m, special(tea.KeyDown)) // off, high
 	press(m, special(tea.KeyEnter))
-	if got := plain(m); !strings.Contains(got, "Applies to") || !strings.Contains(got, "enter write") {
+	if got := plain(m); !strings.Contains(got, "reach  ✓ proj") || !strings.Contains(got, "+ p:a@high") || !strings.Contains(got, "↵ write") {
 		t.Fatalf("confirm:\n%s", got)
 	}
 	if len(f.written()) != 0 {
@@ -134,7 +138,7 @@ func TestConfigEditPicksAModelThenWritesAfterTheCheck(t *testing.T) {
 	if len(w) != 1 || w[0].Key != "model" || *w[0].Value != "p:a@high" || w[0].Workspace != "/r" {
 		t.Fatalf("writes %+v", w)
 	}
-	if m.config.edit != nil || !strings.Contains(plain(m), "wrote model in /r/.zdx/config.toml") {
+	if m.config.edit != nil || !strings.Contains(plain(m), "✓ wrote model in .zdx/config.toml") {
 		t.Fatalf("after the write:\n%s", plain(m))
 	}
 }
@@ -188,7 +192,7 @@ func TestConfigScopePickerFiltersByTyping(t *testing.T) {
 		t.Fatalf("starts on %q", m.config.scope().name)
 	}
 	press(m, key("/"))
-	if got := plain(m); !strings.Contains(got, "type to filter") || !strings.Contains(got, "global") || !strings.Contains(got, "proj") {
+	if got := plain(m); !strings.Contains(got, "name, path, or file") || !strings.Contains(got, "global") || !strings.Contains(got, "proj") {
 		t.Fatalf("picker:\n%s", got)
 	}
 	for _, r := range "glob" {
@@ -285,7 +289,7 @@ func TestConfigEditEscStopsAStalledRead(t *testing.T) {
 			selectRow(t, m, row)
 			_, cmd := m.Update(special(tea.KeyEnter))
 			ctx, done := startAsync(t, f, cmd)
-			if got := plain(m); !strings.Contains(got, "loading models…") && !strings.Contains(got, "checking…") {
+			if got := plain(m); !strings.Contains(got, "loading models…") && !strings.Contains(got, "checking with a dry run…") {
 				t.Fatalf("expected a pending read:\n%s", got)
 			}
 			m.Update(special(tea.KeyEscape))
@@ -303,7 +307,7 @@ func TestConfigEditEscStopsAStalledRead(t *testing.T) {
 			if m.config.edit != nil || len(base.written()) != 0 {
 				t.Fatalf("edit %+v, writes %+v", m.config.edit, base.written())
 			}
-			if got := plain(m); !strings.Contains(got, "writes /r/.zdx/config.toml") {
+			if got := plain(m); !strings.Contains(got, "writes .zdx/config.toml") {
 				t.Fatalf("the Config tab must stay usable:\n%s", got)
 			}
 		})

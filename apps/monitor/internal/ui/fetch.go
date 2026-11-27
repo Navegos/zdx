@@ -309,7 +309,7 @@ func tabKeys(t tab) []fetchKey {
 	case tabBackground:
 		return []fetchKey{keySnapshot}
 	case tabConfig:
-		return []fetchKey{keySnapshot, keyWorkspaces}
+		return []fetchKey{keyWorkspaces}
 	}
 	return nil
 }

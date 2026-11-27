@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // scopePicker is the Config tab's scope list with a typed filter (`/`):
@@ -67,31 +69,51 @@ func (t *configTab) scopeKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) renderScopePicker(width, h int) []string {
+// scopeBox is the scope finder: each scope with its path, whether it is
+// shown, current, or broken, and how many settings its own file sets.
+func (m *Model) scopeBox(width int) []string {
 	t := &m.config
-	out := []string{"", "  " + accent.Render("/"+t.pick.filter+"▏") + dim.Render("  type to filter · ↑↓ select · enter switch · esc cancel")}
+	bw := min(width-6, 78)
+	iw := bw - 4
+	lines := []string{
+		dim.Render("find  ") + accent.Render("/"+t.pick.filter+"▏") + dim.Render("   name, path, or file"),
+		ruleStyle.Render(strings.Repeat("─", iw)),
+	}
 	matches := t.scopeMatches()
 	if len(matches) == 0 {
-		return append(out, "  "+dim.Render("no scope matches"))
-	}
-	tb := table{cols: []col{
-		{title: "SCOPE", max: 24},
-		{title: "PATH", flex: true, min: 12, cutLeft: true},
-		{title: "", max: 10},
-	}}
-	for _, i := range matches {
-		s := t.scopes[i]
-		name, path, mark := cs(s.name, bold), cs(tildePath(s.root), dim), c("")
-		if s.global {
-			name, path = cs("global", globalStyle), cs(tildePath(s.file), dim)
+		lines = append(lines, dim.Render("no scope matches"))
+	} else {
+		lefts, rights := make([]string, len(matches)), make([]string, len(matches))
+		pathW := max(iw-14-18, 8)
+		for n, i := range matches {
+			s := &t.scopes[i]
+			name, path := bold.Render(s.name), tildePath(s.root)
+			if s.global {
+				name, path = globalStyle.Render("global"), tildePath(s.file)
+			}
+			if ansi.StringWidth(path) > pathW {
+				path = ansi.TruncateLeft(path, ansi.StringWidth(path)-pathW+1, "…")
+			}
+			lefts[n] = pad(fit(name, 13), 14) + dim.Render(path)
+			mark := ""
+			switch {
+			case i == t.index:
+				mark = accent.Render("shown")
+			case s.current:
+				mark = ok.Render("current")
+			case s.err != nil:
+				mark = bad.Render("error")
+			}
+			set := ""
+			if s.err != nil {
+				set = bad.Render("!")
+			} else if c, known := s.setHereCount(); known {
+				set = dim.Render(fmt.Sprintf("%d set", c))
+			}
+			rights[n] = pad(mark, 8) + strings.Repeat(" ", max(6-ansi.StringWidth(set), 0)) + set
 		}
-		switch {
-		case i == t.index:
-			mark = cs("shown", accent)
-		case s.current:
-			mark = cs("current", ok)
-		}
-		tb.rows = append(tb.rows, []cell{name, path, mark})
+		lines = append(lines, listLines(lefts, rights, &t.pick.list, 8, iw)...)
 	}
-	return append(out, tb.render(width, h-len(out), &t.pick.list)...)
+	lines = append(lines, "", keyStyle.Render("↑↓")+dim.Render(" move  ")+keyStyle.Render("↵")+dim.Render(" switch  ")+keyStyle.Render("esc")+dim.Render(" cancel"))
+	return box(bold.Render("Scopes"), lines, bw)
 }

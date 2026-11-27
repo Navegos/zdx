@@ -238,6 +238,9 @@ pub struct Setting {
     /// workspace layer resolves to.
     pub inherited_value: Option<String>,
     pub inherited_source: Source,
+    /// Whether the scope's own file sets the value
+    /// ([`Setting::set_in_own_file`]): what a reset there removes.
+    pub set_here: bool,
     /// For the `model_modes` setting: the effective modes, one entry each.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub modes: Option<Vec<ModeView>>,
@@ -362,7 +365,7 @@ pub fn own_override_count(scope: Scope<'_>) -> Result<usize> {
     }
     Ok(load_settings(scope)?
         .iter()
-        .filter(|setting| setting.set_in_own_file(scope))
+        .filter(|setting| setting.set_here)
         .count())
 }
 
@@ -413,18 +416,21 @@ pub fn settings_from_layers(
                 .map(ModeView::from_mode)
                 .collect::<Vec<_>>()
         });
-        settings.push(Setting {
+        let mut setting = Setting {
             value,
             resolves_to,
             modes,
             source: Source::classify(effective.sources.source(&key), global, own),
             inherited_value: base.value(&key),
             inherited_source: Source::classify(base.sources.source(&key), global, own),
+            set_here: false,
             key,
             group,
             label,
             kind,
-        });
+        };
+        setting.set_here = setting.set_in_own_file(scope);
+        settings.push(setting);
     }
     Ok(settings)
 }
@@ -1016,7 +1022,8 @@ mod tests {
 
         let model = setting(&settings, "model");
         assert_eq!(model.value.as_deref(), Some("app:model@medium"));
-        assert!(model.overridden_here());
+        assert!(model.overridden_here() && model.set_here);
+        assert!(!setting(&settings, "title_model").set_here);
         assert_eq!(model.source.label, "app");
         assert_eq!(model.inherited_value.as_deref(), Some("parent:model@high"));
         assert_eq!(model.inherited_source.layer, Layer::Ancestor);
@@ -1218,10 +1225,11 @@ mod tests {
             settings_from_layers(Scope::Global, std::slice::from_ref(&global), &global).unwrap();
         let model = setting(&settings, "model");
         assert_eq!(model.value.as_deref(), Some("global:model@low"));
-        assert!(model.set_in_own_file(Scope::Global));
+        assert!(model.set_in_own_file(Scope::Global) && model.set_here);
         assert_eq!(model.inherited_value, Some(Config::default().model));
         assert_eq!(model.inherited_source.layer, Layer::Default);
         assert!(!setting(&settings, "tldr_model").set_in_own_file(Scope::Global));
+        assert!(!setting(&settings, "tldr_model").set_here);
     }
 
     /// A workspace whose `.zdx` is `$ZDX_HOME` (the home directory in a
@@ -1245,7 +1253,7 @@ mod tests {
 
         let settings = load_settings(scope).unwrap();
         let model = setting(&settings, "model");
-        assert!(model.set_in_own_file(scope));
+        assert!(model.set_in_own_file(scope) && model.set_here);
         assert_eq!(model.inherited_source.layer, Layer::Default);
         assert_eq!(own_override_count(scope).unwrap(), 1);
 

@@ -424,6 +424,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 			m.background.remember(backgroundIDs(m.snapshot.BackgroundProcesses))
 		}
 	case tabConfig:
+		m.config.clearFeedback()
 		switch key {
 		case "]", "[":
 			m.config.cycle(key == "]")

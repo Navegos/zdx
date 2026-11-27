@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
 	"github.com/tallesborges/zdx/apps/monitor/internal/source"
@@ -37,6 +38,10 @@ type configEdit struct {
 	scope configScope
 	key   string
 	label string
+	// row is the edited row's id, setting the setting as the tab showed it.
+	row     string
+	setting data.Setting
+	reset   bool
 	// mode is the index of the mode whose primary is edited, or -1.
 	mode  int
 	modes []data.ModeView
@@ -122,8 +127,12 @@ func (m *Model) startConfigEdit(reset bool) tea.Cmd {
 		return nil
 	}
 	st := r.setting
+	if here, known := setHere(st); reset && known && !here {
+		t.notice, t.noticeBad = "nothing to reset: this file does not set "+st.Label, true
+		return nil
+	}
 	m.configGen++
-	e := &configEdit{gen: m.configGen, scope: *s, key: st.Key, label: st.Label, mode: r.mode, modes: st.Modes}
+	e := &configEdit{gen: m.configGen, scope: *s, key: st.Key, label: st.Label, row: r.id, setting: *st, reset: reset, mode: r.mode, modes: st.Modes}
 	t.edit = e
 	if reset {
 		e.shown = "reset (remove it from this file)"
@@ -232,12 +241,19 @@ func (m *Model) applyConfigChange(msg configChangeMsg) tea.Cmd {
 	}
 	t.edit = nil
 	verb := "wrote"
-	if !msg.outcome.Changed {
+	switch {
+	case !msg.outcome.Changed:
 		verb = "no change to"
+	case e.reset:
+		verb = "reset"
 	}
-	t.notice, t.noticeBad = fmt.Sprintf("%s %s in %s", verb, e.key, tildePath(msg.outcome.File)), false
+	file := e.scope
+	file.file = msg.outcome.File
+	t.notice, t.noticeBad = fmt.Sprintf("%s %s in %s", verb, e.key, file.relFile()), false
+	if msg.outcome.Changed {
+		t.saved = e.row
+	}
 	m.invalidate(keyWorkspaces)
-	m.fetch[keySnapshot].force = true
 	return m.refresh(m.now())
 }
 
@@ -270,9 +286,9 @@ func (e *configEdit) entries() []pickEntry {
 		if !match(md.ID) {
 			continue
 		}
-		detail := "no thinking levels"
+		detail := "no levels"
 		if len(md.Specs) > 0 {
-			detail = count(len(md.Specs), "level", "levels")
+			detail = count(len(md.Specs), "level", "levels") + " ›"
 		}
 		out = append(out, pickEntry{label: md.ID, detail: detail, value: md.ID, model: md})
 	}
@@ -378,61 +394,244 @@ func (m *Model) configEditKey(msg tea.KeyPressMsg) tea.Cmd {
 	return nil
 }
 
-func (m *Model) renderConfigEdit(width, h int) []string {
+// editBox is the open edit: the value picker, the thinking level, a typed
+// model id, or the dry run's before, after, and reach, then the write.
+func (m *Model) editBox(width int) []string {
 	e := m.config.edit
-	out := []string{"", rule("Edit "+e.label, width)}
+	bw := min(width-6, 80)
+	iw := bw - 4
+	narrow := width < narrowConfig
+	st := &e.setting
+	row := &configRow{id: e.row, setting: st, mode: e.mode}
+	title := bold.Render("Edit ")
+	if e.reset {
+		title = bold.Render("Reset ")
+	}
+	if e.mode >= 0 {
+		title += bold.Render("mode ") + modeStyle.Bold(true).Render(e.modes[e.mode].Name)
+	} else {
+		title += bold.Render(st.Label)
+	}
+	scope := accent.Render(e.scope.name)
+	if e.scope.global {
+		scope = globalStyle.Render("global")
+	}
+	title += dim.Render("  in ") + scope
+	current := stringValue(st.Value)
+	if e.mode >= 0 {
+		current = e.modes[e.mode].Primary
+	}
+	nowMark := ok.Render("● now")
+	var lines []string
 	switch e.stage {
 	case stagePick, stageLevel:
-		title := "Pick a model or a mode (type to filter)"
-		if e.mode >= 0 {
-			title = "Pick the mode's model (type to filter)"
-		}
+		lines = append(lines, dim.Render("now   ")+fullValue(row))
 		if e.stage == stageLevel {
-			title = "Thinking level for " + e.levelsOf.ID
+			lines = append(lines, dim.Render("model ")+specValue(e.levelsOf.ID)+dim.Render("  ·  thinking level"))
 		} else {
-			title += "  " + accent.Render("/"+e.filter+"▏")
+			hint := "   model or mode"
+			if e.mode >= 0 {
+				hint = "   model"
+			}
+			if narrow {
+				hint = ""
+			}
+			lines = append(lines, dim.Render("find  ")+accent.Render("/"+e.filter+"▏")+dim.Render(hint))
 		}
-		out = append(out, "  "+dim.Render(title))
+		lines = append(lines, ruleStyle.Render(strings.Repeat("─", iw)))
 		switch {
 		case e.loadErr != nil:
-			return append(out, "  "+bad.Render(oneLine(e.loadErr.Error())))
+			lines = append(lines, bad.Render(oneLine(e.loadErr.Error())))
 		case e.picker == nil:
-			return append(out, "  "+dim.Render("loading models…"))
+			lines = append(lines, dim.Render("loading models…"))
+		default:
+			lines = append(lines, m.pickLines(iw, current, nowMark, narrow)...)
 		}
-		tb := table{cols: []col{{title: "VALUE", flex: true, min: 12}, {title: "", max: 24}}}
-		for _, en := range e.entries() {
-			tb.rows = append(tb.rows, []cell{c(specValue(en.label)), cs(en.detail, dim)})
+		choose, back := " choose", " cancel"
+		if e.stage == stageLevel {
+			choose, back = " check", " back"
 		}
-		if len(tb.rows) == 0 {
-			return append(out, "  "+dim.Render("nothing matches"))
-		}
-		return append(out, tb.render(width, h-len(out), &e.list)...)
+		lines = append(lines, "", keyStyle.Render("↑↓")+dim.Render(" move  ")+keyStyle.Render("↵")+dim.Render(choose)+keyStyle.Render("  esc")+dim.Render(back))
 	case stageText:
-		return append(out, "  "+dim.Render("Model id (enter check · esc cancel)"), "  "+accent.Render(e.text+"▏"))
+		lines = append(lines, dim.Render("now       ")+fullValue(row), "",
+			dim.Render("model id  ")+accent.Render(e.text+"▏"), "",
+			keyStyle.Render("↵")+dim.Render(" check  ")+keyStyle.Render("esc")+dim.Render(" cancel"))
+	default:
+		lines = append(lines, m.confirmLines(iw, row, narrow)...)
 	}
-	out = append(out, kv("Change", specValue(e.shown)), kv("File", tildePath(e.scope.file)))
+	return box(title, lines, bw)
+}
+
+// pickLines are the picker entries: each mode with what it runs in this
+// scope, each model with its levels, and ● on the current value.
+func (m *Model) pickLines(iw int, current, nowMark string, narrow bool) []string {
+	e := m.config.edit
+	entries := e.entries()
+	if len(entries) == 0 {
+		return []string{dim.Render("nothing matches")}
+	}
+	modeW, modelW := 0, 0
+	for _, en := range entries {
+		if strings.HasPrefix(en.value, "mode:") && en.model == nil {
+			modeW = max(modeW, ansi.StringWidth(en.label)+2)
+		} else {
+			modelW = max(modelW, ansi.StringWidth(en.label)+2)
+		}
+	}
+	modelW = min(modelW, max(iw-24, 12))
+	lefts, rights := make([]string, len(entries)), make([]string, len(entries))
+	for i, en := range entries {
+		isNow := current != "" && current == en.value
+		switch {
+		case e.stage == stageLevel:
+			lefts[i] = pad(thinkCell(en.label), 10) + dim.Render(en.detail)
+		case en.model == nil && strings.HasPrefix(en.value, "mode:"):
+			target := dim.Render("mode")
+			if md := e.scopeMode(strings.TrimPrefix(en.value, "mode:")); md != nil {
+				_, level := splitLevel(md.Primary)
+				if level == "" {
+					level = md.Thinking
+				}
+				target = dim.Render("→ ") + bareSpec(md.Primary, narrow) + "  " + thinkCell(level)
+			}
+			lefts[i] = pad(specValue(en.label), modeW) + target
+		default:
+			isNow = current != "" && (current == en.value || strings.HasPrefix(current, en.value+"@"))
+			lefts[i] = pad(fit(specValue(en.label), modelW), modelW) + dim.Render(en.detail)
+		}
+		if isNow {
+			rights[i] = nowMark
+		}
+	}
+	return listLines(lefts, rights, &e.list, 9, iw)
+}
+
+// scopeMode is the scope's mode called name, as its `model_modes` shows.
+func (e *configEdit) scopeMode(name string) *data.ModeView {
+	for i := range e.scope.settings {
+		st := &e.scope.settings[i]
+		if st.Kind != "modes" {
+			continue
+		}
+		for j := range st.Modes {
+			if st.Modes[j].Name == name {
+				return &st.Modes[j]
+			}
+		}
+	}
+	return nil
+}
+
+// confirmLines are the dry run: the file, the value before and after, which
+// workspaces read the file's value, and what ↵ writes.
+func (m *Model) confirmLines(iw int, row *configRow, narrow bool) []string {
+	e := m.config.edit
+	st := row.setting
+	key := st.Key
+	if e.mode >= 0 {
+		key = "model_modes · " + e.modes[e.mode].Name + " primary"
+	}
+	file := dim.Render(e.scope.relFile())
+	if !e.scope.hasFile {
+		file += warn.Render(" new file")
+	}
+	lines := []string{leftRight(muted.Render(key), file, iw), ""}
+
+	before := fullValue(row)
+	if isNull(st.Value) && e.mode < 0 {
+		before = dim.Render("unset")
+	}
+	src := st.Source.Label
+	switch here, known := setHere(st); {
+	case known && here:
+		lines = append(lines, bad.Bold(true).Render("- ")+before)
+	case known:
+		if e.mode < 0 && !isNull(st.Value) {
+			before = settingValue(st)
+		}
+		lines = append(lines, ruleStyle.Render("- ")+dim.Render("not set here · uses ")+before+dim.Render(" from "+src))
+	default:
+		lines = append(lines, ruleStyle.Render("- ")+before+dim.Render(" from "+src))
+	}
+	il, _ := inheritedLabel(st)
+	switch {
+	case e.reset && (e.mode >= 0 || st.Kind == "modes"):
+		lines = append(lines, ok.Bold(true).Render("+ ")+dim.Render("removed · the modes from "+il+" apply"))
+	case e.reset:
+		lines = append(lines, ok.Bold(true).Render("+ ")+dim.Render("removed · falls back to ")+inheritedText(st)+dim.Render(" from "+il))
+	default:
+		lines = append(lines, ok.Bold(true).Render("+ ")+specValue(e.shown))
+	}
+	lines = append(lines, ruleStyle.Render(strings.Repeat("─", iw)))
 	switch {
 	case e.checkErr != nil:
-		return append(out, kv("Refused", bad.Render(oneLine(e.checkErr.Error()))), "", "  "+dim.Render("esc back"))
+		return append(lines, bad.Bold(true).Render("refused  ")+bad.Render(oneLine(e.checkErr.Error())), "", keyStyle.Render("esc")+dim.Render(" back"))
 	case e.outcome == nil:
-		return append(out, "  "+dim.Render("checking…"))
+		return append(lines, dim.Render("checking with a dry run…"))
 	}
 	o := e.outcome
+	lines = append(lines, reachLines(o.Reach, m.config.scopes)...)
 	if !o.Changed {
-		out = append(out, kv("Result", dim.Render("the file already says this")))
+		lines = append(lines, "       "+dim.Render("no change: the file already says this"))
 	}
-	if len(o.Reach.Reads) > 0 {
-		out = append(out, kv("Applies to", strings.Join(o.Reach.Reads, ", ")))
-	}
-	for _, sk := range o.Reach.Skips {
-		out = append(out, kv("Not to", sk.Workspace+dim.Render(" (set in "+sk.By+")")))
-	}
-	if len(o.Reach.Unknown) > 0 {
-		out = append(out, kv("Unknown", warn.Render(strings.Join(o.Reach.Unknown, ", ")+" (config does not load)")))
-	}
-	action := "enter write · esc cancel"
+	lines = append(lines, "")
 	if e.applying {
-		action = "writing…"
+		return append(lines, accent.Render("writing…"))
 	}
-	return append(out, "", "  "+accent.Render(action))
+	cmd := "set-setting"
+	if e.reset {
+		cmd = "reset-setting"
+	}
+	right := dim.Render("dry run ok · zdx config " + cmd)
+	if narrow {
+		right = ""
+	}
+	return append(lines, leftRight(accent.Bold(true).Render("↵")+accent.Render(" write")+keyStyle.Render("   esc")+dim.Render(" cancel"), right, iw))
+}
+
+// reachLines mark each workspace the dry run names: ✓ reads the file's
+// value, – keeps a value a layer above it sets, ? does not load. They follow
+// the scope order.
+func reachLines(r data.Reach, scopes []configScope) []string {
+	mark := map[string]string{}
+	for _, w := range r.Reads {
+		mark[w] = ok.Bold(true).Render("✓ ") + w
+	}
+	for _, sk := range r.Skips {
+		mark[sk.Workspace] = dim.Render("– " + sk.Workspace)
+	}
+	for _, w := range r.Unknown {
+		mark[w] = warn.Bold(true).Render("? ") + warn.Render(w)
+	}
+	var parts []string
+	seen := map[string]bool{}
+	for _, s := range scopes {
+		if p, found := mark[s.name]; found && !s.global && !seen[s.name] {
+			parts, seen[s.name] = append(parts, p), true
+		}
+	}
+	for _, w := range append(append(append([]string{}, r.Reads...), skipNames(r)...), r.Unknown...) {
+		if !seen[w] {
+			parts, seen[w] = append(parts, mark[w]), true
+		}
+	}
+	if len(parts) == 0 {
+		return []string{dim.Render("reach  no listed workspace reads this file")}
+	}
+	out := []string{dim.Render("reach  ") + strings.Join(parts, "   ")}
+	for _, sk := range r.Skips {
+		out = append(out, "       "+dim.Render("– "+sk.Workspace+" keeps its own value from "+sk.By))
+	}
+	if len(r.Unknown) > 0 {
+		out = append(out, "       "+warn.Render("? ")+dim.Render("config does not load, reach unknown"))
+	}
+	return out
+}
+
+func skipNames(r data.Reach) []string {
+	out := make([]string, len(r.Skips))
+	for i, sk := range r.Skips {
+		out[i] = sk.Workspace
+	}
+	return out
 }

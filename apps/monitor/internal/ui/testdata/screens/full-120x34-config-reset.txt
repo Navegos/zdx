@@ -1,0 +1,34 @@
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
+
+ Config  global   Documents • zdx ! example-app                                                                     2/4
+  /Users/example/Documents  current  ·  writes .zdx/config.toml  ·  2 of 14 set here
+                    ╭─ Reset handoff_model  in Documents ──────────────────────────────────────────╮
+  SETTING           │ handoff_model                                               .zdx/config.toml │
+  core              │                                                                              │
+    model           │ - claude-cli:claude-sonnet-5-5@medium                                        │
+  helper models     │ + removed · falls back to gemini:gemini-3.8-flash from global                │
+    title_model     │ ──────────────────────────────────────────────────────────────────────────── │
+    tldr_model      │ reach  ✓ Documents   ? zdx   ✓ example-app                                   │
+▌   handoff_model   │        ? config does not load, reach unknown                                 │
+    prompt_builder_m│                                                                              │
+    read_thread_mode│ ↵ write   esc cancel                   dry run ok · zdx config reset-setting │
+  audio             ╰──────────────────────────────────────────────────────────────────────────────╯
+    transcription             unset                                               · default
+    speech                    mistral:voxtral-mini-tts-latest                     ○ global
+  model modes
+    modes                     2 modes                                             ○ global
+      ├ fast                  claude-cli:claude-sonnet-5-5              ▄ medium
+      └ deep                  claude-cli:claude-opus-5-5                █ max
+  subagents
+    enabled                   on                                                  ○ global
+    orchestrator              openai-codex:gpt-6-astra                  ▆ high    ○ global
+    explorer                  mode:fast → claude-cli:claude-sonnet-5-5  ▄ medium  ○ global
+    html-artifact-specialist  claude-cli:claude-opus-5-5                ▆ high    ○ global
+    oracle                    claude-cli:claude-opus-5-5                █ max     ○ global
+
+
+
+── handoff_model ───────────────────────────────────────────────────────────────── ● set here  ○ inherited  · default ──
+  ● set here  ·  overrides gemini:gemini-3.8-flash from global
+  ↵ pick a model or mode     x reset → gemini:gemini-3.8-flash (global)
+ esc cancel                                                                       updated 0s ago · ● connected · ? help

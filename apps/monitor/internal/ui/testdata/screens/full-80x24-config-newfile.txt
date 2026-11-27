@@ -1,0 +1,24 @@
+ 1 Agents 6  2 Threads  3 Svcs  4 Config  5 Usage  6 Jobs  7 Procs  8 Logs
+
+ Config  global   Documents • zdx ! example-app                             4/4
+  /Users/example/Documents/projects/example-app  ·  writes .zdx/config.toml (ne…
+   ╭─ Edit model  in example-app ───────────────────────────────────────────╮
+  S│ model                                        .zdx/config.toml new file │
+  c│                                                                        │
+▌  │ - not set here · uses mode:deep from Documents                         │
+  h│ + claude-cli:claude-opus-5-5@high                                      │
+   │ ────────────────────────────────────────────────────────────────────── │
+   │ reach  ✓ Documents   ? zdx   ✓ example-app                             │
+   │        ? config does not load, reach unknown                           │
+   │                                                                        │
+   │ ↵ write   esc cancel                                                   │
+  a╰────────────────────────────────────────────────────────────────────────╯
+    transcription             unset                               · default
+    speech                    voxtral-mini-tts-latest             ○ global
+  model modes
+    modes                     2 modes                             ○ global
+      ├ fast                  claude-sonnet-5-5         ▄ medium
+── model claude-cli:claude-opus-5-5@max ────────────────── ● here ○ inherited ──
+  ○ from Documents  /Users/example/Documents/.zdx/config.toml
+  ↵ set it here (creates the file)     x  nothing to reset in this file
+ esc cancel                               updated 0s ago · ● connected · ? help

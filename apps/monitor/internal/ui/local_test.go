@@ -2,6 +2,7 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -29,6 +30,12 @@ func (f *localFake) ActiveAgents(ctx context.Context) ([]data.Agent, source.Orig
 
 func (f *localFake) Snapshot(context.Context) (data.Snapshot, source.Origin, error) {
 	return f.snapshot, source.OriginLocal, nil
+}
+
+// Workspaces fails as the view does when the root's config does not load
+// in time.
+func (f *localFake) Workspaces(context.Context) (data.Workspaces, source.Origin, error) {
+	return data.Workspaces{}, source.OriginLocal, errors.New("internal: Workspaces unavailable: workspace " + blockedReason)
 }
 
 func (f *localFake) Usage(context.Context, uint32) (data.Usage, source.Origin, error) {
@@ -82,7 +89,7 @@ func TestConfigUnavailableIsReportedNotDefaulted(t *testing.T) {
 	}
 	pump(m, m.switchTab(tabConfig))
 	out := plain(m)
-	if !strings.Contains(out, "unavailable: "+blockedReason) || strings.Contains(out, "thinking") {
+	if !strings.Contains(out, "Could not load workspaces") || !strings.Contains(out, blockedReason) || strings.Contains(out, "THINK") {
 		t.Fatalf("config:\n%s", out)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 160, Height: 50})

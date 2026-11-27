@@ -1,0 +1,34 @@
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
+
+ Config  global   Documents • zdx ! example-app                                                                     3/4
+  /Users/example/Documents/projects/zdx  ·  writes .zdx/config.toml  ·  does not load
+  ! parse .zdx/config.toml: expected `=` at line 4
+
+
+  No settings: this scope's config does not load. Fix the file, then r reads it again.
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ / find scope  [ ] scope  q quit  1-8 tabs                                        updated 0s ago · ● connected · ? help

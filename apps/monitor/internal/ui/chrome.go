@@ -381,12 +381,29 @@ func (m *Model) hints(width int) string {
 			tabHints = []string{"esc", "back", "n/p", "next/previous", "j/k", "scroll"}
 		}
 	case tabConfig:
-		tabHints = []string{"↵", "edit", "x", "reset", "/", "find scope", "[ ]", "step scope"}
-		switch {
-		case m.config.pick != nil:
-			tabHints = []string{"↵", "switch", "esc", "cancel"}
-		case m.config.edit != nil:
-			tabHints = []string{"↵", "choose", "esc", "back"}
+		switch c := &m.config; {
+		case c.pick != nil:
+			return hintFit(width, "↵", "switch", "esc", "cancel")
+		case c.edit != nil && c.edit.stage == stageLevel:
+			return hintFit(width, "esc", "back")
+		case c.edit != nil:
+			return hintFit(width, "esc", "cancel")
+		}
+		// Only the keys that do something on the selected row.
+		if r := m.config.selectedRow(); r != nil {
+			st := r.setting
+			switch {
+			case st.Kind == "toggle" && r.mode < 0:
+				tabHints = append(tabHints, "↵", "toggle")
+			case r.mode >= 0 || st.Kind != "modes":
+				tabHints = append(tabHints, "↵", "edit")
+			}
+			if here, known := setHere(st); here || !known {
+				tabHints = append(tabHints, "x", "reset")
+			}
+		}
+		if m.config.scope() != nil {
+			tabHints = append(tabHints, "/", "find scope", "[ ]", "scope")
 		}
 	}
 	return hintFit(width, append(tabHints, "q", "quit", "1-8", "tabs")...)

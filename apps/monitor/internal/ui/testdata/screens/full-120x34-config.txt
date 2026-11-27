@@ -1,34 +1,34 @@
- 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background 3  8 Logs
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
 
- Config  ↵ edit · x reset · writes /Users/example/Documents/.zdx/config.toml
-  Default    claude-cli:claude-opus-5-5@high via mode:deep · thinking high · 3 modes · subagents on
+ Config  global   Documents • zdx ! example-app                                                                     2/4
+  /Users/example/Documents  current  ·  writes .zdx/config.toml  ·  2 of 14 set here
 
-── Scope 2 of 3 · / find · [ ] step ────────────────────────────────────────────────────────────────────────────────────
-  Documents  current  /Users/example/Documents
-  Writes     /Users/example/Documents/.zdx/config.toml
-
-  GROUP          SETTING              VALUE                                FROM       NOTE
-▌ core           model                claude-cli:claude-opus-5-5@high      workspace  overrides gpt-6-astra from gl…
-                 model_mode           mode:deep                            global     → claude-cli:claude-opus-5-5@…
-  helper models  title_model          gemini:gemini-3.5-flash-lite         default
-                 handoff_model        gemini:gemini-3.8-flash              global
-  audio          transcription.model  unset                                default
-  model modes    modes                2 modes                              global
-                   fast               claude-cli:claude-sonnet-5-5@medium             quick checks and exploration …
-                   deep               claude-cli:claude-opus-5-5@max                  hard debugging and design
-  subagents      enabled              on                                   global
-
-
-
-
-
-
-
-
-
-
+  SETTING                     VALUE                                     THINK     FROM
+  core
+▌   model                     mode:deep → claude-cli:claude-opus-5-5    █ max     ● Documents
+  helper models
+    title_model               gemini:gemini-3.5-flash-lite                        · default
+    tldr_model                gemini:gemini-3.8-flash                   ▂ low     ○ global
+    handoff_model             claude-cli:claude-sonnet-5-5              ▄ medium  ● Documents
+    prompt_builder_model      openai-codex:gpt-6-astra                  ▂ low     ○ global
+    read_thread_model         openai-codex:gpt-6-astra                  ▂ low     ○ global
+  audio
+    transcription             unset                                               · default
+    speech                    mistral:voxtral-mini-tts-latest                     ○ global
+  model modes
+    modes                     2 modes                                             ○ global
+      ├ fast                  claude-cli:claude-sonnet-5-5              ▄ medium
+      └ deep                  claude-cli:claude-opus-5-5                █ max
+  subagents
+    enabled                   on                                                  ○ global
+    orchestrator              openai-codex:gpt-6-astra                  ▆ high    ○ global
+    explorer                  mode:fast → claude-cli:claude-sonnet-5-5  ▄ medium  ○ global
+    html-artifact-specialist  claude-cli:claude-opus-5-5                ▆ high    ○ global
+    oracle                    claude-cli:claude-opus-5-5                █ max     ○ global
 
 
 
-
- ↵ edit  x reset  / find scope  [ ] step scope  q quit  1-8 tabs                  updated 0s ago · ● connected · ? help
+── model ───────────────────────────────────────────────────────────────────────── ● set here  ○ inherited  · default ──
+  ● set here  ·  overrides openai-codex:gpt-6-astra@high from global
+  ↵ pick a model or mode     x reset → openai-codex:gpt-6-astra@high (global)
+ ↵ edit  x reset  / find scope  [ ] scope  q quit  1-8 tabs                       updated 0s ago · ● connected · ? help
