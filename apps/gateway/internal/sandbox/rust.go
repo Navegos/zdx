@@ -12,7 +12,24 @@ import (
 const (
 	RustBinaryEnv = "ZDX_GATEWAY_RUST_ZDX"
 	RustStrictEnv = "ZDX_GATEWAY_RUST_STRICT"
+	// RustChatTurnsEnv selects where the engine runs chat turns
+	// (`[engine] chat_turns`): unset keeps the binary's default, else
+	// "in_process" or "child".
+	RustChatTurnsEnv = "ZDX_GATEWAY_RUST_CHAT_TURNS"
 )
+
+// RustChatTurns is the chat turn runner the run asks for: "" (unset),
+// "in_process", or "child". Any other value fails the test.
+func RustChatTurns(t testing.TB) string {
+	t.Helper()
+	switch v := os.Getenv(RustChatTurnsEnv); v {
+	case "", "in_process", "child":
+		return v
+	default:
+		t.Fatalf("%s=%q: want in_process or child", RustChatTurnsEnv, v)
+		return ""
+	}
+}
 
 // RustBinary is the zdx binary of real-Rust tests; it skips (strict: fails)
 // when none is set.

@@ -26,9 +26,7 @@ func TestRealRustFeedbackTurnRendersThroughTheBridge(t *testing.T) {
 		sandbox.RustFeatureMissing(t, "the binary lacks feedback_submit")
 	}
 	cfg := "[telegram]\nallowlist_user_ids = [42]\nallowlist_chat_ids = [-100]\n"
-	if err := os.WriteFile(filepath.Join(r.home, "config.toml"), []byte(cfg), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	r.writeHomeConfig(cfg)
 	r.h.Dispatch(ctx, userMessage(t, 41, "make a page"))
 	r.waitFor("the first answer", 20*time.Second, func() bool { return r.sent("FEEDBACK-ANSWER") })
 	r.waitFor("settled", 20*time.Second, func() bool { return r.settled(realThread) })

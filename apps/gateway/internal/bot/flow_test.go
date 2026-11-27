@@ -40,6 +40,9 @@ type fakeTG struct {
 	// a path in failing answers 500.
 	files   map[string]string
 	failing map[string]bool
+	// gate, when set, runs before a Bot API call is recorded and answered;
+	// it may block to hold a send in flight.
+	gate func(method string, body map[string]any)
 }
 
 func newFakeTG(t *testing.T) *fakeTG {
@@ -77,6 +80,12 @@ func newFakeTG(t *testing.T) *fakeTG {
 			_ = json.Unmarshal(raw, &body)
 		}
 		f.mu.Lock()
+		gate := f.gate
+		f.mu.Unlock()
+		if gate != nil {
+			gate(method, body)
+		}
+		f.mu.Lock()
 		var reply string
 		if q := f.replies[method]; len(q) > 0 {
 			reply, f.replies[method] = q[0], q[1:]
@@ -108,6 +117,13 @@ func newFakeTG(t *testing.T) *fakeTG {
 
 func (f *fakeTG) client() *telegram.Client {
 	return telegram.NewClient("1:SECRET", telegram.Options{BaseURL: f.srv.URL, Logger: quiet})
+}
+
+// setGate sets the gate of later calls (nil removes it).
+func (f *fakeTG) setGate(gate func(method string, body map[string]any)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.gate = gate
 }
 
 func (f *fakeTG) queue(method, reply string) {

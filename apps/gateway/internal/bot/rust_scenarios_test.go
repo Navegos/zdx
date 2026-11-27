@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -41,12 +42,17 @@ type realRust struct {
 	// stopBridge stops it (one at a time).
 	newBridge  func() *Bridge
 	stopBridge func()
-	// serve starts the service on home and returns its stop; stopService
-	// stops the running one.
-	serve       func() func()
+	// serve starts the service on home and returns its stop (SIGTERM) and
+	// kill (SIGKILL, as a crash); stopService and killService end the
+	// running one.
+	serve       func() (stop, kill func())
 	stopService func()
+	killService func()
 	// holds: the binary has hold_tokens (Rust holds v7.2).
 	holds bool
+	// chatTurns is the `[engine] chat_turns` this run asks for
+	// (sandbox.RustChatTurnsEnv); "" keeps the binary's default.
+	chatTurns string
 
 	mu       sync.Mutex
 	requests []string
@@ -84,6 +90,8 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	})
 	root := t.TempDir()
 	r := &realRust{t: t, home: home, root: root, logPath: filepath.Join(home, "service.log"), stopBridge: func() {}}
+	r.chatTurns = sandbox.RustChatTurns(t)
+	r.writeHomeConfig("")
 
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		body, _ := io.ReadAll(req.Body)
@@ -95,7 +103,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	}))
 	t.Cleanup(provider.Close)
 
-	r.serve = func() func() {
+	r.serve = func() (func(), func()) {
 		logFile, _ := os.OpenFile(r.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 		cmd := exec.Command(bin, "--root", root, "engine", "serve")
 		cmd.Dir = root
@@ -108,13 +116,26 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 		}
 		exited := make(chan error, 1)
 		go func() { exited <- cmd.Wait() }()
-		stop := sync.OnceFunc(func() { stopService(t, cmd, exited); logFile.Close() })
+		var once sync.Once
+		end := func(kill bool) {
+			once.Do(func() {
+				if kill {
+					_ = cmd.Process.Kill()
+					<-exited
+				} else {
+					stopService(t, cmd, exited)
+				}
+				logFile.Close()
+			})
+		}
 		waitListening(t, socket, exited, r.log)
-		return stop
+		return func() { end(false) }, func() { end(true) }
 	}
-	stop := r.serve()
-	r.stopService = func() { stop() }
+	r.stopService, r.killService = r.serve()
 	t.Cleanup(func() { r.stopService() })
+	if r.chatTurns == "child" && !r.eventually(func() bool { return childRunnerStarted.MatchString(r.infoLog()) }) {
+		sandbox.RustFeatureMissing(t, "the binary does not report chat_turns=Child at start: it ignores [engine] chat_turns, so every turn would run in the service")
+	}
 	socket := engine.SocketPath(home)
 	r.eng = engine.NewClient(socket)
 	if err := r.eng.RequireAll(context.Background(), append(realCaps, engine.CapRerun)...); err != nil {
@@ -185,8 +206,96 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 // (its memory is gone; persisted threads stay). The bridge reconnects.
 func (r *realRust) restartService() {
 	r.stopService()
-	stop := r.serve()
-	r.stopService = func() { stop() }
+	r.stopService, r.killService = r.serve()
+}
+
+// crashAndRestartService kills the service (SIGKILL: no shutdown code
+// runs), then starts it again on the same home.
+func (r *realRust) crashAndRestartService() {
+	r.killService()
+	r.stopService, r.killService = r.serve()
+}
+
+// writeHomeConfig writes the temp home's config.toml: the run's
+// `[engine] chat_turns`, then body. Nothing is written when both are empty.
+func (r *realRust) writeHomeConfig(body string) {
+	r.t.Helper()
+	cfg := ""
+	if r.chatTurns != "" {
+		cfg = fmt.Sprintf("[engine]\nchat_turns = %q\n", r.chatTurns)
+	}
+	cfg += body
+	if cfg == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(r.home, "config.toml"), []byte(cfg), 0o600); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+var (
+	ansiCodes          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+	childRunnerStarted = regexp.MustCompile(`Engine service started.*chat_turns=Child`)
+)
+
+// infoLog is the service's info log, without terminal colors: the daily
+// files under the home's logs/ (stdout and stderr carry warnings only). The
+// service writes them from a background thread, so a line can lag.
+func (r *realRust) infoLog() string {
+	files, _ := filepath.Glob(filepath.Join(r.home, "logs", "zdx.log*"))
+	slices.Sort(files)
+	var b strings.Builder
+	for _, f := range files {
+		data, _ := os.ReadFile(f)
+		b.Write(data)
+	}
+	return ansiCodes.ReplaceAllString(b.String(), "")
+}
+
+// eventually polls pred for up to five seconds.
+func (r *realRust) eventually(pred func() bool) bool {
+	deadline := time.Now().Add(5 * time.Second)
+	for !pred() {
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return true
+}
+
+// childTurns counts the turns of threadID the service ran in a child
+// process (the pilot logs one line per child turn).
+func (r *realRust) childTurns(threadID string) int {
+	thread := regexp.MustCompile(`thread=` + regexp.QuoteMeta(threadID) + `(\s|$)`)
+	n := 0
+	for _, line := range strings.Split(r.infoLog(), "\n") {
+		if strings.Contains(line, "Chat turn runs in a child process") && thread.MatchString(line) {
+			n++
+		}
+	}
+	return n
+}
+
+// requireRunner proves where threadID's turns ran: with chat_turns =
+// "child" every one of them in a child process, else none. A child-mode run
+// whose turns silently stayed in the service fails here.
+func (r *realRust) requireRunner(threadID string, turns int) {
+	r.t.Helper()
+	if r.chatTurns == "child" {
+		r.eventually(func() bool { return r.childTurns(threadID) >= turns })
+		if got := r.childTurns(threadID); got != turns {
+			r.t.Fatalf("chat_turns=child: %d of %d turns of %s ran in a child process; the rest ran in the service, so this run proves nothing about child turns", got, turns, threadID)
+		}
+		r.waitFor("no chat turn files left", 10*time.Second, func() bool {
+			entries, err := os.ReadDir(filepath.Join(r.home, "run", "chat-turns"))
+			return err != nil || len(entries) == 0
+		})
+		return
+	}
+	if got := r.childTurns(threadID); got != 0 {
+		r.t.Fatalf("%d turns of %s ran in a child process, but the run asks for chat_turns=%q", got, threadID, r.chatTurns)
+	}
 }
 
 // startBridge runs a renderer bridge until stopBridge.
