@@ -7,6 +7,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"testing"
@@ -60,20 +61,30 @@ func readRecord(t *testing.T, path string) string {
 	return string(b)
 }
 
-func TestServicesRunsTheReadOnlyStatusJSON(t *testing.T) {
+// Services reads the service state in process, as `zdx service status
+// --json --observe`: no zdx child, and a stale PID file stays in place.
+func TestServicesReadsTheStateWithoutZdx(t *testing.T) {
 	home := tempDir(t, "h")
-	bin, record := fakeZdx(t, `{"services":[{"service":"bot","label":"dev.zdx.bot","installed":true,"status":"running","pid":42,"uptime_secs":90}],"queued_restart":null}`, 0)
-	s := source.New(source.Config{Root: home, Home: home, Zdx: bin})
-	got, err := s.Services(context.Background())
+	run := filepath.Join(home, "run")
+	if err := os.MkdirAll(run, 0o777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "bot.pid"), []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(run, "engine.pid"), []byte("999999"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.New(source.Config{Root: home, Home: home}).Services(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Services) != 1 || got.Services[0].Service != "bot" || *got.Services[0].PID != 42 {
+	if len(got.Services) != 3 || got.Services[0].Service != "bot" || got.Services[0].Status != "running" ||
+		*got.Services[0].PID != uint32(os.Getpid()) || got.Services[2].Status != "stopped" || string(got.QueuedRestart) != "null" {
 		t.Fatalf("got %+v", got)
 	}
-	rec := readRecord(t, record)
-	if !strings.Contains(rec, "args: service status --json --observe") || !strings.Contains(rec, "home: "+home) {
-		t.Fatalf("record %q", rec)
+	if _, err := os.Stat(filepath.Join(run, "engine.pid")); err != nil {
+		t.Fatal("the stale PID file was removed")
 	}
 }
 
@@ -95,7 +106,7 @@ func TestJobsDecodesTheSchedulerView(t *testing.T) {
 func TestCLIFailureCarriesItsMessage(t *testing.T) {
 	home := tempDir(t, "h")
 	bin, _ := fakeZdx(t, ``, 3)
-	_, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Services(context.Background())
+	_, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Jobs(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "something failed") {
 		t.Fatalf("got %v", err)
 	}
@@ -332,7 +343,7 @@ func TestCancelKillsTheWholeProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		_, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Services(ctx)
+		_, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Jobs(ctx)
 		done <- err
 	}()
 	var pid int

@@ -463,7 +463,7 @@ func (m *Model) helpLines() []string {
 		"    "+dim.Render("model's limit, as the thread index last recorded it: a percent, the tokens when the limit is"),
 		"    "+dim.Render("unknown, or — with no reading. The selected thread's Context is read from its file, and its"),
 		"    "+dim.Render("row shows that newer reading."),
-		"    "+dim.Render("Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;"),
+		"    "+dim.Render("Services: read as `zdx service status --json` reads them. Jobs: `zdx jobs list --scheduler --json`;"),
 		"    "+dim.Render("Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:"),
 		"    "+dim.Render("Config edits (`zdx config set-setting`) and Jobs R (`zdx jobs run`, detached)."),
 		"    "+dim.Render("Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),"),

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>dev.zdx.scheduler</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/bin/zsh</string>
+        <string>-c</string>
+        <string>exec '/tmp/a&amp;b/zdx' '--root' '/Users/x/it'\''s &lt;work&gt; &amp; co' 'jobs' 'scheduler'</string>
+    </array>
+    <key>WorkingDirectory</key>
+    <string>/Users/x/it's &lt;work&gt; &amp; co</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>10</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/Users/x/.zdx/run/logs/scheduler.out</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/x/.zdx/run/logs/scheduler.err</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/Users/x/.cargo/bin:/Users/x/.bun/bin:/Users/x/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>ZDX_HOME</key>
+        <string>/Users/x/.zdx</string>
+        <key>ZDX_BIN</key>
+        <string>/Users/x/.local/bin/zdx</string>
+        <key>ZDX_SERVICE_SUPERVISOR</key>
+        <string>launchd</string>
+    </dict>
+</dict>
+</plist>
