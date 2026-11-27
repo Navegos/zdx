@@ -36,9 +36,8 @@ func (t tab) label() string {
 
 // Options are the monitor's settings, shown in the header.
 type Options struct {
-	Root        string
-	Home        string
-	CLIFallback bool
+	Root string
+	Home string
 	// Now is the clock; nil means time.Now.
 	Now func() time.Time
 }

@@ -1065,6 +1065,9 @@ pub fn child_runs(parent_id: &str) -> Result<Vec<ThreadSummary>> {
 pub fn list_recent_threads(limit: usize) -> Result<Vec<ThreadSummary>> {
     match crate::core::thread_index::list_recent_threads_cached(limit) {
         Ok(threads) => Ok(threads),
+        // Observe-only reads do not scan the whole corpus on every refresh
+        // in place of the index: the index error is the answer.
+        Err(err) if crate::observe::active() => Err(err),
         Err(err) => {
             tracing::debug!(error = %format!("{err:#}"), "thread index unavailable; using file scan");
             let mut threads = list_threads_scan()?;
@@ -1084,6 +1087,9 @@ pub fn list_recent_threads(limit: usize) -> Result<Vec<ThreadSummary>> {
 pub fn list_recent_workers(limit: usize) -> Result<Vec<ThreadSummary>> {
     match crate::core::thread_index::list_recent_workers_cached(limit) {
         Ok(threads) => Ok(threads),
+        // Observe-only reads do not scan the whole corpus on every refresh
+        // in place of the index: the index error is the answer.
+        Err(err) if crate::observe::active() => Err(err),
         Err(err) => {
             tracing::debug!(error = %format!("{err:#}"), "thread index unavailable; using file scan");
             Ok(list_all_threads()?

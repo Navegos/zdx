@@ -338,18 +338,20 @@ func sortOverviews(out []overview) {
 }
 
 func (a *app) list(args []string) error {
-	f, err := parseFlags(args, []string{"json", "scheduler", "archived"}, nil, 0)
+	f, err := parseFlags(args, []string{"json", "scheduler", "archived", "observe"}, nil, 0)
 	if err != nil {
 		return err
 	}
 	asJSON := f.bools["json"]
 	switch {
+	case f.bools["observe"] && !f.bools["scheduler"]:
+		return usagef("--observe needs --scheduler")
 	case f.bools["scheduler"] && f.bools["archived"]:
 		return usagef("--scheduler and --archived cannot be used together")
 	case f.bools["archived"]:
 		return a.listArchived(asJSON)
 	case f.bools["scheduler"]:
-		return a.listScheduler(asJSON)
+		return a.listScheduler(asJSON, f.bools["observe"])
 	}
 	cat, err := jobs.ReadCatalog(a.home)
 	if err != nil {
@@ -434,14 +436,112 @@ type schedulerJobs struct {
 	Error     *string         `json:"error"`
 }
 
-func (a *app) listScheduler(asJSON bool) error {
+// schedulerResolveTimeout bounds the settings lookup of `list --scheduler`.
+// A healthy lookup takes well under a second; a config layer whose read
+// never returns must not hold back the job list read from local files.
+var schedulerResolveTimeout = 5 * time.Second
+
+// resolveStopGrace bounds the wait for a stopped lookup to exit. A child
+// stuck in a read the kernel does not interrupt may not exit when killed;
+// it keeps the lookup lock until it does, so no second one starts.
+var resolveStopGrace = 2 * time.Second
+
+// resolveLockWait is how long a lookup waits for another one to finish.
+var resolveLockWait = time.Second
+
+// errLookupBusy: a lookup started earlier still runs, maybe stuck.
+var errLookupBusy = errors.New("a previous scheduler settings lookup has not exited yet (a config file it reads may not be readable)")
+
+// resolveLock takes `run/jobs-resolve.lock`, which the lookup child
+// inherits: at most one lookup child lives per home, including one that
+// outlived the process that started it.
+func (a *app) resolveLock() (*os.File, error) {
+	path := filepath.Join(a.home.Dir, "run", "jobs-resolve.lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	deadline := time.Now().Add(resolveLockWait)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		switch {
+		case err == nil:
+			return f, nil
+		case errors.Is(err, syscall.EINTR):
+			continue
+		case !errors.Is(err, syscall.EWOULDBLOCK):
+			f.Close()
+			return nil, fmt.Errorf("lock %s: %w", path, err)
+		case time.Now().After(deadline):
+			f.Close()
+			return nil, errLookupBusy
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// resolveScheduler is the scheduler settings lookup, bounded: past the
+// timeout, or on SIGINT, SIGTERM, or SIGHUP, the child is killed and waited
+// for at most resolveStopGrace. The child stays in this process's group, so
+// a caller that kills that group (the monitor on quit) kills it too. observe
+// passes `--observe`: the lookup changes nothing.
+func (a *app) resolveScheduler(list []jobs.ResolveJob, observe bool) (jobs.ResolveReply, error) {
+	lock, err := a.resolveLock()
+	if err != nil {
+		return jobs.ResolveReply{}, err
+	}
+	defer lock.Close()
+	signals, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer stopSignals()
+	ctx, cancel := context.WithTimeout(signals, schedulerResolveTimeout)
+	defer cancel()
+	e := a.engine()
+	e.Hold, e.Observe = lock, observe
+	type answer struct {
+		reply jobs.ResolveReply
+		err   error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		reply, err := e.Resolve(ctx, list, true, false)
+		done <- answer{reply, err}
+	}()
+	var got *answer
+	select {
+	case r := <-done:
+		got = &r
+	case <-ctx.Done():
+		select {
+		case r := <-done:
+			got = &r
+		case <-time.After(resolveStopGrace):
+		}
+	}
+	switch {
+	case signals.Err() != nil:
+		return jobs.ResolveReply{}, jobs.ErrInterrupted
+	case got != nil && (got.err == nil || ctx.Err() == nil):
+		return got.reply, got.err
+	case got == nil:
+		return jobs.ResolveReply{}, fmt.Errorf("zdx jobs resolve did not answer within %s and has not exited after being stopped (a config file it reads may not be readable)", schedulerResolveTimeout)
+	}
+	return jobs.ResolveReply{}, fmt.Errorf("zdx jobs resolve did not answer within %s (a config file it reads may not be readable)", schedulerResolveTimeout)
+}
+
+func (a *app) listScheduler(asJSON, observe bool) error {
 	view := schedulerJobs{Jobs: []overview{}}
 	cat, catErr := jobs.ReadCatalog(a.home)
 	var resolve []jobs.ResolveJob
 	if catErr == nil {
 		resolve = resolveJobs(&cat)
 	}
-	reply, err := a.engine().Resolve(context.Background(), resolve, true, false)
+	reply, err := a.resolveScheduler(resolve, observe)
+	if errors.Is(err, jobs.ErrInterrupted) {
+		return err
+	}
 	switch {
 	case err != nil:
 		reason := "cannot resolve scheduler settings: " + err.Error()

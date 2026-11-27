@@ -3,10 +3,15 @@ package cli
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/tallesborges/zdx/apps/shared/jobs"
 	"github.com/tallesborges/zdx/apps/shared/sandbox"
@@ -115,6 +120,141 @@ func TestListSchedulerPassesTheContextThroughAndSurvivesAResolveFailure(t *testi
 	broken := zdxJobs(t, home, "--zdx", filepath.Join(t.TempDir(), "missing"), "list", "--scheduler", "--json")
 	if broken.code != 0 || !strings.Contains(broken.stdout, `"status": "unavailable"`) || !strings.Contains(broken.stdout, "cannot resolve scheduler settings") {
 		t.Fatal(broken)
+	}
+}
+
+// A settings lookup that never answers (its config read stalls) must not
+// hold back the job list: jobs and their state come from local files, the
+// scheduler is unavailable with the reason, and no job is resolved. The
+// stalled child is killed and reaped before the list returns.
+func TestListSchedulerStopsAStalledLookup(t *testing.T) {
+	home := homeWithJobs(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "zdx")
+	write(t, bin, "#!/bin/sh\necho $$ > \""+dir+"/pid\"\ncat >/dev/null\nexec sleep 30\n", 0o755)
+	shortLookups(t)
+
+	start := time.Now()
+	r := zdxJobs(t, home, "--zdx", bin, "list", "--scheduler", "--json")
+	if took := time.Since(start); took > 3*time.Second {
+		t.Fatalf("list waited %s for the stalled lookup", took)
+	}
+	if pid := readPID(t, filepath.Join(dir, "pid")); alive(pid) {
+		t.Fatalf("the stalled lookup (pid %d) outlived the list", pid)
+	}
+	var view struct {
+		Scheduler struct{ Status, Reason string }
+		Jobs      []map[string]any
+		Error     *string
+	}
+	if r.code != 0 || json.Unmarshal([]byte(r.stdout), &view) != nil || view.Error != nil {
+		t.Fatal(r)
+	}
+	if view.Scheduler.Status != "unavailable" || !strings.Contains(view.Scheduler.Reason, "did not answer within 1.5s") {
+		t.Fatal(r.stdout)
+	}
+	if len(view.Jobs) != 2 {
+		t.Fatal(r.stdout)
+	}
+	explicit := view.Jobs[0]
+	if explicit["name"] != "explicit" || explicit["status"] != "scheduled" || explicit["next_run_at"] == nil ||
+		explicit["settings"] != nil || !strings.Contains(fmt.Sprint(explicit["error"]), "did not answer within") {
+		t.Fatal(r.stdout)
+	}
+	if view.Jobs[1]["status"] != "invalid" {
+		t.Fatal(r.stdout)
+	}
+}
+
+// A lookup child that outlives its list (one the kernel will not let die
+// yet) holds the lookup lock, so later lists start no second child and say
+// why; once it exits, lookups run again. The stand-in for a child that does
+// not die is a grandchild that keeps the inherited lock.
+func TestListSchedulerStartsNoSecondLookupWhileOneLives(t *testing.T) {
+	home := homeWithJobs(t)
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "zdx")
+	write(t, bin, "#!/bin/sh\necho run >> \""+dir+"/calls\"\nsleep 30 >/dev/null 2>&1 &\necho $! > \""+dir+"/pid\"\ncat >/dev/null\nexec sleep 30\n", 0o755)
+	shortLookups(t)
+	var holder int
+	t.Cleanup(func() {
+		if holder > 0 {
+			_ = syscall.Kill(holder, syscall.SIGKILL)
+		}
+	})
+
+	first := zdxJobs(t, home, "--zdx", bin, "list", "--scheduler", "--json")
+	holder = readPID(t, filepath.Join(dir, "pid"))
+	if first.code != 0 || !strings.Contains(first.stdout, "did not answer within") || !alive(holder) {
+		t.Fatal(first)
+	}
+	start := time.Now()
+	second := zdxJobs(t, home, "--zdx", bin, "list", "--scheduler", "--json")
+	if took := time.Since(start); took > time.Second {
+		t.Fatalf("a busy lookup lock held the list for %s", took)
+	}
+	if second.code != 0 || !strings.Contains(second.stdout, "has not exited yet") || !strings.Contains(second.stdout, `"status": "scheduled"`) {
+		t.Fatal(second)
+	}
+	if calls, _ := os.ReadFile(filepath.Join(dir, "calls")); strings.Count(string(calls), "run") != 1 {
+		t.Fatalf("a second lookup started: %q", calls)
+	}
+
+	_ = syscall.Kill(holder, syscall.SIGKILL)
+	deadline := time.Now().Add(5 * time.Second)
+	for alive(holder) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	healthy, _ := fakeResolve(t, `{"scheduler":{"status":"available","context":{"source":"running","root":"/scheduler","config_dir":"/scheduler","pid":1,"started_at":null,"note":null}},"results":[{"settings":`+settings+`,"error":null}]}`)
+	third := zdxJobs(t, home, "--zdx", healthy, "list", "--scheduler", "--json")
+	if third.code != 0 || !strings.Contains(third.stdout, `"status": "available"`) || strings.Contains(third.stdout, "has not exited") {
+		t.Fatal(third)
+	}
+}
+
+// shortLookups makes the lookup bounds short for one test. The timeout
+// leaves the fake ample time to record its PID before it is stopped.
+func shortLookups(t *testing.T) {
+	timeout, grace, wait := schedulerResolveTimeout, resolveStopGrace, resolveLockWait
+	schedulerResolveTimeout, resolveStopGrace, resolveLockWait = 1500*time.Millisecond, time.Second, 100*time.Millisecond
+	t.Cleanup(func() { schedulerResolveTimeout, resolveStopGrace, resolveLockWait = timeout, grace, wait })
+}
+
+func readPID(t *testing.T, path string) int {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(b)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pid
+}
+
+// alive: the process exists and is not a zombie waiting to be reaped.
+func alive(pid int) bool {
+	if syscall.Kill(pid, 0) != nil {
+		return false
+	}
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	return err == nil && !strings.HasPrefix(strings.TrimSpace(string(out)), "Z")
+}
+
+// `list --scheduler --observe` asks the lookup to change nothing; without
+// `--scheduler` the flag is a usage error.
+func TestListSchedulerObservePassesThrough(t *testing.T) {
+	home := homeWithJobs(t)
+	bin, dir := fakeResolve(t, `{"scheduler":{"status":"unavailable","reason":"scheduler is not running"},"results":[{"settings":null,"error":"x"}]}`)
+	if r := zdxJobs(t, home, "--zdx", bin, "list", "--scheduler", "--json", "--observe"); r.code != 0 {
+		t.Fatal(r)
+	}
+	if args, _ := os.ReadFile(filepath.Join(dir, "args")); !strings.HasSuffix(strings.TrimSpace(string(args)), "jobs resolve --scheduler --observe") {
+		t.Fatal(string(args))
+	}
+	if r := zdxJobs(t, home, "--zdx", bin, "list", "--observe"); r.code != 2 || !strings.Contains(r.stderr, "--observe needs --scheduler") {
+		t.Fatal(r)
 	}
 }
 

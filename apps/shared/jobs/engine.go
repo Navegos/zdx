@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Engine runs the Rust side of jobs: `zdx jobs attempt` (one attempt's
@@ -27,6 +28,11 @@ type Engine struct {
 	// Env is the child environment; nil means this process's.
 	Env            []string
 	Stdout, Stderr io.Writer
+	// Hold, when set, is the resolve child's fd 3, so a lock on it stays
+	// held for as long as that child lives.
+	Hold *os.File
+	// Observe asks a scheduler resolve to change nothing (`--observe`).
+	Observe bool
 }
 
 func (e Engine) args(sub ...string) []string {
@@ -169,6 +175,9 @@ func (e Engine) Resolve(ctx context.Context, jobs []ResolveJob, scheduler, prepa
 	sub := []string{"resolve"}
 	if scheduler {
 		sub = append(sub, "--scheduler")
+		if e.Observe {
+			sub = append(sub, "--observe")
+		}
 	}
 	if prepare {
 		sub = append(sub, "--prepare")
@@ -182,6 +191,12 @@ func (e Engine) Resolve(ctx context.Context, jobs []ResolveJob, scheduler, prepa
 	}
 	cmd := e.command(ctx, sub...)
 	cmd.Stdin = bytes.NewReader(input)
+	if e.Hold != nil {
+		cmd.ExtraFiles = []*os.File{e.Hold}
+	}
+	// A killed child's own children may keep its output open; do not wait
+	// on them.
+	cmd.WaitDelay = time.Second
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
 	if err := cmd.Run(); err != nil {

@@ -2,9 +2,11 @@ package ui
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	tea "charm.land/bubbletea/v2"
 
@@ -223,5 +225,108 @@ func TestConfigScopePickerFiltersByTyping(t *testing.T) {
 	press(m, key("]"))
 	if m.config.scope().name != "proj" {
 		t.Fatalf("] steps to %q", m.config.scope().name)
+	}
+}
+
+// stalledConfig is a config backend whose reads (picker, dry run) and,
+// with holdWrites, writes never answer on their own, as a `zdx` child
+// stalled on an unreadable config layer. Each call reports its context.
+type stalledConfig struct {
+	*configFake
+	holdWrites bool
+	calls      chan context.Context
+	release    chan struct{}
+}
+
+func (f *stalledConfig) Picker(ctx context.Context, _ string) (data.Picker, error) {
+	f.calls <- ctx
+	<-ctx.Done()
+	return data.Picker{}, ctx.Err()
+}
+
+func (f *stalledConfig) ChangeSetting(ctx context.Context, ch source.SettingChange) (data.ChangeOutcome, error) {
+	// Stall the dry run, or with holdWrites only the write.
+	if ch.DryRun == f.holdWrites {
+		return f.configFake.ChangeSetting(ctx, ch)
+	}
+	f.calls <- ctx
+	select {
+	case <-ctx.Done():
+		return data.ChangeOutcome{}, ctx.Err()
+	case <-f.release:
+		return f.configFake.ChangeSetting(ctx, ch)
+	}
+}
+
+// startAsync runs cmd off the test goroutine, as Bubble Tea does, and
+// returns the call it reached.
+func startAsync(t *testing.T, f *stalledConfig, cmd tea.Cmd) (context.Context, <-chan []tea.Msg) {
+	t.Helper()
+	done := make(chan []tea.Msg, 1)
+	go func() { done <- runCmd(cmd) }()
+	select {
+	case ctx := <-f.calls:
+		return ctx, done
+	case <-time.After(5 * time.Second):
+		t.Fatal("the edit never called the backend")
+	}
+	return nil, nil
+}
+
+// esc on an edit whose picker or dry run hangs (a `zdx` child blocked on a
+// config read) closes it and stops that read at once, instead of leaving
+// the child to its 60 s budget.
+func TestConfigEditEscStopsAStalledRead(t *testing.T) {
+	for _, row := range []string{"model", "subagents.enabled"} {
+		t.Run(row, func(t *testing.T) {
+			m, base := configModel(t)
+			f := &stalledConfig{configFake: base, calls: make(chan context.Context, 1)}
+			m.backend = f
+			selectRow(t, m, row)
+			_, cmd := m.Update(special(tea.KeyEnter))
+			ctx, done := startAsync(t, f, cmd)
+			if got := plain(m); !strings.Contains(got, "loading models…") && !strings.Contains(got, "checking…") {
+				t.Fatalf("expected a pending read:\n%s", got)
+			}
+			m.Update(special(tea.KeyEscape))
+			select {
+			case msgs := <-done:
+				for _, msg := range msgs {
+					m.Update(msg)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("esc must stop the stalled read")
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("read context: %v", ctx.Err())
+			}
+			if m.config.edit != nil || len(base.written()) != 0 {
+				t.Fatalf("edit %+v, writes %+v", m.config.edit, base.written())
+			}
+			if got := plain(m); !strings.Contains(got, "writes /r/.zdx/config.toml") {
+				t.Fatalf("the Config tab must stay usable:\n%s", got)
+			}
+		})
+	}
+}
+
+// esc while a write runs closes the edit but never kills the write.
+func TestConfigEditEscKeepsARunningWrite(t *testing.T) {
+	m, base := configModel(t)
+	f := &stalledConfig{configFake: base, holdWrites: true, calls: make(chan context.Context, 1), release: make(chan struct{})}
+	m.backend = f
+	selectRow(t, m, "subagents.enabled")
+	press(m, special(tea.KeyEnter)) // dry run answers
+	_, cmd := m.Update(special(tea.KeyEnter))
+	ctx, done := startAsync(t, f, cmd)
+	m.Update(special(tea.KeyEscape))
+	time.Sleep(50 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatalf("esc cancelled the write: %v", ctx.Err())
+	}
+	close(f.release)
+	<-done
+	if w := base.written(); len(w) != 1 || *w[0].Value != "off" {
+		t.Fatalf("writes %+v", w)
 	}
 }

@@ -133,13 +133,13 @@ pub struct UsageReport {
 /// Builds the report for the last `days` days (today included), or all time.
 ///
 /// `default_model` attributes usage events without a recorded model, as in
-/// [`usage_stats::aggregate_usage`].
+/// [`usage_stats::aggregate_usage`]; `None` leaves them unattributed.
 ///
 /// # Errors
 /// Returns an error when usage cannot be aggregated. A thread index failure
 /// does not fail the report: attribution becomes unknown and a warning is
 /// added.
-pub fn report(default_model: &str, days: Option<u32>) -> Result<UsageReport> {
+pub fn report(default_model: Option<&str>, days: Option<u32>) -> Result<UsageReport> {
     let since_day = days.map(|days| {
         let back = i32::try_from(days.max(1) - 1).unwrap_or(i32::MAX);
         usage_stats::today_utc().saturating_sub(back)

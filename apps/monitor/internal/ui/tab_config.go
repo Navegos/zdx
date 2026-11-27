@@ -207,8 +207,14 @@ func (m *Model) renderConfig(width, h int) []string {
 		meta = "↵ edit · x reset · writes " + tildePath(s.file)
 	}
 	out := []string{sectionTitle("Config", meta)}
-	if sn := m.snapshot; sn != nil {
-		c0 := sn.Config
+	if sn := m.snapshot; sn != nil && sn.Config == nil {
+		reason := "the config did not load"
+		if sn.ConfigError != nil {
+			reason = *sn.ConfigError
+		}
+		out = append(out, kv("Default", warn.Render("unavailable: ")+oneLine(reason)))
+	} else if sn != nil {
+		c0 := *sn.Config
 		model := specValue(c0.Model)
 		if c0.ModelMode != nil {
 			model += dim.Render(" via ") + modeStyle.Render(*c0.ModelMode)

@@ -7,6 +7,7 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
+	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 )
 
 type agentsTab struct {
@@ -70,7 +71,15 @@ func (m *Model) renderAgents(width, h int) []string {
 	if !t.loaded {
 		return m.pending(keyAgents, "active agents")
 	}
-	out := []string{sectionTitle("Active agents", count(len(t.rows), "run", "runs"))}
+	local := m.fetch[keyAgents].origin == source.OriginLocal
+	meta := count(len(t.rows), "run", "runs")
+	if local {
+		meta = count(len(t.rows), "run marker", "run markers") + " on disk · live state unavailable"
+	}
+	out := []string{sectionTitle("Active agents", meta)}
+	if len(t.rows) == 0 && local {
+		return append(out, emptyState("No live run marker on disk. The engine does not answer, so runs it holds are not known.")...)
+	}
 	if len(t.rows) == 0 {
 		return append(out, emptyState("No agent is running.")...)
 	}

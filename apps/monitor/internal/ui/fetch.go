@@ -58,10 +58,12 @@ func fetchBudget(k fetchKey) time.Duration {
 	switch k {
 	case keyQuotas:
 		return wire.QuotasTimeout
+	case keyStatus:
+		return wire.ProbeTimeout
 	case keyJobs, keyServices, keyUsage:
 		return source.CLITimeout
 	}
-	return wire.ReplyTimeout
+	return source.ViewTimeout
 }
 
 // fetchState is the refresh bookkeeping of one key.
@@ -122,6 +124,10 @@ func interval(k fetchKey) time.Duration {
 	}
 	return 0
 }
+
+// localUsageEvery is how often a local usage read repeats (`r` still
+// forces one).
+const localUsageEvery = 5 * time.Minute
 
 // start returns the command for one fetch of k, or nil when it already runs.
 func (m *Model) start(k fetchKey, now time.Time) tea.Cmd {
@@ -303,7 +309,13 @@ func (m *Model) due(now time.Time) []fetchKey {
 			continue
 		}
 		last := st.started
-		if st.force || !st.everTried || (interval(k) > 0 && now.Sub(last) >= interval(k)) {
+		every := interval(k)
+		if k == keyUsage && st.origin == source.OriginLocal {
+			// A local read scans, in memory, every thread changed since the
+			// usage cache's last sync, and keeps none of it.
+			every = localUsageEvery
+		}
+		if st.force || !st.everTried || (every > 0 && now.Sub(last) >= every) {
 			out = append(out, k)
 		}
 	}

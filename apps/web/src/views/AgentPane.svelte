@@ -93,9 +93,9 @@
     return n >= 1_000_000 ? `${(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}k`;
   }
 
-  let model = $derived(agent?.model ?? lastUsage?.model ?? monitor?.config.model ?? "—");
+  let model = $derived(agent?.model ?? lastUsage?.model ?? monitor?.config?.model ?? "—");
   let provider = $derived(agent?.provider ?? lastUsage?.provider ?? "—");
-  let thinking = $derived(agent?.thinking ?? monitor?.config.thinking ?? "—");
+  let thinking = $derived(agent?.thinking ?? monitor?.config?.thinking ?? "—");
   let folder = $derived(git?.repository.root ?? null);
 </script>
 

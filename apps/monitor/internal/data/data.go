@@ -53,7 +53,10 @@ type Snapshot struct {
 	GeneratedAt         string              `json:"generated_at"`
 	Services            []SnapshotService   `json:"services"`
 	BackgroundProcesses []BackgroundProcess `json:"background_processes"`
-	Config              MonitorConfig       `json:"config"`
+	// Config is nil when the root's config did not load in time;
+	// ConfigError says why.
+	Config      *MonitorConfig `json:"config"`
+	ConfigError *string        `json:"config_error"`
 }
 
 // SnapshotService is a service row of the snapshot.
@@ -142,6 +145,9 @@ type Usage struct {
 	ByProject          []ProjectUsage `json:"by_project"`
 	ByRun              []RunUsage     `json:"by_run"`
 	UnindexedThreads   int            `json:"unindexed_threads"`
+	// ConfigError is set when the root's config did not load in time: usage
+	// without a recorded model is then unattributed (provider "").
+	ConfigError *string `json:"config_error"`
 }
 
 // UsageRow is one provider or model row.

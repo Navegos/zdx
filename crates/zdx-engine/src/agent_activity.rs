@@ -447,8 +447,11 @@ fn write_record(path: &Path, record: &RunRecord) -> Option<()> {
     Some(())
 }
 
-/// Lists all currently active agent runs, filtering out stale markers.
+/// Lists all currently active agent runs, filtering out stale markers. It
+/// removes corrupt and stale markers, except in observe-only mode
+/// ([`crate::observe`]), which only skips them.
 pub fn list_active() -> Vec<RunRecord> {
+    let observe = crate::observe::active();
     let dir = agents_run_dir();
     let Ok(entries) = fs::read_dir(&dir) else {
         return Vec::new();
@@ -466,12 +469,14 @@ pub fn list_active() -> Vec<RunRecord> {
         let Ok(record) = serde_json::from_str::<RunRecord>(&content) else {
             // Corrupt marker — remove it. Atomic writes via tempfile+rename
             // mean we should never see a partial JSON here under normal use.
-            let _ = fs::remove_file(&path);
+            if !observe {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
         if owner_is_running(&record) {
             runs.push(record);
-        } else {
+        } else if !observe {
             // Stale marker — clean up
             let _ = fs::remove_file(&path);
         }

@@ -7,7 +7,7 @@
   ●  engine     stopped      —       —  installed
 
 ── Engine work ─────────────────────────────────────────────────────────────────
-  Not reachable: engine service is not running (no listener at /Users/example/.…
+  Live status unavailable: engine service is not running (no listener at /Users…
 
 
 

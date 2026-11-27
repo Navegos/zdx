@@ -106,11 +106,7 @@ func (m *Model) spacer() bool { return m.height >= 20 }
 func (m *Model) pending(k fetchKey, what string) []string {
 	st := m.fetch[k]
 	if st.err != nil {
-		out := []string{"", "  " + bad.Render("✗ Could not load "+what+": ") + oneLine(st.err.Error())}
-		if errors.Is(st.err, wire.ErrNotRunning) {
-			out = append(out, "  "+dim.Render("This needs the engine service. Start it, or run the monitor with --cli-fallback."))
-		}
-		return out
+		return []string{"", "  " + bad.Render("✗ Could not load "+what+": ") + oneLine(st.err.Error())}
 	}
 	if !st.everTried {
 		return []string{"", "  " + dim.Render("Not loaded yet.")}
@@ -264,7 +260,9 @@ func (m *Model) footerLines() []string {
 		fresh = freshness(m.fetch[keys[0]], now)
 	}
 	scope, scopeShort := "", ""
-	if root, ok := m.scopeMismatch(); ok && m.transcript == nil && scopeAffects(m.tab) {
+	// A local read answers for --root, so only a socket answer can differ.
+	fromSocket := len(keys) > 0 && m.fetch[keys[0]].origin == source.OriginSocket
+	if root, ok := m.scopeMismatch(); ok && fromSocket && m.transcript == nil && scopeAffects(m.tab) {
 		scope, scopeShort = warn.Render("! scope "+tildePath(root)), warn.Render("! scope")
 	}
 	help := keyStyle.Render("?") + " " + dim.Render("help")
@@ -303,8 +301,8 @@ func (m *Model) footerLines() []string {
 
 func freshness(st fetchState, now time.Time) string {
 	origin := ""
-	if st.origin == source.OriginCLI {
-		origin = " via zdx views"
+	if st.origin == source.OriginLocal {
+		origin = " · local read"
 	}
 	switch {
 	case st.err != nil && st.fetched.IsZero():
@@ -425,12 +423,7 @@ func (m *Model) helpLines() []string {
 		}
 	} else if err := m.fetch[keyStatus].err; err != nil {
 		line("status", bad.Render(oneLine(err.Error())))
-		if m.opts.CLIFallback {
-			line("", warn.Render("views run in this process through `zdx views`; this refreshes derived caches"))
-		} else {
-			line("", dim.Render("agents, threads, usage, and config need the engine (or --cli-fallback);"))
-			line("", dim.Render("services, jobs, and logs still work"))
-		}
+		line("", dim.Render("live status unavailable: engine work and live worker state are not shown"))
 	}
 	if root, ok := m.scopeMismatch(); ok {
 		out = append(out, "",
@@ -439,17 +432,18 @@ func (m *Model) helpLines() []string {
 			"    "+dim.Render("Usage and Config answer for the service's root; the footer of those tabs shows \"! scope\"."),
 			"    "+dim.Render("To match, start the monitor with --root "+root+"."))
 	}
-	fallback := "off"
-	if m.opts.CLIFallback {
-		fallback = "on: views run through `zdx views` while the service is down"
-	}
-	line("cli fallback", fallback)
 	out = append(out, "",
 		"  "+bold.Render("Data sources"),
-		"    "+dim.Render("Views come from the engine socket; Services and Jobs from `zdx service status --json`"),
-		"    "+dim.Render("and `zdx jobs list --scheduler --json`; Logs from $ZDX_HOME/logs. Nothing here writes."),
+		"    "+dim.Render("Views come from the engine socket while it answers (status within "+span(wire.ProbeTimeout)+"). Otherwise"),
+		"    "+dim.Render("`zdx views --local` builds them from files on disk for --root (footer \"local read\") and"),
+		"    "+dim.Render("changes nothing: no index sync, no cache write, no marker cleanup. Thread lists are the index"),
+		"    "+dim.Render("as last updated; usage counts changed threads in memory (refreshed every 5m); no live workers."),
+		"    "+dim.Render("Config parts of a root whose config does not load within 2s show as unavailable, with the reason."),
+		"    "+dim.Render("Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;"),
+		"    "+dim.Render("Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:"),
+		"    "+dim.Render("Config edits (`zdx config set-setting`)."),
 		"    "+dim.Render("Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),"),
-		"    "+dim.Render("full thread browse and filters, config edits."),
+		"    "+dim.Render("full thread browse and filters."),
 	)
 	return out
 }

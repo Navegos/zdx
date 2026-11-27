@@ -338,12 +338,15 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 }
 
 /// `zdx views`: one view request (JSON, as on the socket), answered by the
-/// running service when it runs, else here; prints the reply JSON.
+/// running service when it runs, else here; prints the reply JSON. With
+/// `local` it is always built here from files on disk and never waits on the
+/// service: live worker state is not read, and the process only observes
+/// (`zdx_engine::observe`): no index sync, cache write, or marker cleanup.
 ///
 /// # Errors
 /// Returns an error when the request is not a view or is refused.
-pub async fn view(root: &Path, file: &Path) -> Result<()> {
-    use zdx_engine::orchestration::views::ViewProvider as _;
+pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
+    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _};
 
     let text = if file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin()).context("read stdin")?
@@ -352,16 +355,21 @@ pub async fn view(root: &Path, file: &Path) -> Result<()> {
     };
     let request: zdx_engine::orchestration::views::ViewRequest =
         serde_json::from_str(&text).context("parse view request")?;
-    let reply = match EngineClient::running() {
-        Some(client) => ok(client.call(&Request::View(request)).await?)?,
-        None => {
-            match zdx_engine::orchestration::views::EngineViews::client(root.to_path_buf())
-                .view(request)
-                .await
-            {
-                Ok(output) => Reply::View(output),
-                Err(err) => bail!("{}", err.message),
-            }
+    if local {
+        zdx_engine::observe::enable();
+    }
+    let running = if local { None } else { EngineClient::running() };
+    let reply = if let Some(client) = running {
+        ok(client.call(&Request::View(request)).await?)?
+    } else {
+        let views = if local {
+            EngineViews::local(root.to_path_buf())
+        } else {
+            EngineViews::client(root.to_path_buf())
+        };
+        match views.view(request).await {
+            Ok(output) => Reply::View(output),
+            Err(err) => bail!("{}", err.message),
         }
     };
     print_json(&reply)

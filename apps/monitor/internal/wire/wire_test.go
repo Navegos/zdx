@@ -155,3 +155,25 @@ func TestEncodeAddsOp(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// A view whose status check answered but whose reply never came is
+// ErrViewStalled; a refusal is not "unreachable".
+func TestAViewWithoutAReplyIsStalledAndRefusalsAreAnswers(t *testing.T) {
+	h := home(t)
+	svc := fakesvc.Start(t, h, wire.CapMonitorViews)
+	svc.Handle(wire.ViewActiveAgents, func(map[string]any) any { return nil })
+	svc.Handle(wire.ViewWorkspaces, func(map[string]any) any {
+		return map[string]any{"reply": "error", "code": "internal", "message": "Workspaces unavailable"}
+	})
+	c := wire.NewClient(svc.Socket)
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	_, err := c.View(ctx, wire.View{Op: wire.ViewActiveAgents})
+	if !errors.Is(err, wire.ErrViewStalled) || !wire.Unreachable(err) {
+		t.Fatalf("got %v", err)
+	}
+	_, err = c.View(context.Background(), wire.View{Op: wire.ViewWorkspaces})
+	if err == nil || wire.Unreachable(err) || errors.Is(err, wire.ErrViewStalled) {
+		t.Fatalf("a refusal is an answer: %v", err)
+	}
+}

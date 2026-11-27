@@ -2,7 +2,7 @@
 
 
   ✗ Could not load active agents: engine service is not running (no listener at…
-  This needs the engine service. Start it, or run the monitor with --cli-fallba…
+
 
 
 

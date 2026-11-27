@@ -2,11 +2,17 @@ package source_test
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/source"
+	"github.com/tallesborges/zdx/apps/monitor/internal/wire"
 )
 
 // TestRealZdxShapes runs a prebuilt zdx (ZDX_MONITOR_TEST_ZDX, never built
@@ -30,14 +36,15 @@ func TestRealZdxShapes(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "jobs", "daily-report.md"), []byte(job), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := source.New(source.Config{Root: root, Home: home, Zdx: bin, CLIFallback: true})
+	buildIndex(t, bin, home)
+	s := source.New(source.Config{Root: root, Home: home, Zdx: bin})
 	ctx := context.Background()
 
 	snap, origin, err := s.Snapshot(ctx)
-	if err != nil || origin != source.OriginCLI {
+	if err != nil || origin != source.OriginLocal {
 		t.Fatalf("snapshot: %v %v", origin, err)
 	}
-	if len(snap.Services) == 0 || snap.Config.Model == "" {
+	if len(snap.Services) == 0 || snap.Config == nil || snap.Config.Model == "" {
 		t.Fatalf("snapshot %+v", snap)
 	}
 	if _, _, err := s.ActiveAgents(ctx); err != nil {
@@ -78,5 +85,76 @@ func TestRealZdxShapes(t *testing.T) {
 	if err != nil || len(jobs.Jobs) != 1 || jobs.Jobs[0].Name != "daily-report" || jobs.Jobs[0].Schedule == nil ||
 		jobs.Jobs[0].Schedule.Kind != "recurring" || jobs.Scheduler.Status == "" {
 		t.Fatalf("jobs: %+v %v", jobs, err)
+	}
+}
+
+// TestRealLocalReadsWithABlockedRootAndAStalledSocket runs a prebuilt zdx
+// (ZDX_MONITOR_TEST_ZDX) against a --root whose config layer is a FIFO (a
+// read that never returns) and an engine socket that accepts and never
+// answers. Every view must answer locally within the probe plus the 2 s
+// config bound: agents, threads, a transcript, background processes with
+// the config marked unavailable, and usage with the reason; workspaces must
+// fail naming the read.
+func TestRealLocalReadsWithABlockedRootAndAStalledSocket(t *testing.T) {
+	bin := os.Getenv("ZDX_MONITOR_TEST_ZDX")
+	if bin == "" {
+		t.Skip("set ZDX_MONITOR_TEST_ZDX to a prebuilt zdx binary")
+	}
+	home := os.Getenv("ZDX_HOME")
+	root := tempDir(t, "r")
+	if err := os.MkdirAll(filepath.Join(root, ".zdx"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(root, ".zdx", "config.toml"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	buildIndex(t, bin, home)
+	stalledSocket(t, home)
+	s := source.New(source.Config{Root: root, Home: home, Zdx: bin})
+	ctx := context.Background()
+	within := func(what string, limit time.Duration, f func() (source.Origin, error)) {
+		t.Helper()
+		started := time.Now()
+		origin, err := f()
+		if err != nil || origin != source.OriginLocal {
+			t.Fatalf("%s: %v %v", what, origin, err)
+		}
+		if d := time.Since(started); d > limit {
+			t.Fatalf("%s took %v", what, d)
+		}
+	}
+	fast := wire.ProbeTimeout + 3*time.Second
+	within("agents", fast, func() (source.Origin, error) { _, o, err := s.ActiveAgents(ctx); return o, err })
+	within("threads", 3*time.Second, func() (source.Origin, error) { _, o, err := s.Threads(ctx, "all"); return o, err })
+	within("transcript", 3*time.Second, func() (source.Origin, error) { _, o, err := s.Thread(ctx, "missing-thread", nil); return o, err })
+	within("snapshot", 5*time.Second, func() (source.Origin, error) {
+		snap, o, err := s.Snapshot(ctx)
+		if err == nil && (snap.Config != nil || snap.ConfigError == nil || !strings.Contains(*snap.ConfigError, "did not return")) {
+			err = fmt.Errorf("config %+v error %v", snap.Config, snap.ConfigError)
+		}
+		return o, err
+	})
+	within("usage", 5*time.Second, func() (source.Origin, error) {
+		u, o, err := s.Usage(ctx, 7)
+		if err == nil && (u.ConfigError == nil || u.Days != 7) {
+			err = fmt.Errorf("usage %+v", u)
+		}
+		return o, err
+	})
+	started := time.Now()
+	if _, _, err := s.Workspaces(ctx); err == nil || !strings.Contains(err.Error(), "did not return") || time.Since(started) > 5*time.Second {
+		t.Fatalf("workspaces: %v after %v", err, time.Since(started))
+	}
+}
+
+// buildIndex builds the thread index as the engine would: a local read never
+// builds one.
+func buildIndex(t *testing.T, bin, home string) {
+	t.Helper()
+	cmd := exec.Command(bin, "threads", "reindex")
+	cmd.Dir = home
+	cmd.Env = append(os.Environ(), "ZDX_HOME="+home)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("zdx threads reindex: %v: %s", err, out)
 	}
 }

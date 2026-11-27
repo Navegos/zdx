@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
+	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 	"github.com/tallesborges/zdx/apps/monitor/internal/wire"
 )
 
@@ -81,7 +82,7 @@ func (m *Model) renderServices(width, h int) []string {
 func (m *Model) engineWork(width, h int) []string {
 	if m.status == nil {
 		if err := m.fetch[keyStatus].err; err != nil {
-			return []string{"  " + bad.Render("Not reachable: ") + oneLine(err.Error())}
+			return []string{"  " + warn.Render("Live status unavailable: ") + oneLine(err.Error())}
 		}
 		return []string{"  " + dim.Render("Loading…")}
 	}
@@ -158,7 +159,15 @@ func (m *Model) renderBackground(width, h int) []string {
 		return append([]string{sectionTitle("Background processes", "")}, m.pending(keySnapshot, "background processes")...)
 	}
 	p := m.snapshot.BackgroundProcesses
-	out := []string{sectionTitle("Background processes", count(len(p), "running", "running"))}
+	local := m.fetch[keySnapshot].origin == source.OriginLocal
+	meta := count(len(p), "running", "running")
+	if local {
+		meta = count(len(p), "record", "records") + " on disk"
+	}
+	out := []string{sectionTitle("Background processes", meta)}
+	if len(p) == 0 && local {
+		return append(out, emptyState("No running background record on disk (local read).")...)
+	}
 	if len(p) == 0 {
 		return append(out, emptyState("No background process is running.")...)
 	}

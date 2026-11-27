@@ -214,7 +214,7 @@ pub fn prepare_photo(path: &std::path::Path) -> Result<()> {
 /// # Errors
 /// Returns an error when the request cannot be read or parsed, is not one of
 /// those ops, or fails.
-pub async fn helper(file: &std::path::Path) -> Result<()> {
+pub async fn helper(file: &std::path::Path, local: bool) -> Result<()> {
     use anyhow::{Context as _, bail};
     use zdx_engine::orchestration::helpers;
     use zdx_engine::orchestration::protocol::{Reply, Request};
@@ -225,6 +225,9 @@ pub async fn helper(file: &std::path::Path) -> Result<()> {
         std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?
     };
     let request: Request = serde_json::from_str(&text).context("parse helper request")?;
+    if local && !matches!(request, Request::Catalog(_)) {
+        bail!("`zdx helper --local` takes only a `catalog` request");
+    }
     let reply = match request {
         Request::Generate(request) => Reply::Generated {
             text: helpers::generate(request).await?,
@@ -242,7 +245,15 @@ pub async fn helper(file: &std::path::Path) -> Result<()> {
         // The service knows its managed workers (never resumable, listed on
         // an orchestrator's card); without it nothing runs as a worker.
         request @ Request::Catalog(_) => {
-            if let Some(client) = zdx_engine::orchestration::EngineClient::running() {
+            if local {
+                zdx_engine::observe::enable();
+            }
+            let running = if local {
+                None
+            } else {
+                zdx_engine::orchestration::EngineClient::running()
+            };
+            if let Some(client) = running {
                 zdx_engine::orchestration::client::ok(client.call(&request).await?)?
             } else {
                 let Request::Catalog(query) = request else {

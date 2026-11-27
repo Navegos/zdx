@@ -216,7 +216,19 @@ pub struct Picker {
 /// `invalid` for a bad thread id or a missing one where the scope needs it.
 #[allow(clippy::too_many_lines)] // one projection per scope
 pub fn picker(query: &PickerQuery) -> Result<Picker> {
-    let chat = match chat_config(&query.root) {
+    // An observe-only process (`zdx helper --local`, the monitor's picker
+    // while the engine does not answer) waits for the root's config at most
+    // `bounded::READ_BOUND`; past that the picker names the reason.
+    let loaded = if crate::observe::active() {
+        let root = query.root.clone();
+        super::bounded::start("config", &query.root, move || {
+            chat_config(&root).map_err(anyhow::Error::msg)
+        })
+        .wait()
+    } else {
+        chat_config(&query.root)
+    };
+    let chat = match loaded {
         Ok(config) => config,
         Err(error) => {
             return Ok(Picker {

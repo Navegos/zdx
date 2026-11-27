@@ -61,8 +61,10 @@ pub fn status(name: &str) -> ServiceStatus {
             started: mtime,
         }
     } else {
-        // Stale PID file — clean up
-        let _ = fs::remove_file(&path);
+        // Stale PID file — clean up, unless this process only observes.
+        if !crate::observe::active() {
+            let _ = fs::remove_file(&path);
+        }
         ServiceStatus::Stopped
     }
 }

@@ -2320,6 +2320,7 @@ export const demoMonitor: MonitorResponse = {
     server_enabled: true,
     server_port: 4141,
   },
+  config_error: null,
   subscriptions: (() => {
     const at = (ms: number) => new Date(Date.now() + ms).toISOString();
     const h = 3_600_000;
@@ -2530,5 +2531,6 @@ export function demoUsage(days: number): UsageResponse {
     by_project,
     by_run,
     unindexed_threads: 0,
+    config_error: null,
   };
 }

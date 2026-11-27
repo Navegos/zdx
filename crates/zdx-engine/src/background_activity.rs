@@ -232,6 +232,9 @@ pub fn list_background() -> Vec<BackgroundProcess> {
 }
 
 fn list_in(dir: &Path) -> Vec<BackgroundProcess> {
+    // Observe-only mode ([`crate::observe`]) applies the same reaping and
+    // pruning to what it returns, and writes or removes nothing.
+    let observe = crate::observe::active();
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -244,7 +247,9 @@ fn list_in(dir: &Path) -> Vec<BackgroundProcess> {
         }
         let Some(mut rec) = read_marker_at(&path) else {
             // Corrupt marker — atomic writes mean this should be rare.
-            let _ = fs::remove_file(&path);
+            if !observe {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         };
 
@@ -254,17 +259,21 @@ fn list_in(dir: &Path) -> Vec<BackgroundProcess> {
         if rec.is_running() && matches!(ownership(&rec), Ownership::Gone) {
             rec.exited_at = Some(now_rfc3339());
             rec.exit_code = None;
-            let _ = write_marker_in(dir, &rec);
+            if !observe {
+                let _ = write_marker_in(dir, &rec);
+            }
         }
 
         // Prune aged tombstones (marker + derived log files), all within `dir`.
         if let Some(exited_at) = rec.exited_at.as_deref()
             && tombstone_expired(exited_at)
         {
-            let logs = dir.join("logs");
-            let _ = fs::remove_file(&path);
-            let _ = fs::remove_file(logs.join(format!("{}.out", rec.bg_id)));
-            let _ = fs::remove_file(logs.join(format!("{}.err", rec.bg_id)));
+            if !observe {
+                let logs = dir.join("logs");
+                let _ = fs::remove_file(&path);
+                let _ = fs::remove_file(logs.join(format!("{}.out", rec.bg_id)));
+                let _ = fs::remove_file(logs.join(format!("{}.err", rec.bg_id)));
+            }
             continue;
         }
 

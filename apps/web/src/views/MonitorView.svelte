@@ -311,7 +311,14 @@
         <UsagePane refresh={usageRefresh} />
       {/if}
 
-      {#if show("config")}
+      {#if show("config") && !data.config}
+        <section>
+          <h2 class="sec">Config</h2>
+          <p class="m-0 text-xxs text-muted-foreground">
+            Unavailable: {data.config_error ?? "the config did not load"}
+          </p>
+        </section>
+      {:else if show("config") && data.config}
         <section>
           <h2 class="sec">Config</h2>
           <dl class="rounded-md border border-border bg-card px-2.5 py-2 font-mono text-xxs">

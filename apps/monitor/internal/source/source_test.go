@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/tallesborges/zdx/apps/monitor/internal/sandbox"
 	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 	"github.com/tallesborges/zdx/apps/monitor/internal/wire"
+	"github.com/tallesborges/zdx/apps/shared/socket"
 )
 
 func TestMain(m *testing.M) { os.Exit(sandbox.Main(m.Run)) }
@@ -70,7 +72,7 @@ func TestServicesRunsTheReadOnlyStatusJSON(t *testing.T) {
 		t.Fatalf("got %+v", got)
 	}
 	rec := readRecord(t, record)
-	if !strings.Contains(rec, "args: service status --json") || !strings.Contains(rec, "home: "+home) {
+	if !strings.Contains(rec, "args: service status --json --observe") || !strings.Contains(rec, "home: "+home) {
 		t.Fatalf("record %q", rec)
 	}
 }
@@ -85,7 +87,7 @@ func TestJobsDecodesTheSchedulerView(t *testing.T) {
 	if got.Scheduler.Status != "unavailable" || len(got.Jobs) != 1 || *got.Jobs[0].Schedule.Cron != "0 8 * * *" {
 		t.Fatalf("got %+v", got)
 	}
-	if !strings.Contains(readRecord(t, record), "args: jobs list --scheduler --json") {
+	if !strings.Contains(readRecord(t, record), "args: jobs list --scheduler --json --observe\n") {
 		t.Fatal("wrong command")
 	}
 }
@@ -112,7 +114,7 @@ func TestViewsUseTheSocket(t *testing.T) {
 	svc := fakesvc.Start(t, home, wire.CapMonitorViews)
 	svc.HandleBody(wire.ViewActiveAgents, []any{map[string]any{"pid": 7, "uptime": "3m", "run": map[string]any{"state": "tool", "label": "bash: ls"}}})
 	bin, record := fakeZdx(t, `{}`, 0)
-	agents, origin, err := source.New(source.Config{Root: home, Home: home, Zdx: bin, CLIFallback: true}).ActiveAgents(context.Background())
+	agents, origin, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).ActiveAgents(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -124,33 +126,126 @@ func TestViewsUseTheSocket(t *testing.T) {
 	}
 }
 
-func TestWithoutFallbackAStoppedServiceIsAnError(t *testing.T) {
-	home := tempDir(t, "h")
-	bin, record := fakeZdx(t, `{}`, 0)
-	_, _, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Snapshot(context.Background())
-	if !errors.Is(err, wire.ErrNotRunning) {
-		t.Fatalf("got %v", err)
-	}
-	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("the CLI must not run without --cli-fallback")
-	}
-}
+const localThreads = `{"reply":"view","body":{"threads":[{"id":"t-1","title":"One","root_path":null,"project":null,"age":"2m","telegram_link":null,"workers":null,"is_worker":false,"run":null}]}}`
 
-func TestFallbackRunsZdxViewsWithTheRequest(t *testing.T) {
+// With nothing listening on the socket, a view is read locally at once:
+// `zdx --root ROOT views --local` with the request on stdin.
+func TestAStoppedServiceReadsViewsLocally(t *testing.T) {
 	home, root := tempDir(t, "h"), tempDir(t, "r")
-	bin, record := fakeZdx(t, `{"reply":"view","body":{"threads":[{"id":"t-1","title":"One","root_path":null,"project":null,"age":"2m","telegram_link":null,"workers":null,"is_worker":false,"run":null}]}}`, 0)
-	list, origin, err := source.New(source.Config{Root: root, Home: home, Zdx: bin, CLIFallback: true}).Threads(context.Background(), "workers")
+	bin, record := fakeZdx(t, localThreads, 0)
+	started := time.Now()
+	list, origin, err := source.New(source.Config{Root: root, Home: home, Zdx: bin}).Threads(context.Background(), "workers")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if origin != source.OriginCLI || len(list.Threads) != 1 || list.Threads[0].Title != "One" {
+	if origin != source.OriginLocal || len(list.Threads) != 1 || list.Threads[0].Title != "One" {
 		t.Fatalf("got %v %+v", origin, list)
 	}
+	if d := time.Since(started); d > 3*time.Second {
+		t.Fatalf("took %v", d)
+	}
 	rec := readRecord(t, record)
-	for _, want := range []string{"args: --root " + root + " views --file -", `"op":"threads_list"`, `"kind":"workers"`, "home: " + home} {
+	for _, want := range []string{"args: --root " + root + " views --local --file -", `"op":"threads_list"`, `"kind":"workers"`, "home: " + home} {
 		if !strings.Contains(rec, want) {
 			t.Fatalf("record %q lacks %q", rec, want)
 		}
+	}
+}
+
+// stalledSocket listens on the home's socket path, accepts, and never
+// answers, as a hung engine does.
+func stalledSocket(t *testing.T, home string) {
+	t.Helper()
+	path := source.SocketPath(home)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var conns []net.Conn
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns = append(conns, c)
+		}
+	}()
+	t.Cleanup(func() {
+		ln.Close()
+		<-done
+		for _, c := range conns {
+			c.Close()
+		}
+	})
+}
+
+// A socket that accepts and stays silent costs one status probe, not the
+// 30 s reply budget: the view is read locally, and while the socket stays
+// down later views skip it.
+func TestAStalledSocketReadsViewsLocallyAfterOneProbe(t *testing.T) {
+	home := tempDir(t, "h")
+	stalledSocket(t, home)
+	bin, _ := fakeZdx(t, localThreads, 0)
+	s := source.New(source.Config{Root: home, Home: home, Zdx: bin})
+	started := time.Now()
+	_, origin, err := s.Threads(context.Background(), "all")
+	if err != nil || origin != source.OriginLocal {
+		t.Fatalf("got %v %v", origin, err)
+	}
+	if d := time.Since(started); d > wire.ProbeTimeout+3*time.Second {
+		t.Fatalf("first view took %v", d)
+	}
+	started = time.Now()
+	if _, origin, err := s.Threads(context.Background(), "all"); err != nil || origin != source.OriginLocal {
+		t.Fatalf("again: %v %v", origin, err)
+	}
+	if d := time.Since(started); d > time.Second {
+		t.Fatalf("a known-down socket must be skipped, took %v", d)
+	}
+	if _, err := s.Status(context.Background()); !errors.Is(err, socket.ErrNoAnswer) {
+		t.Fatalf("status: %v", err)
+	}
+}
+
+// A refusal the service answered with is the answer: never retried locally.
+func TestAServiceRefusalIsNotReadLocally(t *testing.T) {
+	home := tempDir(t, "h")
+	svc := fakesvc.Start(t, home, wire.CapThreadViews)
+	svc.Handle(wire.ViewThreadView, func(map[string]any) any {
+		return map[string]any{"reply": "error", "code": "not_found", "message": "Thread not found"}
+	})
+	bin, record := fakeZdx(t, `{}`, 0)
+	_, origin, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Thread(context.Background(), "nope", nil)
+	var se *wire.ServiceError
+	if !errors.As(err, &se) || se.Code != "not_found" || origin != source.OriginSocket {
+		t.Fatalf("got %v %v", origin, err)
+	}
+	if _, err := os.Stat(record); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("a refusal must not run a local read")
+	}
+}
+
+// A service that lacks the view's capability (an older build) is read
+// locally; nothing else is sent to it.
+func TestAServiceWithoutTheViewReadsItLocally(t *testing.T) {
+	home := tempDir(t, "h")
+	svc := fakesvc.Start(t, home, wire.CapThreadViews)
+	bin, record := fakeZdx(t, `{"reply":"view","body":[]}`, 0)
+	_, origin, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).ActiveAgents(context.Background())
+	if err != nil || origin != source.OriginLocal {
+		t.Fatalf("got %v %v", origin, err)
+	}
+	if ops := svc.Ops(); len(ops) != 1 || ops[0] != "status" {
+		t.Fatalf("ops %v", ops)
+	}
+	if !strings.Contains(readRecord(t, record), "views --local") {
+		t.Fatal("no local read")
 	}
 }
 
@@ -244,5 +339,37 @@ func TestCancelKillsTheWholeProcessGroup(t *testing.T) {
 			t.Fatalf("child %d outlived the cancelled call", pid)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+const pickerReply = `{"reply":"catalog","body":{"models":[{"id":"p:a","name":"p:a","specs":{}}],"modes":[]}}`
+
+// While the socket does not answer, the model picker is built here with
+// `zdx helper --local` (never waiting on the service); while it answers,
+// plain `zdx helper` asks the service.
+func TestThePickerGoesLocalOnlyWhileTheSocketIsDown(t *testing.T) {
+	home, root := tempDir(t, "h"), tempDir(t, "r")
+	bin, record := fakeZdx(t, pickerReply, 0)
+	s := source.New(source.Config{Root: root, Home: home, Zdx: bin})
+	if _, err := s.Status(context.Background()); !errors.Is(err, wire.ErrNotRunning) {
+		t.Fatalf("status: %v", err)
+	}
+	p, err := s.Picker(context.Background(), root)
+	if err != nil || len(p.Models) != 1 {
+		t.Fatalf("picker %+v %v", p, err)
+	}
+	if rec := readRecord(t, record); !strings.Contains(rec, "args: helper --local --file -") || !strings.Contains(rec, `"root":"`+root+`"`) {
+		t.Fatalf("record %q", rec)
+	}
+
+	fakesvc.Start(t, home, wire.CapMonitorViews)
+	if _, err := s.Status(context.Background()); err != nil {
+		t.Fatalf("status: %v", err)
+	}
+	if _, err := s.Picker(context.Background(), root); err != nil {
+		t.Fatal(err)
+	}
+	if rec := readRecord(t, record); !strings.Contains(rec, "args: helper --file -") {
+		t.Fatalf("record %q", rec)
 	}
 }

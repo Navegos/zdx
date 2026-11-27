@@ -7,6 +7,7 @@
 //! thread. The CLI and the Telegram bot are clients over the Unix socket in
 //! [`protocol`]. Overview: `docs/ARCHITECTURE.md`, Engine Service.
 
+pub(crate) mod bounded;
 pub mod catalog;
 pub mod client;
 pub mod feedback;

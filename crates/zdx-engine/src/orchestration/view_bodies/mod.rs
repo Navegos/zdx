@@ -76,6 +76,15 @@ impl EngineViews {
         Self::with_client(root, EngineClient::new())
     }
 
+    /// Views built only from files on disk (`zdx views --local`): no live
+    /// worker state, so nothing waits on the service socket. Worker
+    /// listings then hold persisted lineage alone, as when the service is
+    /// down.
+    #[must_use]
+    pub fn local(root: PathBuf) -> Self {
+        Self::new(root, LiveWorkers::Unknown)
+    }
+
     /// Views that read live workers through `client`.
     #[must_use]
     pub fn with_client(root: PathBuf, client: EngineClient) -> Self {
@@ -102,10 +111,11 @@ impl EngineViews {
 /// Blocking reads of live worker state, for bodies that already run on the
 /// blocking pool: from the engine service over its socket (an
 /// unreachable service reads as no live workers), or, inside the service,
-/// from its own worker manager.
+/// from its own worker manager. `Unknown` reads none (`zdx views --local`).
 pub enum LiveWorkers {
     Client(EngineClient),
     Manager(Arc<WorkerManager>),
+    Unknown,
 }
 
 impl LiveWorkers {
@@ -116,6 +126,7 @@ impl LiveWorkers {
                 Some(owner) => manager.list_for_owner(owner),
                 None => manager.list_all(),
             },
+            Self::Unknown => Vec::new(),
         }
     }
 

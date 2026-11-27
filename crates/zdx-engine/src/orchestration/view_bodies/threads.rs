@@ -338,7 +338,13 @@ impl EngineViews {
             }
             .map_err(|error| {
                 tracing::warn!(error = %format!("{error:#}"), "Failed to list Mini App threads");
-                internal("Thread list failed")
+                // An observe-only read has no file-scan fallback, so it names
+                // why the index did not answer.
+                if crate::observe::active() {
+                    internal(&format!("Thread list failed: {error:#}"))
+                } else {
+                    internal("Thread list failed")
+                }
             })?;
 
             // One indexed lookup for the page being rendered, not a corpus scan:

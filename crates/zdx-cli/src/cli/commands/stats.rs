@@ -9,7 +9,8 @@ use zdx_engine::core::usage_stats::{UsageRow, UsageStats};
 /// Runs `zdx stats`: the shared usage report for `days` (all time when
 /// `None`), as text or JSON.
 pub fn run(config: &config::Config, days: Option<u32>, json: bool) -> Result<()> {
-    let report = usage_report::report(&config.model, days).context("aggregate usage stats")?;
+    let report =
+        usage_report::report(Some(&config.model), days).context("aggregate usage stats")?;
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {

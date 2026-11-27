@@ -428,6 +428,9 @@
               {data.unindexed_threads} threads are not in the thread index, so their project and kind
               are unknown.
             {/if}
+            {#if data.config_error}
+              Older usage with no recorded model is unattributed: {data.config_error}
+            {/if}
           </p>
         </div>
       {/if}

@@ -34,17 +34,17 @@
     views root              /Users/example/Documents
     capabilities            thread_views, monitor_views
     tracked threads         3 (threads the service holds state for)
-    cli fallback            off
 
   Data sources
-    Views come from the engine socket; Services and Jobs from `zdx service status --json`
-    and `zdx jobs list --scheduler --json`; Logs from $ZDX_HOME/logs. Nothing here writes.
+    Views come from the engine socket while it answers (status within 2s). Otherwise
+    `zdx views --local` builds them from files on disk for --root (footer "local read") and
+    changes nothing: no index sync, no cache write, no marker cleanup. Thread lists are the index
+    as last updated; usage counts changed threads in memory (refreshed every 5m); no live workers.
+    Config parts of a root whose config does not load within 2s show as unavailable, with the reason.
+    Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;
+    Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:
+    Config edits (`zdx config set-setting`).
     Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),
-    full thread browse and filters, config edits.
-
-
-
-
-
+    full thread browse and filters.
 
  esc close  j/k scroll                                                                                                                                                                      ● connected

@@ -9,6 +9,7 @@ package wire
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/shared/protocol"
@@ -47,6 +48,12 @@ const (
 // ReplyTimeout bounds one reply.
 const ReplyTimeout = socket.ReplyTimeout
 
+// ProbeTimeout bounds a `status` call: the monitor's connection check and
+// the capability check before each view. A healthy service answers it in
+// milliseconds, so a socket that accepts and stays silent counts as
+// unreachable after this, not after ReplyTimeout.
+const ProbeTimeout = 2 * time.Second
+
 // QuotasTimeout is the budget for one in-process quota.Fetch
 // (source.Quotas), which asks every provider account over the network. It
 // is not a socket reply budget.
@@ -54,6 +61,10 @@ const QuotasTimeout = 2 * time.Minute
 
 // ErrNotRunning means nothing listens on the socket. Nothing was sent.
 var ErrNotRunning = socket.ErrNotRunning
+
+// ErrViewStalled wraps a view's missing reply when its status check did
+// answer: the service runs, but this view did not come back in time.
+var ErrViewStalled = errors.New("view not answered")
 
 // ViewCapability is the capability a view op needs, or "" for an unknown op.
 func ViewCapability(op string) string { return protocol.ViewCapability(op) }
@@ -83,18 +94,60 @@ func (c *Client) shared() *socket.Client {
 	return &socket.Client{Socket: c.Socket, ReplyTimeout: c.ReplyTimeout}
 }
 
-// Status returns the service status of every thread.
+// Status returns the service status of every thread, within ProbeTimeout.
 func (c *Client) Status(ctx context.Context) (*StatusReport, error) {
+	ctx, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	defer cancel()
 	report, err := c.shared().Status(ctx, nil)
 	return report, monitorError(err)
 }
 
-// View runs one view after checking its capability; without it nothing is
-// sent (*ErrUnsupported). It asks for status on every call: the service can
-// restart onto another build at any time.
+// View runs one view after checking its capability (within ProbeTimeout);
+// without it nothing is sent (*ErrUnsupported). It asks for status on every
+// call: the service can restart onto another build at any time.
 func (c *Client) View(ctx context.Context, v View) (Output, error) {
-	out, err := c.shared().View(ctx, v)
+	capability := protocol.ViewCapability(v.Op)
+	if capability == "" {
+		return Output{}, fmt.Errorf("%w: unknown view %q", socket.ErrRequestNotSent, v.Op)
+	}
+	probe, cancel := context.WithTimeout(ctx, ProbeTimeout)
+	err := c.shared().Require(probe, capability)
+	cancel()
+	if err != nil {
+		return Output{}, monitorError(err)
+	}
+	line, err := v.Encode()
+	if err != nil {
+		return Output{}, fmt.Errorf("%w: encode request: %w", socket.ErrRequestNotSent, err)
+	}
+	reply, err := c.shared().Call(ctx, line, protocol.ViewBudget(v.Op, c.shared().Budget()))
+	if err != nil {
+		if errors.Is(err, socket.ErrNoAnswer) {
+			err = fmt.Errorf("%w: %w", ErrViewStalled, err)
+		}
+		return Output{}, monitorError(err)
+	}
+	out, err := protocol.DecodeViewReply(reply, v.Op)
 	return out, monitorError(err)
+}
+
+// Unreachable reports whether err means the socket gave no usable answer
+// (nothing listens, the connection failed, no reply in time, or the service
+// lacks the view), as opposed to a refusal the service answered with. A
+// view is read-only, so building it elsewhere after such an error is safe.
+func Unreachable(err error) bool {
+	var unsupported *ErrUnsupported
+	var se *ServiceError
+	switch {
+	case err == nil:
+		return false
+	case errors.As(err, &unsupported):
+		return true
+	case errors.As(err, &se):
+		return false
+	}
+	return errors.Is(err, socket.ErrNotRunning) || errors.Is(err, socket.ErrNoAnswer) ||
+		errors.Is(err, socket.ErrRequestNotSent) || errors.Is(err, socket.ErrRequestOutcomeUnknown)
 }
 
 // monitorError rewords two shared errors for the screen and keeps the

@@ -432,6 +432,10 @@ enum Commands {
         /// JSON file, or `-` for stdin
         #[arg(long, value_name = "FILE", default_value = "-")]
         file: PathBuf,
+        /// Answer a `catalog` request here, never through the engine
+        /// service, and change nothing (as `views --local`)
+        #[arg(long)]
+        local: bool,
     },
     /// Print, as JSON, one read-only view (the Mini App's API bodies): the
     /// request is the socket view op JSON, e.g. `{"op":"thread_view","thread_id":"…"}`
@@ -439,6 +443,12 @@ enum Commands {
         /// JSON file, or `-` for stdin
         #[arg(long, value_name = "FILE", default_value = "-")]
         file: PathBuf,
+        /// Build the view here from files on disk, even while the engine
+        /// service runs, and change nothing: never waits on its socket, reads
+        /// no live worker state, and does not sync the thread index, write the
+        /// usage cache, or clean up stale markers
+        #[arg(long)]
+        local: bool,
     },
 
     /// Read-only dashboard: agents, threads, services, jobs, usage, logs,
@@ -756,6 +766,10 @@ enum ServiceCommands {
         /// Emit machine-readable JSON instead of a text summary
         #[arg(long)]
         json: bool,
+        /// Change nothing: report a stale PID file as stopped and leave it
+        /// in place (the monitor's polling read)
+        #[arg(long)]
+        observe: bool,
     },
     /// Show the tail of a service's captured output
     Logs {
@@ -1012,6 +1026,11 @@ enum JobCommands {
         /// final outcome, newest first
         #[arg(long)]
         archived: bool,
+        /// With `--scheduler`: change nothing while finding the scheduler,
+        /// so a stale scheduler PID file is reported as stopped and left in
+        /// place (the monitor's polling read)
+        #[arg(long, requires = "scheduler")]
+        observe: bool,
     },
     /// Validate job files
     Validate,
@@ -1113,6 +1132,10 @@ enum JobCommands {
         /// Also render each run's prompt, as an attempt does
         #[arg(long)]
         prepare: bool,
+
+        /// With `--scheduler`: change nothing (as `service status --observe`)
+        #[arg(long, requires = "scheduler", conflicts_with = "prepare")]
+        observe: bool,
     },
 }
 
@@ -1454,13 +1477,31 @@ pub fn run() -> Result<()> {
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
-    // Config management commands do not require a healthy or loaded config file
-    // and must remain operational to inspect or repair a broken config.
-    if let Some(Commands::Config { command }) = &cli.command {
-        return dispatch_config(command);
+    // These commands read no merged config, so they run before it loads: an
+    // unreadable, broken, or stalled config layer must not block repairing it,
+    // the monitor, or the service state the monitor shows.
+    match &cli.command {
+        Some(Commands::Config { command }) => return dispatch_config(command),
+        Some(Commands::Monitor { monitor_args }) => {
+            let root = resolve_root(&cli.root, cli.worktree.as_deref())?;
+            return commands::monitor::run(&root, monitor_args);
+        }
+        Some(Commands::Service {
+            command: ServiceCommands::Status { json, observe },
+        }) => {
+            if *observe {
+                zdx_engine::observe::enable();
+            }
+            return commands::service::status(*json);
+        }
+        _ => {}
     }
 
-    let mut config = config::Config::load().context("load config")?;
+    let mut config = if cli.command.as_ref().is_some_and(reads_no_caller_config) {
+        config::Config::default()
+    } else {
+        config::Config::load().context("load config")?
+    };
     apply_system_prompt_override(&mut config, cli.system_prompt.as_deref());
 
     let Cli {
@@ -1494,6 +1535,28 @@ async fn dispatch(cli: Cli) -> Result<()> {
     };
 
     Box::pin(dispatch_command(command, &context)).await
+}
+
+/// Job listings, run history, and the scheduler's settings read job files,
+/// run records, and the scheduler's own config, never the caller's. The
+/// monitor runs them from its own working directory, whose config may not
+/// load. `views` and `helper` load the config of the root a request names,
+/// never the caller's.
+fn reads_no_caller_config(command: &Commands) -> bool {
+    matches!(
+        command,
+        Commands::Jobs {
+            command: JobCommands::List { .. }
+                | JobCommands::Runs { .. }
+                | JobCommands::History { .. }
+                | JobCommands::Resolve {
+                    scheduler: true,
+                    prepare: false,
+                    ..
+                }
+        } | Commands::Views { .. }
+            | Commands::Helper { .. }
+    )
 }
 
 pub(crate) fn apply_system_prompt_override(
@@ -1899,10 +1962,10 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
         }
         Commands::Git { command } => dispatch_git(command, context),
         Commands::Telegram { command } => dispatch_telegram(command, context).await,
-        Commands::Helper { file } => commands::telegram::helper(&file).await,
-        Commands::Views { file } => {
+        Commands::Helper { file, local } => commands::telegram::helper(&file, local).await,
+        Commands::Views { file, local } => {
             let root = resolve_root(context.root, context.worktree_id)?;
-            commands::engine::view(&root, &file).await
+            commands::engine::view(&root, &file, local).await
         }
         Commands::Worktree { command } => dispatch_worktree(command, context),
     }
@@ -1985,7 +2048,7 @@ fn dispatch_service(command: ServiceCommands, context: &DispatchContext<'_>) -> 
         ServiceCommands::Restart { target, force, .. } => {
             commands::service::restart(&target, force)
         }
-        ServiceCommands::Status { json } => commands::service::status(json),
+        ServiceCommands::Status { json, .. } => commands::service::status(json),
         ServiceCommands::RunQueuedRestart { json } => commands::service::run_queued_restart(json),
         ServiceCommands::Logs { target, lines, err } => {
             commands::service::logs(&target, lines, err)
@@ -2187,7 +2250,14 @@ async fn dispatch_jobs(command: JobCommands, context: &DispatchContext<'_>) -> R
         JobCommands::Attempt { result, lock_fd } => {
             return Box::pin(commands::jobs::attempt(&caller, &result, lock_fd)).await;
         }
-        JobCommands::Resolve { scheduler, prepare } => {
+        JobCommands::Resolve {
+            scheduler,
+            prepare,
+            observe,
+        } => {
+            if observe {
+                zdx_engine::observe::enable();
+            }
             return commands::jobs::resolve(&caller, scheduler, prepare);
         }
         JobCommands::History { name, limit, json } => {
@@ -2197,10 +2267,12 @@ async fn dispatch_jobs(command: JobCommands, context: &DispatchContext<'_>) -> R
             json,
             scheduler,
             archived,
+            observe,
         } => std::iter::once("list".into())
             .chain(flag(json, "--json"))
             .chain(flag(scheduler, "--scheduler"))
             .chain(flag(archived, "--archived"))
+            .chain(flag(observe, "--observe"))
             .collect(),
         JobCommands::Validate => vec!["validate".into()],
         JobCommands::Scheduler { poll_interval_secs } => vec![

@@ -14,6 +14,7 @@ use crate::background_activity;
 use crate::config::{Config, paths};
 use crate::core::usage_report::{self, ProjectUsage, RunUsage, UsageReport};
 use crate::core::usage_stats::{DailyUsage, UsageCounts};
+use crate::orchestration::bounded;
 use crate::orchestration::views::ViewError;
 use crate::service::{self, Service};
 use crate::workspace_config::{self, WorkspaceReport};
@@ -26,7 +27,10 @@ pub struct MonitorResponse {
     services: Vec<MonitorService>,
     active_agents: Vec<MonitorAgent>,
     background_processes: Vec<MonitorBackgroundProcess>,
-    config: MonitorConfig,
+    /// Null when the root's config does not load in time; `config_error`
+    /// says why. Services and background processes never wait on it.
+    config: Option<MonitorConfig>,
+    config_error: Option<String>,
     /// Quotas are not part of the snapshot: always `[]`, `"pending"` and
     /// null here, and the surface overlays its own (the gateway's quota cache
     /// sets `"ready"`, `"pending"` or `"stale"` and the age). The client must
@@ -115,6 +119,10 @@ pub struct UsageResponse {
     by_project: Vec<ProjectUsage>,
     by_run: Vec<RunUsage>,
     unindexed_threads: usize,
+    /// Set when the root's config did not load in time: usage without a
+    /// recorded or thread model is then unattributed (provider `""`), not
+    /// credited to a guessed default model.
+    config_error: Option<String>,
 }
 
 /// Longest usage window, in days.
@@ -154,8 +162,12 @@ impl EngineViews {
     pub async fn workspaces(&self) -> Result<WorkspacesResponse, ViewError> {
         let root = self.root.clone();
         tokio::task::spawn_blocking(move || {
-            workspace_config::report(Some(&root))
-                .map(|workspaces| (workspaces, workspace_config::global_report()))
+            let read_root = root.clone();
+            bounded::start("workspace configs", &root, move || {
+                workspace_config::report(Some(&read_root))
+                    .map(|workspaces| (workspaces, workspace_config::global_report()))
+            })
+            .wait()
         })
         .await
         .map_err(|error| {
@@ -164,8 +176,8 @@ impl EngineViews {
         })?
         .map(|(workspaces, global)| WorkspacesResponse { workspaces, global })
         .map_err(|error| {
-            tracing::warn!(error = %format!("{error:#}"), "Failed to list Mini App workspaces");
-            internal("Workspaces unavailable")
+            tracing::warn!(%error, "Failed to list Mini App workspaces");
+            internal(&format!("Workspaces unavailable: {error}"))
         })
     }
 
@@ -191,19 +203,27 @@ impl EngineViews {
         }
         let root = self.root.clone();
         let response = tokio::task::spawn_blocking(move || {
-            let config = Config::load_layered(&paths::config_layer_paths_for(&root))?;
-            usage_report::report(&config.model, Some(days))
+            let (model, config_error) = match root_config(&root).wait() {
+                Ok(config) => (Some(config.model), None),
+                Err(error) => (None, Some(error)),
+            };
+            usage_report::report(model.as_deref(), Some(days))
+                .map(|report| usage_response(days, report, config_error))
         })
         .await
         .map_err(|error| {
             tracing::warn!(%error, "Mini App usage task failed");
             internal("Usage unavailable")
         })?
-        .map(|report| usage_response(days, report))
         .map_err(|error| {
             tracing::warn!(error = %format!("{error:#}"), "Mini App usage aggregation failed");
             internal("Usage unavailable")
         })?;
+        // Without the config the attribution is partial: read it again next
+        // time instead of holding it for the cache window.
+        if response.config_error.is_some() {
+            return Ok(response);
+        }
         cache.insert(
             days,
             CachedUsage {
@@ -225,10 +245,6 @@ impl EngineViews {
             .await
             .map_err(|error| {
                 tracing::warn!(%error, "View task failed");
-                internal("Monitor snapshot unavailable")
-            })?
-            .map_err(|error| {
-                tracing::warn!(error = %format!("{error:#}"), "Failed to build monitor view");
                 internal("Monitor snapshot unavailable")
             })
     }
@@ -269,8 +285,16 @@ fn active_monitor_agents() -> Vec<MonitorAgent> {
         .collect()
 }
 
-fn build_monitor_response(root: &std::path::Path) -> anyhow::Result<MonitorResponse> {
-    let config = Config::load_layered(&paths::config_layer_paths_for(root))?;
+/// Starts loading the merged config of `root` (global layer, then its
+/// workspace layers), bounded by [`bounded::READ_BOUND`].
+fn root_config(root: &std::path::Path) -> bounded::Pending<Config> {
+    let layers = paths::config_layer_paths_for(root);
+    bounded::start("config", root, move || Config::load_layered(&layers))
+}
+
+fn build_monitor_response(root: &std::path::Path) -> MonitorResponse {
+    // Started first and waited for last, so the rest never waits on it.
+    let config = root_config(root);
     let services = Service::ALL
         .into_iter()
         .map(|service| {
@@ -300,18 +324,23 @@ fn build_monitor_response(root: &std::path::Path) -> anyhow::Result<MonitorRespo
         })
         .collect();
 
-    Ok(MonitorResponse {
+    let (config, config_error) = match config.wait() {
+        Ok(config) => (Some(monitor_config(&config)), None),
+        Err(error) => (None, Some(error)),
+    };
+    MonitorResponse {
         generated_at: chrono::Utc::now().to_rfc3339(),
         services,
         // A view of its own (`active_agents`): run markers go stale long
         // before the rest of the snapshot, so a surface reads them fresh.
         active_agents: Vec::new(),
         background_processes,
-        config: monitor_config(&config),
+        config,
+        config_error,
         subscriptions: [],
         subscriptions_status: "pending",
         subscriptions_age: None,
-    })
+    }
 }
 
 fn monitor_config(config: &Config) -> MonitorConfig {
@@ -350,7 +379,7 @@ fn monitor_config(config: &Config) -> MonitorConfig {
     }
 }
 
-fn usage_response(days: u32, report: UsageReport) -> UsageResponse {
+fn usage_response(days: u32, report: UsageReport, config_error: Option<String>) -> UsageResponse {
     let row = |item: crate::core::usage_stats::UsageRow| {
         let tokens = item.tokens();
         MonitorUsageRow {
@@ -383,6 +412,7 @@ fn usage_response(days: u32, report: UsageReport) -> UsageResponse {
         by_project: report.by_project,
         by_run: report.by_run,
         unindexed_threads: report.unindexed_threads,
+        config_error,
     }
 }
 

@@ -1,10 +1,13 @@
 // Package source fetches what the monitor shows. Views come from the
-// engine socket; with CLIFallback they come from `zdx views` while the
-// service is down. Subscription quotas are read here directly (shared quota
+// engine socket while it answers, else from `zdx views --local`, which
+// builds them from files on disk without waiting on the socket and changes
+// nothing there (no index sync, cache write, or marker cleanup).
+// Subscription quotas are read here directly (shared quota
 // package: oauth.json read-only, then each provider over HTTPS), with or
 // without the service. Service state and scheduler jobs come from their
 // read-only CLI JSON (`zdx service status --json`, `zdx jobs list --scheduler
-// --json`). Logs are read from the rolling log files. Nothing here writes,
+// --json`). Logs are read from the rolling log files. Besides Config tab
+// edits (`zdx config set-setting|reset-setting`), nothing here writes,
 // starts, or stops anything.
 package source
 
@@ -18,6 +21,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
@@ -32,14 +36,28 @@ type Origin string
 const (
 	// OriginSocket: the running engine service answered.
 	OriginSocket Origin = "socket"
-	// OriginCLI: `zdx views` built the view in its own process.
-	OriginCLI Origin = "cli"
+	// OriginLocal: `zdx views --local` built the view from files on disk,
+	// in its own process, without changing them: a local snapshot with no
+	// live engine state; index-backed lists are as of the last index sync.
+	OriginLocal Origin = "local"
 	// OriginDirect: the monitor read it itself (subscription quotas).
 	OriginDirect Origin = "direct"
 )
 
 // CLITimeout bounds one CLI call.
 const CLITimeout = 60 * time.Second
+
+// SocketViewTimeout bounds one view over the socket once its status check
+// answered, so a local read still fits in the fetch budget after it.
+const SocketViewTimeout = 15 * time.Second
+
+// ViewTimeout is the budget of one view fetch: the socket try, then a local
+// read.
+const ViewTimeout = wire.ProbeTimeout + SocketViewTimeout + 30*time.Second
+
+// stalledFor is how long views skip a socket whose status answers but whose
+// view did not.
+const stalledFor = 30 * time.Second
 
 // maxCLIOutput bounds what the monitor reads from one CLI call.
 const maxCLIOutput = 32 << 20
@@ -58,16 +76,49 @@ type Config struct {
 	// Quota overrides the quota fetch's HTTP client, endpoints, environment,
 	// and clock (tests). Home and Version always come from this Config.
 	Quota quota.Options
-	// CLIFallback lets views run through `zdx views` when the socket has no
-	// listener. Off by default: an in-process view refreshes the derived
-	// caches (thread index, usage cache) in this process.
-	CLIFallback bool
 }
 
 // Source is the production backend.
 type Source struct {
 	cfg    Config
 	client *wire.Client
+
+	// mu guards the socket's last known state, shared by concurrent
+	// fetches.
+	mu sync.Mutex
+	// down: the last status check or view got no usable answer. Views then
+	// go local at once; the next status check that answers clears it.
+	down bool
+	// stalledUntil: a view got no answer although status did; views go
+	// local until then.
+	stalledUntil time.Time
+
+	// children counts the zdx children started and not yet reaped; stuck
+	// counts those among them that were killed and still had not exited
+	// after reapGrace. Guarded by mu.
+	children, stuck int
+	// wait reaps one child; nil means cmd.Wait (tests replace it).
+	wait func(*exec.Cmd) error
+}
+
+// maxChildren bounds the zdx children one monitor has started and not yet
+// reaped. Each fetch key runs one at a time, so a healthy monitor stays far
+// below it; it only binds when killed children do not exit.
+const maxChildren = 10
+
+// reapGrace is how long a fetch waits for a cancelled or timed-out child to
+// exit before it reports the child as left running and returns.
+const reapGrace = 3 * time.Second
+
+// reserve counts one more child, or explains why none may start.
+func (s *Source) reserve(what string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.children >= maxChildren {
+		return fmt.Errorf("zdx %s: not started: %d zdx processes this monitor started have not exited yet (%d killed and still running)", what, s.children, s.stuck)
+	}
+	s.children++
+	return nil
 }
 
 // New returns a Source for cfg.
@@ -81,30 +132,54 @@ func SocketPath(home string) string { return wire.SocketPath(home) }
 // Config returns the source's settings.
 func (s *Source) Config() Config { return s.cfg }
 
-// Status asks the service for its status.
+// Status asks the service for its status (within wire.ProbeTimeout) and
+// records whether the socket answers.
 func (s *Source) Status(ctx context.Context) (*wire.StatusReport, error) {
-	return s.client.Status(ctx)
+	report, err := s.client.Status(ctx)
+	if ctx.Err() == nil {
+		s.mu.Lock()
+		s.down = err != nil
+		s.mu.Unlock()
+	}
+	return report, err
 }
 
-// View runs one view and returns its body and where it came from.
+// local reports whether views skip the socket now.
+func (s *Source) local() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.down || time.Now().Before(s.stalledUntil)
+}
+
+// View runs one view and returns its body and where it came from: the
+// socket while it answers, else a local read. A refusal the service
+// answered with is the answer; it is never retried locally.
 func (s *Source) View(ctx context.Context, v wire.View) (wire.Output, Origin, error) {
-	out, err := s.client.View(ctx, v)
-	if err == nil {
-		return out, OriginSocket, nil
+	if !s.local() {
+		sctx, cancel := context.WithTimeout(ctx, wire.ProbeTimeout+SocketViewTimeout)
+		out, err := s.client.View(sctx, v)
+		cancel()
+		if err == nil || !wire.Unreachable(err) || ctx.Err() != nil {
+			return out, OriginSocket, err
+		}
+		s.mu.Lock()
+		if errors.Is(err, wire.ErrViewStalled) {
+			s.stalledUntil = time.Now().Add(stalledFor)
+		} else {
+			s.down = true
+		}
+		s.mu.Unlock()
 	}
-	if !s.cfg.CLIFallback || !errors.Is(err, wire.ErrNotRunning) {
-		return wire.Output{}, OriginSocket, err
-	}
-	out, err = s.cliView(ctx, v)
-	return out, OriginCLI, err
+	out, err := s.localView(ctx, v)
+	return out, OriginLocal, err
 }
 
-func (s *Source) cliView(ctx context.Context, v wire.View) (wire.Output, error) {
+func (s *Source) localView(ctx context.Context, v wire.View) (wire.Output, error) {
 	line, err := v.Encode()
 	if err != nil {
 		return wire.Output{}, err
 	}
-	stdout, err := s.run(ctx, line, "--root", s.cfg.Root, "views", "--file", "-")
+	stdout, err := s.run(ctx, line, "--root", s.cfg.Root, "views", "--local", "--file", "-")
 	if err != nil {
 		return wire.Output{}, err
 	}
@@ -129,7 +204,55 @@ func (s *Source) run(ctx context.Context, stdin []byte, args ...string) ([]byte,
 	var stdout, stderr limitedBuffer
 	stdout.limit, stderr.limit = maxCLIOutput, 64<<10
 	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-	err := cmd.Run()
+	what := strings.Join(args, " ")
+	if err := s.reserve(what); err != nil {
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		s.mu.Lock()
+		s.children--
+		s.mu.Unlock()
+		return nil, fmt.Errorf("zdx %s: %w", what, err)
+	}
+	wait := s.wait
+	if wait == nil {
+		wait = (*exec.Cmd).Wait
+	}
+	done := make(chan error, 1)
+	var reaped, abandoned bool // guarded by s.mu
+	go func() {
+		err := wait(cmd)
+		s.mu.Lock()
+		reaped = true
+		s.children--
+		if abandoned {
+			s.stuck--
+		}
+		s.mu.Unlock()
+		done <- err
+	}()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		// The context's Cancel kills the child's group; give it reapGrace
+		// to exit, then leave it to the reaper above and say so.
+		select {
+		case err = <-done:
+		case <-time.After(reapGrace):
+			s.mu.Lock()
+			left := !reaped
+			if left {
+				abandoned = true
+				s.stuck++
+			}
+			s.mu.Unlock()
+			if left {
+				return nil, fmt.Errorf("zdx %s: %w; pid %d was killed and has not exited yet", what, ctx.Err(), cmd.Process.Pid)
+			}
+			err = <-done
+		}
+	}
 	if stdout.over {
 		return nil, fmt.Errorf("zdx %s: output over %d bytes", args[0], maxCLIOutput)
 	}
@@ -181,19 +304,21 @@ func decode[T any](body []byte, what string) (T, error) {
 	return v, nil
 }
 
-// Services runs `zdx service status --json`: launchd and pidfile state
-// without the engine, so a stopped engine still shows.
+// Services runs `zdx service status --json --observe`: launchd and pidfile
+// state without the engine, so a stopped engine still shows. `--observe`
+// leaves a stale PID file in place (plain `zdx service status` removes it).
 func (s *Source) Services(ctx context.Context) (data.ServiceStatus, error) {
-	out, err := s.run(ctx, nil, "service", "status", "--json")
+	out, err := s.run(ctx, nil, "service", "status", "--json", "--observe")
 	if err != nil {
 		return data.ServiceStatus{}, err
 	}
 	return decode[data.ServiceStatus](out, "service status")
 }
 
-// Jobs runs `zdx jobs list --scheduler --json`.
+// Jobs runs `zdx jobs list --scheduler --json --observe`. `--observe`
+// leaves a stale scheduler PID file in place; it still reads as stopped.
 func (s *Source) Jobs(ctx context.Context) (data.SchedulerJobs, error) {
-	out, err := s.run(ctx, nil, "jobs", "list", "--scheduler", "--json")
+	out, err := s.run(ctx, nil, "jobs", "list", "--scheduler", "--json", "--observe")
 	if err != nil {
 		return data.SchedulerJobs{}, err
 	}
@@ -272,13 +397,20 @@ func (s *Source) QuotaHistory(now time.Time) ([]data.QuotaHistory, error) {
 	return quota.DailyHistory(samples, now, days), nil
 }
 
-// Picker runs `zdx helper` for the catalog model picker of root.
+// Picker runs `zdx helper` for the catalog model picker of root. While the
+// socket does not answer it runs `zdx helper --local`: built here, never
+// through the service, with the root's config bounded to 2 s (a config that
+// does not load is the picker's config error, never a guessed model).
 func (s *Source) Picker(ctx context.Context, root string) (data.Picker, error) {
 	req, err := json.Marshal(map[string]string{"op": "catalog", "kind": "picker", "root": root, "scope": "general"})
 	if err != nil {
 		return data.Picker{}, err
 	}
-	out, err := s.run(ctx, req, "helper", "--file", "-")
+	args := []string{"helper", "--file", "-"}
+	if s.local() {
+		args = []string{"helper", "--local", "--file", "-"}
+	}
+	out, err := s.run(ctx, req, args...)
 	if err != nil {
 		return data.Picker{}, err
 	}

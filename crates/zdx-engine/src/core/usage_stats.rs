@@ -249,10 +249,13 @@ impl ThreadUsageRow {
 /// in the thread file of the run that made the request (a child run's usage is
 /// never copied into its parent), so the rows never count a request twice.
 ///
+/// `default_model` `None` leaves usage without a recorded or thread model
+/// unattributed (provider `""`) instead of crediting a guessed model.
+///
 /// # Errors
 /// Same as [`aggregate_usage`].
 pub fn aggregate_usage_by_thread(
-    default_model: &str,
+    default_model: Option<&str>,
     since_day: Option<i32>,
 ) -> Result<(UsageStats, Vec<ThreadUsageRow>)> {
     aggregate_at(
@@ -314,7 +317,14 @@ fn aggregate_usage_at(
     default_model: &str,
     since_day: Option<i32>,
 ) -> Result<UsageStats> {
-    aggregate_at(threads_dir, cache_path, default_model, since_day, false).map(|(stats, _)| stats)
+    aggregate_at(
+        threads_dir,
+        cache_path,
+        Some(default_model),
+        since_day,
+        false,
+    )
+    .map(|(stats, _)| stats)
 }
 
 /// Shared entry: cache first, full scan as the fallback. Per-thread rows are
@@ -322,7 +332,7 @@ fn aggregate_usage_at(
 fn aggregate_at(
     threads_dir: &Path,
     cache_path: &Path,
-    default_model: &str,
+    default_model: Option<&str>,
     since_day: Option<i32>,
     by_thread: bool,
 ) -> Result<(UsageStats, Vec<ThreadUsageRow>)> {
@@ -339,7 +349,7 @@ fn aggregate_at(
 /// cannot be opened.
 fn aggregate_scan_all(
     threads_dir: &Path,
-    default_model: &str,
+    default_model: Option<&str>,
     since_day: Option<i32>,
     by_thread: bool,
 ) -> Result<(UsageStats, Vec<ThreadUsageRow>)> {
@@ -353,7 +363,7 @@ fn aggregate_scan_all(
         match scan_thread_file(&file.path) {
             Ok(scan) => {
                 threads_scanned += 1;
-                let buckets = resolve_thread_buckets(&scan, Some(default_model));
+                let buckets = resolve_thread_buckets(&scan, default_model);
                 for (key, bucket) in &buckets {
                     all_days.entry(key.clone()).or_default().merge(bucket);
                 }
@@ -404,7 +414,9 @@ fn thread_row(
 /// Falls back to the directory walk when `threads_dir` is not the configured
 /// one (tests point it at a temp dir) or when the index is unavailable.
 fn thread_file_tokens(threads_dir: &Path) -> Result<Vec<thread_index::IndexedThreadFile>> {
-    if threads_dir == paths::threads_dir() {
+    // Observe-only reads do not sync the index, so its tokens can be old:
+    // walk the directory instead.
+    if threads_dir == paths::threads_dir() && !crate::observe::active() {
         match thread_index::indexed_thread_files() {
             Ok(files) => return Ok(files),
             Err(err) => {
@@ -427,12 +439,16 @@ fn thread_file_tokens(threads_dir: &Path) -> Result<Vec<thread_index::IndexedThr
 fn aggregate_cached(
     threads_dir: &Path,
     cache_path: &Path,
-    default_model: &str,
+    default_model: Option<&str>,
     since_day: Option<i32>,
     by_thread: bool,
 ) -> Result<(UsageStats, Vec<ThreadUsageRow>)> {
     let files = thread_file_tokens(threads_dir)?;
-    let conn = open_cache(cache_path)?;
+    let conn = if crate::observe::active() {
+        open_cache_copy(cache_path)?
+    } else {
+        open_cache(cache_path)?
+    };
     ensure_cache_valid(&conn)?;
 
     let cached_meta = load_thread_meta(&conn)?;
@@ -509,7 +525,10 @@ fn aggregate_cached(
     // One read transaction, so totals and the daily series come from the same
     // snapshot even while another caller commits.
     let tx = conn.unchecked_transaction()?;
-    let default_key = default_attribution(default_model);
+    let default_key = default_model.map_or_else(
+        || (UNATTRIBUTED_PROVIDER.to_string(), String::new()),
+        default_attribution,
+    );
     let raw = load_all_buckets(&tx, since_day, &default_key)?;
     let today = today_utc();
     let rows = load_daily_rows(&tx, since_day.map(|since| previous_start(since, today)))?;
@@ -764,6 +783,57 @@ fn open_cache(path: &Path) -> Result<Connection> {
         }
         Err(err) => Err(err),
     }
+}
+
+/// An in-memory copy of the cache at `path` for observe-only mode: the sync
+/// below then brings the copy, never the file, up to date. A missing,
+/// unreadable, or other-schema cache is an empty copy, so every thread is
+/// scanned in memory.
+fn open_cache_copy(path: &Path) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+
+    let conn = Connection::open_in_memory_with_flags(
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    conn.execute_batch(CREATE_META_SQL)?;
+    if !path.exists() {
+        return Ok(conn);
+    }
+    let mode = if path.with_extension("sqlite-wal").exists() {
+        "mode=ro"
+    } else {
+        "immutable=1"
+    };
+    let uri = format!("{}?{mode}", crate::observe::sqlite_uri(path));
+    conn.execute("ATTACH DATABASE ?1 AS disk", [uri])?;
+    let copied = (|| -> Result<bool> {
+        let version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM disk.cache_meta WHERE key = 'schema_version'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if version.as_deref() != Some(CACHE_SCHEMA_VERSION) {
+            return Ok(false);
+        }
+        conn.execute_batch(CREATE_DATA_SQL)?;
+        conn.execute_batch(
+            "INSERT INTO main.thread_meta SELECT * FROM disk.thread_meta;
+             INSERT INTO main.thread_usage SELECT * FROM disk.thread_usage;",
+        )?;
+        write_meta(&conn, "schema_version", CACHE_SCHEMA_VERSION)?;
+        Ok(true)
+    })();
+    conn.execute_batch("DETACH DATABASE disk")?;
+    match copied {
+        Ok(true) => {}
+        Ok(false) => tracing::debug!("usage cache has another schema; scanning in memory"),
+        Err(err) => tracing::debug!("usage cache unreadable ({err:#}); scanning in memory"),
+    }
+    Ok(conn)
 }
 
 /// True only for errors that mean the file isn't a usable `SQLite` database
@@ -1400,9 +1470,9 @@ mod tests {
 
         let since = Some(today_utc() - 6);
         let (cached_stats, mut cached) =
-            aggregate_cached(&threads, &cache, "claude-opus-4-8", since, true).unwrap();
+            aggregate_cached(&threads, &cache, Some("claude-opus-4-8"), since, true).unwrap();
         let (scanned_stats, mut scanned) =
-            aggregate_scan_all(&threads, "claude-opus-4-8", since, true).unwrap();
+            aggregate_scan_all(&threads, Some("claude-opus-4-8"), since, true).unwrap();
         cached.sort_by(|x, y| (&x.thread_id, &x.model).cmp(&(&y.thread_id, &y.model)));
         scanned.sort_by(|x, y| (&x.thread_id, &x.model).cmp(&(&y.thread_id, &y.model)));
         assert_eq!(cached, scanned);
@@ -1423,7 +1493,7 @@ mod tests {
 
         // Without `by_thread` no rows are collected.
         let (_, none) =
-            aggregate_cached(&threads, &cache, "claude-opus-4-8", since, false).unwrap();
+            aggregate_cached(&threads, &cache, Some("claude-opus-4-8"), since, false).unwrap();
         assert!(none.is_empty());
     }
 
@@ -1655,7 +1725,7 @@ mod tests {
                         barrier.wait();
                         // Not `aggregate_usage_at`: a fallback scan would hide a
                         // cache failure behind a correct result.
-                        let (stats, _) = aggregate_cached(threads, cache, model, None, false)
+                        let (stats, _) = aggregate_cached(threads, cache, Some(model), None, false)
                             .unwrap_or_else(|err| panic!("{model}: {err:#}"));
                         (
                             stats.totals.input,
@@ -1816,7 +1886,7 @@ mod tests {
         let cached =
             aggregate_usage_at(&threads, &cache, "claude-cli:claude-opus-4-8", since).unwrap();
         let (scanned, _) =
-            aggregate_scan_all(&threads, "claude-cli:claude-opus-4-8", since, false).unwrap();
+            aggregate_scan_all(&threads, Some("claude-cli:claude-opus-4-8"), since, false).unwrap();
         assert_eq!(cached.daily, scanned.daily);
         assert_eq!(cached.previous, scanned.previous);
 
@@ -2050,7 +2120,7 @@ mod tests {
                             let result = aggregate_cached(
                                 threads,
                                 cache,
-                                model,
+                                Some(model),
                                 Some(today_utc() - 29),
                                 false,
                             );

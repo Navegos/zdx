@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
@@ -145,7 +145,13 @@ pub fn reset_cache_for_test() {
 fn with_conn<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let mut guard = CONNECTION.lock().unwrap_or_else(PoisonError::into_inner);
     if guard.is_none() {
-        *guard = Some(open(&db_path())?);
+        let path = db_path();
+        let conn = if crate::observe::active() {
+            open_observed(&path)?
+        } else {
+            open(&path)?
+        };
+        *guard = Some(conn);
     }
     f(guard.as_ref().expect("connection opened above"))
 }
@@ -177,6 +183,10 @@ static LAST_META_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
 /// otherwise indexed read path: when a caller (the Mini App, the TUI) stalls,
 /// this line is what says whether it was waiting on the index.
 fn sync_if_stale(conn: &Connection, scope: SyncScope) -> Result<()> {
+    // Observe-only reads take the index as it is: no sync, no write.
+    if crate::observe::active() {
+        return Ok(());
+    }
     let slot = match scope {
         SyncScope::Meta => &LAST_META_SYNC,
         SyncScope::Full => &LAST_SYNC,
@@ -1502,6 +1512,46 @@ fn try_open(path: &Path) -> Result<Connection> {
         open_configured(path)?
     };
     conn.execute_batch(CREATE_SQL)?;
+    Ok(conn)
+}
+
+/// Opens the index read-only for observe-only mode: never creates, migrates,
+/// or recreates it. With no `-wal` file nobody has it open for writing, so
+/// it is opened `immutable` (`SQLite` then creates no `-wal`/`-shm` files);
+/// otherwise it is read through the writer's WAL. A missing index or one
+/// built by another schema version is an error, not a rebuild.
+fn open_observed(path: &Path) -> Result<Connection> {
+    use rusqlite::OpenFlags;
+
+    if !path.exists() {
+        bail!(
+            "the thread index {} is not built yet (it is built by the engine service or `zdx threads reindex`)",
+            path.display()
+        );
+    }
+    let wal = path.with_extension("sqlite-wal");
+    let mode = if wal.exists() {
+        "mode=ro"
+    } else {
+        "immutable=1"
+    };
+    let uri = format!("{}?{mode}", crate::observe::sqlite_uri(path));
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .with_context(|| format!("open the thread index {} read-only", path.display()))?;
+    conn.execute_batch("PRAGMA busy_timeout=5000;")?;
+    let version = read_meta(&conn, "schema_version")?;
+    if version.as_deref() != Some(SCHEMA_VERSION) {
+        bail!(
+            "the thread index {} has schema {} and this zdx reads {SCHEMA_VERSION}; it is rebuilt by the engine service or `zdx threads reindex`",
+            path.display(),
+            version.as_deref().unwrap_or("none")
+        );
+    }
     Ok(conn)
 }
 

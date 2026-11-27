@@ -137,7 +137,7 @@ func (b *Backend) Services(ctx context.Context) (data.ServiceStatus, error) {
 }
 
 func (b *Backend) snapshot() data.Snapshot {
-	s := data.Snapshot{GeneratedAt: b.at(0), Config: data.MonitorConfig{
+	s := data.Snapshot{GeneratedAt: b.at(0), Config: &data.MonitorConfig{
 		Model: "claude-cli:claude-opus-5-5@high", ModelMode: ptr("mode:deep"), Thinking: "high", ModeCount: 3, SubagentsEnabled: true, ServerPort: 4141,
 		HelperModels: []data.HelperModel{{Role: "title", Model: "gemini:gemini-3.5-flash-lite"}},
 	}}

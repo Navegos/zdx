@@ -120,7 +120,7 @@ func chartGroups(days []data.DailyUsage, metric usageMetric) []chartGroup {
 			style = spareColors[spare%len(spareColors)]
 			spare++
 		}
-		groups = append(groups, chartGroup{name: quota.ProviderDisplay(id), style: style, providers: map[string]bool{id: true}, total: totals[id]})
+		groups = append(groups, chartGroup{name: dailyProviderName(id), style: style, providers: map[string]bool{id: true}, total: totals[id]})
 	}
 	return groups
 }
@@ -360,4 +360,11 @@ func compactDaily(days []data.DailyUsage, metric usageMetric, width int) string 
 		b.WriteRune(bars[i])
 	}
 	return fit("  "+accent.Render(b.String())+dim.Render("  "+first+" – "+last), width)
+}
+
+func dailyProviderName(id string) string {
+	if id == "" {
+		return providerName(id)
+	}
+	return quota.ProviderDisplay(id)
 }

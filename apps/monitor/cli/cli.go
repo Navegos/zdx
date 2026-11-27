@@ -1,6 +1,7 @@
 // Package cli is `zdx-go monitor`, a read-only terminal dashboard for ZDX: services,
 // active agents, threads and transcripts, jobs, usage, logs, background
-// processes, and config. It reads the engine socket's views and a few
+// processes, and config. It reads the engine socket's views (or, while the
+// socket does not answer, the same views built from files on disk) and a few
 // read-only CLI JSON commands; it never starts a bot, an engine, or a
 // service.
 package cli
@@ -32,8 +33,8 @@ Read-only ZDX dashboard (Bubble Tea).
   --zdx PATH       zdx binary for read-only CLI JSON (default: $ZDX_BIN, else zdx on PATH)
   --zdx-version V  zdx version for provider requests (default: the version this
                    binary was built with; a plain go build or go run has none)
-  --cli-fallback   while the engine service is down, build views with
-                   'zdx views' in its own process (refreshes derived caches)
+  --cli-fallback   no effect: while the engine service does not answer, views
+                   are always built from files on disk ('zdx views --local')
 `
 
 type options struct {
@@ -118,8 +119,8 @@ func run(o options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	// Cancelling stops every running fetch: sockets close, CLI children die.
 	defer cancel()
-	src := source.New(source.Config{Root: o.root, Home: o.home, Zdx: o.zdx, ZdxVersion: o.zdxVersion, CLIFallback: o.cliFallback})
-	model := ui.New(ctx, src, ui.Options{Root: o.root, Home: o.home, CLIFallback: o.cliFallback})
+	src := source.New(source.Config{Root: o.root, Home: o.home, Zdx: o.zdx, ZdxVersion: o.zdxVersion})
+	model := ui.New(ctx, src, ui.Options{Root: o.root, Home: o.home})
 	_, err := tea.NewProgram(model, tea.WithContext(ctx)).Run()
 	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
 		return nil

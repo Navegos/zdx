@@ -28,13 +28,14 @@ func TestMain(m *testing.M) {
 
 // fake is a Backend with per-call hooks and call counters.
 type fake struct {
-	mu      sync.Mutex
-	calls   map[string]int
-	agents  func(ctx context.Context) ([]data.Agent, error)
-	threads func(ctx context.Context, kind string) (data.ThreadList, error)
-	thread  func(ctx context.Context, id string, after *uint64) (data.Thread, error)
-	status  func(ctx context.Context) (*wire.StatusReport, error)
-	logs    func(index, lines int, prev source.LogStamp) (source.LogTail, error)
+	mu       sync.Mutex
+	calls    map[string]int
+	agents   func(ctx context.Context) ([]data.Agent, error)
+	threads  func(ctx context.Context, kind string) (data.ThreadList, error)
+	thread   func(ctx context.Context, id string, after *uint64) (data.Thread, error)
+	status   func(ctx context.Context) (*wire.StatusReport, error)
+	services func(ctx context.Context) (data.ServiceStatus, error)
+	logs     func(index, lines int, prev source.LogStamp) (source.LogTail, error)
 
 	trajectory func(id string) (data.Trajectory, error)
 }
@@ -67,8 +68,11 @@ func (f *fake) Status(ctx context.Context) (*wire.StatusReport, error) {
 func modernStatus() *wire.StatusReport {
 	return &wire.StatusReport{Protocol: ptr(uint32(2)), Settled: true, Capabilities: []string{wire.CapMonitorViews, wire.CapThreadViews}}
 }
-func (f *fake) Services(context.Context) (data.ServiceStatus, error) {
+func (f *fake) Services(ctx context.Context) (data.ServiceStatus, error) {
 	f.count("services")
+	if f.services != nil {
+		return f.services(ctx)
+	}
 	return data.ServiceStatus{}, nil
 }
 func (f *fake) Snapshot(context.Context) (data.Snapshot, source.Origin, error) {
@@ -304,20 +308,20 @@ func TestFailedRefreshKeepsDataAndSaysStale(t *testing.T) {
 	}
 }
 
-func TestUnavailableServiceSaysSoAndNamesTheFallback(t *testing.T) {
+func TestUnavailableServiceSaysSoAndNamesTheLocalReads(t *testing.T) {
 	f := &fake{status: func(context.Context) (*wire.StatusReport, error) {
 		return nil, wire.ErrNotRunning
 	}, agents: func(context.Context) ([]data.Agent, error) { return nil, wire.ErrNotRunning }}
 	m, _ := newModel(t, f)
 	pump(m, m.Init())
 	out := plain(m)
-	if !strings.Contains(lastLine(out), "○ disconnected · ? help") || !strings.Contains(out, "--cli-fallback") {
+	if !strings.Contains(lastLine(out), "○ disconnected · ? help") {
 		t.Fatalf("screen:\n%s", out)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 200, Height: 80})
 	m.Update(key("?"))
 	help := plain(m)
-	for _, want := range []string{"state                   ○ disconnected", "need the engine (or --cli-fallback)"} {
+	for _, want := range []string{"state                   ○ disconnected", "live status unavailable", "zdx views --local"} {
 		if !strings.Contains(help, want) {
 			t.Fatalf("help lacks %q:\n%s", want, help)
 		}
@@ -540,6 +544,50 @@ func TestClosedTranscriptDropsItsLateAnswer(t *testing.T) {
 	}
 	if m.fetch[keyTranscript].inflight {
 		t.Fatal("the fetch must be finished")
+	}
+}
+
+// With no engine service and a `zdx service status` that never answers
+// (its config load stalls), Logs still shows the files on disk, Services
+// says it is loading rather than reporting a state, and the footer says
+// disconnected.
+func TestLogsDoNotWaitForAStalledServiceStatusOrTheEngine(t *testing.T) {
+	stalled := make(chan struct{})
+	f := &fake{
+		status: func(context.Context) (*wire.StatusReport, error) { return nil, wire.ErrNotRunning },
+		agents: func(context.Context) ([]data.Agent, error) { return nil, wire.ErrNotRunning },
+		services: func(ctx context.Context) (data.ServiceStatus, error) {
+			close(stalled)
+			<-ctx.Done()
+			return data.ServiceStatus{}, ctx.Err()
+		},
+		logs: func(int, int, source.LogStamp) (source.LogTail, error) {
+			return source.LogTail{Files: []string{"zdx.log.2026-11-14"}, File: "zdx.log.2026-11-14", Stamp: source.LogStamp{Size: 1}, Lines: []string{
+				"2026-11-14T03:15:27Z  WARN zdx_engine::skills: Skill skipped warning=on disk",
+			}}, nil
+		},
+	}
+	m, _ := newModel(t, f)
+	pump(m, m.Init())
+
+	_, cmd := m.Update(key("3"))
+	go runCmd(cmd) // its results are never applied: the stall outlives the test
+	<-stalled
+	services := plain(m)
+	if !strings.Contains(services, "Loading services") || strings.Contains(services, "stopped") {
+		t.Fatalf("a stalled service status must show as loading, not as a state\n%s", services)
+	}
+
+	_, cmd = m.Update(key("6"))
+	pump(m, cmd)
+	logs := plain(m)
+	for _, want := range []string{"Skill skipped", "○ disconnected"} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("screen lacks %q:\n%s", want, logs)
+		}
+	}
+	if !m.fetch[keyServices].inflight {
+		t.Fatal("the service status fetch must still be running")
 	}
 }
 

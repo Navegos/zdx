@@ -637,7 +637,9 @@ export interface MonitorResponse {
   jobs: MonitorJob[];
   /** Set when jobs could not be listed at all (for example before `zdx jobs migrate`). */
   jobs_error: string | null;
-  config: MonitorConfig;
+  /** Null when the views root's config did not load in time; `config_error` says why. */
+  config: MonitorConfig | null;
+  config_error: string | null;
   subscriptions: MonitorSubscription[];
   /**
    * Quotas are fetched off the request path, so an empty `subscriptions` means
@@ -816,6 +818,11 @@ export interface UsageResponse {
   by_run: RunUsage[];
   /** Threads with usage that the thread index does not know. */
   unindexed_threads: number;
+  /**
+   * Set when the root's config did not load in time: usage without a recorded
+   * model is then unattributed (provider `""`).
+   */
+  config_error: string | null;
 }
 
 export interface MonitorQuotaWindow {

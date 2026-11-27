@@ -198,6 +198,9 @@ func (m *Model) usageLines(width int) []string {
 	if u.UnknownPricingRows > 0 {
 		out = append(out, "  "+warn.Render(fmt.Sprintf("%d rows have no known price: the cost is a lower bound.", u.UnknownPricingRows)))
 	}
+	if u.ConfigError != nil {
+		out = append(out, "  "+warn.Render("Older usage with no recorded model is unattributed: ")+oneLine(*u.ConfigError))
+	}
 	if u.UnindexedThreads > 0 {
 		out = append(out, "  "+warn.Render(fmt.Sprintf("%d threads are not indexed: their project and run kind are unknown.", u.UnindexedThreads)))
 	}
@@ -220,9 +223,9 @@ func (m *Model) usageLines(width int) []string {
 	rowsOf := func(rows []data.UsageRow, withModel bool) table {
 		tb := table{cols: []col{{title: "TOKENS", max: 8, right: true}, {title: "REQUESTS", max: 8, right: true}, {title: "COST", max: 13}, {title: "NAME", flex: true, min: 10}}}
 		for _, r := range rows {
-			name := c(r.Provider)
+			name := c(providerName(r.Provider))
 			if withModel && r.Model != nil {
-				name = c(*r.Model + "  " + dim.Render(r.Provider))
+				name = c(*r.Model + "  " + dim.Render(providerName(r.Provider)))
 			}
 			cost := c(fmt.Sprintf("$%.2f", r.CostUSD))
 			if r.Subscription {
@@ -302,4 +305,13 @@ func meter(percent float64, width int) string {
 	filled := int(percent/100*float64(width) + 0.5)
 	filled = min(max(filled, 0), width)
 	return quotaStyle(percent)(strings.Repeat("█", filled)) + ruleStyle.Render(strings.Repeat("░", width-filled))
+}
+
+// providerName names a usage provider; "" is usage no model is known for
+// (the root's config did not load).
+func providerName(id string) string {
+	if id == "" {
+		return "unattributed"
+	}
+	return id
 }

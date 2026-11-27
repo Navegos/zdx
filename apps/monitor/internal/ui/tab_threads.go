@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/tallesborges/zdx/apps/monitor/internal/data"
+	"github.com/tallesborges/zdx/apps/monitor/internal/source"
 )
 
 type threadsTab struct {
@@ -78,6 +79,9 @@ func (m *Model) renderThreads(width, h int) []string {
 		return append([]string{sectionTitle("Threads", kind)}, m.pending(keyThreads, "threads")...)
 	}
 	out := []string{sectionTitle("Threads", fmt.Sprintf("%s · latest %d (recent list, no full browse yet)", kind, len(t.data.Threads)))}
+	if m.fetch[keyThreads].origin == source.OriginLocal {
+		out = append(out, "  "+warn.Render("Local read: ")+dim.Render("the thread index as the engine last updated it; newer threads are not listed. Transcripts are read from their files."))
+	}
 	if len(t.data.Threads) == 0 {
 		return append(out, emptyState("No threads.")...)
 	}

@@ -12,6 +12,7 @@ pub mod job_scheduler;
 pub mod jobs;
 pub mod media;
 pub mod models;
+pub mod observe;
 pub mod orchestration;
 pub mod pidfile;
 pub mod proc_liveness;

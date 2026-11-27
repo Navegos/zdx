@@ -55,6 +55,35 @@ type configEdit struct {
 	outcome  *data.ChangeOutcome
 	checkErr error
 	applying bool
+
+	// cancelRead stops the running read (picker or dry run) when the edit
+	// closes, so a `zdx` child stalled on an unreadable config does not
+	// outlive it. A write is never cancelled here.
+	cancelRead context.CancelFunc
+}
+
+// readContext is the budget of the edit's next read; it cancels the one
+// before.
+func (e *configEdit) readContext(parent context.Context) (context.Context, context.CancelFunc) {
+	e.stopRead()
+	ctx, cancel := context.WithTimeout(parent, source.CLITimeout)
+	e.cancelRead = cancel
+	return ctx, cancel
+}
+
+func (e *configEdit) stopRead() {
+	if e.cancelRead != nil {
+		e.cancelRead()
+		e.cancelRead = nil
+	}
+}
+
+// closeConfigEdit ends the open edit and its running read.
+func (m *Model) closeConfigEdit() {
+	if e := m.config.edit; e != nil {
+		e.stopRead()
+	}
+	m.config.edit = nil
 }
 
 type configPickerMsg struct {
@@ -108,7 +137,7 @@ func (m *Model) startConfigEdit(reset bool) tea.Cmd {
 		e.label = "mode " + st.Modes[r.mode].Name + " primary"
 		return m.loadPicker()
 	case st.Kind == "modes":
-		t.edit = nil
+		m.closeConfigEdit()
 		t.notice, t.noticeBad = "pick a mode row to change its model", true
 		return nil
 	case st.Kind == "toggle":
@@ -137,9 +166,9 @@ func (m *Model) loadPicker() tea.Cmd {
 	if root == "" {
 		root = m.opts.Root
 	}
-	ctx, gen := m.ctx, e.gen
+	ctx, cancel := e.readContext(m.ctx)
+	gen := e.gen
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(ctx, source.CLITimeout)
 		defer cancel()
 		p, err := w.Picker(ctx, root)
 		return configPickerMsg{gen: gen, picker: p, err: err}
@@ -159,9 +188,16 @@ func (m *Model) change(value *string, dryRun bool) tea.Cmd {
 		e.applying = true
 	}
 	ch := source.SettingChange{Key: e.key, Value: value, Workspace: e.scope.root, DryRun: dryRun}
-	ctx, gen := m.ctx, e.gen
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if dryRun {
+		ctx, cancel = e.readContext(m.ctx)
+	} else {
+		e.stopRead()
+		ctx, cancel = context.WithTimeout(m.ctx, source.CLITimeout)
+	}
+	gen := e.gen
 	return func() tea.Msg {
-		ctx, cancel := context.WithTimeout(ctx, source.CLITimeout)
 		defer cancel()
 		out, err := w.ChangeSetting(ctx, ch)
 		return configChangeMsg{gen: gen, dryRun: dryRun, outcome: out, err: err}
@@ -285,7 +321,7 @@ func (m *Model) configEditKey(msg tea.KeyPressMsg) tea.Cmd {
 			e.stage, e.list = stagePick, listState{}
 			return nil
 		}
-		t.edit = nil
+		m.closeConfigEdit()
 		return nil
 	}
 	switch e.stage {
