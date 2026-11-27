@@ -9,7 +9,7 @@ zdx is a terminal-based AI coding assistant: a Rust engine with a non-interactiv
 - **zdx-assets:** Embedded asset content (prompts, instruction layers, default TOMLs, bundled skills, built-in subagents). No runtime deps.
 - **zdx-providers:** LLM provider implementations (Anthropic, OpenAI, Gemini, etc.). Depends on zdx-types and zdx-assets.
 - **zdx-tools:** Leaf tool implementations (bash, edit, read, write, glob, grep, etc.) with a minimal ToolContext, plus Unix supervision for invocation-owned process groups. Depends on zdx-types.
-- **zdx-engine:** Runtime engine: config, agent orchestration, thread persistence, skills, subagents, MCP, engine-backed tools, and all remaining runtime modules. Depends on zdx-types, zdx-assets, zdx-providers, zdx-tools.
+- **zdx-engine:** Runtime engine: config, agent orchestration, thread persistence, skills, subagents, engine-backed tools, and all remaining runtime modules. Depends on zdx-types, zdx-assets, zdx-providers, zdx-tools.
 - **apps (Go, outside the Cargo workspace):** one Go module (`apps/go.mod`) and one binary, `zdx-go` (`apps/cmd/zdx-go`), with a command per program below. Rust `zdx` stays the only command people type: it execs `zdx-go <command> --root ROOT` in its own place (`zdx-cli/src/cli/commands/go_program.rs`, the `GoProgram` contract), and the bot service runs `zdx-go gateway` directly. One module keeps one dependency graph, so the tests and the shipped binary use the same versions.
 - **apps/gateway (Go):** the Telegram bot and Mini App server (`zdx-go gateway`). A client of the engine socket and the CLI; `zdx bot` and the `bot` service run it.
 - **apps/tui (Go):** the chat TUI (`zdx-go tui`, Bubble Tea). A client of the engine socket: every turn is a `chat` ordinary submit the service runs; it streams the turn's events and reads the saved thread through `thread_view`. It runs no agent and writes no file.
@@ -21,22 +21,6 @@ zdx is a terminal-based AI coding assistant: a Rust engine with a non-interactiv
 Config provenance is an opt-in companion to the engine's layered loader: `Config::load_layered_with_sources` uses the same merge/parser as ordinary loading, retaining explicit leaf origins and array-owner origins in `ConfigSources` without serializing them into `Config`. Ordinary config loads do not collect provenance.
 
 `workspace_config` is the shared workspace layer on top of it: it lists workspaces (Telegram profile `cwd`s + the caller's root), resolves each model setting to its value, origin layer (default/global/own overlay/ancestor overlay) and inherited fallback, and performs targeted writes and resets against one named file. A `Scope` (global alone, or one workspace through its layers) ties what is shown to where edits go, so an edit never starts from another chain's values; a workspace whose overlay is the global file (`overlay_is_global`) writes global. `reach` reports which listed workspaces read a file's value for each key. `zdx config workspaces`, the Mini App `GET /api/workspaces`, and the monitor's Config tab (the `workspaces` socket view) are read-only adapters over it; its writes have no surface today. Config writers go through `Config::layer_document`, which refreshes only the global file against the commented template and keeps workspace overlays minimal.
-
-## MCP Internal Engine
-
-MCP support lives in `zdx-engine/src/mcp.rs` as an internal engine. The primary product surface is the helper CLI (`zdx mcp ...`), not automatic model-visible tool exposure.
-
-- **Config source:** project-local `.mcp.json` using the standard `mcpServers` JSON shape.
-- **Workspace/runtime:** `load_workspace(root)` initializes configured servers, resolves cached HTTP MCP OAuth credentials, captures per-server status/diagnostics, lists tools, exposes schemas, and supports direct MCP `tools/call` execution.
-- **Helper CLI:** `zdx mcp servers|auth|logout|tools|schema|call` uses that workspace and emits structured JSON for inspection plus interactive auth/logout flows for OAuth-protected HTTP MCP servers.
-- **HTTP OAuth cache:** remote MCP OAuth credentials are stored separately from model-provider OAuth tokens in `<base>/mcp_oauth.json`.
-- **Naming:** discovered tools still get stable internal names like `mcp__xcode__build_app`, which the helper CLI can surface in structured output.
-- **Default agent surfaces:** `zdx exec`, the TUI, and the Telegram bot keep the built-in model-visible tool list by default; MCP catalogs are not dumped into the provider tool list automatically.
-- **Failure isolation:** each server is initialized independently; failed servers contribute diagnostics but do not prevent healthy MCP servers from loading.
-- **Auth discovery:** OAuth-protected HTTP MCP servers are classified as `auth_required` when ZDX can discover protected-resource/auth-server metadata, instead of surfacing only generic load failures.
-- **Lifecycle:** the helper CLI loads MCP state for the current invocation. Long-lived warm-session reuse for interactive surfaces is deferred until a dedicated session model is added.
-
-This keeps provider integration unchanged for normal agent turns: providers still see the built-in `ToolDefinition` list unless an explicit MCP augmentation path is used.
 
 ## Prompt Architecture
 

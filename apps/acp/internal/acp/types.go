@@ -26,15 +26,9 @@ type promptCapabilities struct {
 	EmbeddedContext bool `json:"embeddedContext"`
 }
 
-type mcpCapabilities struct {
-	HTTP bool `json:"http"`
-	SSE  bool `json:"sse"`
-}
-
 type agentCapabilities struct {
 	LoadSession         bool               `json:"loadSession"`
 	PromptCapabilities  promptCapabilities `json:"promptCapabilities"`
-	MCPCapabilities     mcpCapabilities    `json:"mcpCapabilities"`
 	SessionCapabilities struct{}           `json:"sessionCapabilities"`
 }
 
@@ -45,6 +39,8 @@ type initializeResult struct {
 	AgentInfo         implementation    `json:"agentInfo"`
 }
 
+// MCPServers is a required ACP field. zdx acp reads it only to log that it
+// ignores the servers; it never connects to them.
 type newSessionParams struct {
 	CWD        string            `json:"cwd"`
 	MCPServers []json.RawMessage `json:"mcpServers"`

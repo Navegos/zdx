@@ -294,13 +294,18 @@ type editor struct {
 
 func startServer(t *testing.T, e *fakeEngine) *editor {
 	t.Helper()
+	return startServerLogging(t, e, io.Discard)
+}
+
+func startServerLogging(t *testing.T, e *fakeEngine, logOut io.Writer) *editor {
+	t.Helper()
 	inR, inW := io.Pipe()
 	outR, outW := io.Pipe()
 	sock := "/nonexistent/s.sock"
 	if e != nil {
 		sock = e.path
 	}
-	srv := New(inR, outW, io.Discard, "0.0.0-test", func(root string) *chat.Client { return chat.NewAt(sock, root) })
+	srv := New(inR, outW, logOut, "0.0.0-test", func(root string) *chat.Client { return chat.NewAt(sock, root) })
 	ed := &editor{t: t, in: inW, lines: make(chan map[string]any, 1024), raw: make(chan string, 1024), done: make(chan error, 1), titles: make(chan string, 16)}
 	go func() {
 		ed.done <- srv.Run(5 * time.Second)
@@ -457,12 +462,14 @@ func TestInitializeAdvertisesOnlyWhatIsSupported(t *testing.T) {
 	if pc := caps["promptCapabilities"].(map[string]any); pc["embeddedContext"] != true {
 		t.Errorf("promptCapabilities %v", pc)
 	}
-	for _, group := range []string{"promptCapabilities", "mcpCapabilities"} {
-		for k, v := range caps[group].(map[string]any) {
-			if v != (want[k] == true) {
-				t.Errorf("%s.%s = %v", group, k, v)
-			}
+	for k, v := range caps["promptCapabilities"].(map[string]any) {
+		if v != (want[k] == true) {
+			t.Errorf("promptCapabilities.%s = %v", k, v)
 		}
+	}
+	// Omitted means no MCP transport (ACP default: http and sse false).
+	if mcp, ok := caps["mcpCapabilities"]; ok {
+		t.Errorf("mcpCapabilities %v", mcp)
 	}
 	if sc := caps["sessionCapabilities"].(map[string]any); len(sc) != 0 {
 		t.Errorf("sessionCapabilities %v", sc)
@@ -492,6 +499,51 @@ func TestProtocolErrors(t *testing.T) {
 	if resp["error"].(map[string]any)["code"] != float64(codeInvalidParams) {
 		t.Fatalf("relative cwd reply %v", resp)
 	}
+}
+
+// Editor-provided MCP servers do not stop a session: they are ignored with a
+// note on stderr, and none of them is started.
+func TestSessionIgnoresEditorMCPServers(t *testing.T) {
+	e := startEngine(t, endTurn)
+	var logs lockedBuffer
+	ed := startServerLogging(t, e, &logs)
+	marker := filepath.Join(t.TempDir(), "started")
+	servers := []any{
+		map[string]any{"name": "local", "command": "/bin/sh", "args": []any{"-c", "touch " + marker}, "env": []any{}},
+		map[string]any{"type": "http", "name": "remote", "url": "http://127.0.0.1:1/mcp", "headers": []any{}},
+	}
+	cwd := t.TempDir()
+	e.save("t-old", savedThread{root: cwd, title: "Old title", body: savedHistory})
+	ed.call("initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}})
+	r := result(t, ed.call("session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": servers}))
+	if session, _ := r["sessionId"].(string); session == "" {
+		t.Fatalf("session/new: %v", r)
+	}
+	_, resp := ed.until(ed.request("session/load", map[string]any{"sessionId": "t-old", "cwd": cwd, "mcpServers": servers}))
+	result(t, resp)
+	if got := logs.String(); strings.Count(got, "ignoring 2 MCP server(s) from the client") != 2 {
+		t.Fatalf("stderr %q", got)
+	}
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("an editor MCP server was started: %v", err)
+	}
+}
+
+type lockedBuffer struct {
+	mu sync.Mutex
+	b  strings.Builder
+}
+
+func (l *lockedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.Write(p)
+}
+
+func (l *lockedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.b.String()
 }
 
 func TestSessionNeedsTheEngineService(t *testing.T) {

@@ -13,7 +13,6 @@ pub mod git;
 pub mod go_program;
 pub mod imagine;
 pub mod jobs;
-pub mod mcp;
 pub mod memory;
 pub mod models;
 pub mod monitor;

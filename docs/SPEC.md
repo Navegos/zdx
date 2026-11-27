@@ -84,7 +84,6 @@ ZDX solves this with a boring, reliable core:
 - `zdx bot profile add <NAME> <CHAT_ID> <CWD>` — map a Telegram chat to a project cwd via `telegram.profiles.<NAME>`
 - `zdx exec -p, --prompt <PROMPT> [--no-system-prompt] [--subagent NAME]` — run one prompt non-interactively
 - `zdx imagine -p, --prompt <PROMPT> [--out PATH] [--model MODEL] [--aspect RATIO] [--size SIZE] [--source IMAGE]... [--format FORMAT] [--quality QUALITY] [--complexity LEVEL] [--frames N] [--frame-ms MS] [--markup PNG]` — generate or edit one image with Gemini, OpenAI, OpenAI Codex, or Alibaba image models
-- `zdx mcp servers|auth <SERVER>|logout <SERVER>|tools <SERVER>|schema <SERVER> <TOOL>|call <SERVER> <TOOL> --json '{...}'` — inspect, authenticate, and call configured MCP servers through the helper CLI
 - `zdx jobs list [--json] [--scheduler|--archived]|validate|scheduler|runs [NAME] [--date*] [--json]|history <NAME> [--limit N] [--json]|set-model <NAME> (<SPEC>|--clear)|run <NAME> [--keep]` — every subcommand except `history` is the Go jobs program (§8 Jobs, Ownership)
 - `zdx service install|uninstall|start [bot|scheduler|engine|all]`, `zdx service stop [bot|scheduler|engine|all] [--force]`, `zdx service restart [bot|scheduler|engine|all] [--force|--queue]`, `zdx service status [--json]`, `zdx service logs [bot|scheduler|engine|all] [--lines N] [--err]` — manage the long-lived `bot`/`scheduler`/`engine` services under launchd (macOS)
 - `zdx engine serve` (the `engine` service), `zdx engine send [--thread ID] (-p TEXT|--prompt-file PATH) [--profile NAME] [-m MODEL] [--wait]`, `zdx engine status [--thread ID] [--json]`, `zdx engine cancel (--thread ID [--keep-queue]|--worker ID)` — persistent-profile threads and their workers (§18)
@@ -134,15 +133,6 @@ ZDX solves this with a boring, reliable core:
 - `openai:` omits `n` (API default 1) and omits `size` unless `--size` is given (`1K`=1024x1024, `2K`=2048x2048, `4K`=3840x2160). The saved file type comes from the decoded bytes (PNG, JPEG, GIF, WebP signatures, or an SVG document whose root element is `<svg>`); the response `output_format` is used only when the bytes match none of them, and the requested `--format` is never assumed, because a backend can ignore it silently. When the detected type differs from `--format`, stderr says so. Without `--out` the default name gets the matching extension (`.png`, `.gif`, `.svg`, ...; `.bin` when the type is unknown); `--out` is still written exactly as given. Reported `usage` and SVG author `svg_usage` tokens are printed on stderr.
 - `openai-codex:gpt-image-2` uses the same Images request body and parser on the ChatGPT subscription: `https://chatgpt.com/backend-api/codex/images/generations` (or `/images/edits` with `--source`), with the Codex OAuth bearer, `chatgpt-account-id`, `originator: zdx`, and JSON accept/content type. It always sends the baseline that a live probe verified for generation (2026-11-05): `model: "gpt-image-2"`, `size: "auto"`, `quality: "auto"`, `background: "opaque"`. `gpt-image-2` is a backend alias; the response does not report which image model ran. Every request prints a server-managed warning on stderr.
 - `openai-codex:` rejects, before any request: other model IDs (including `gpt-image-2.6-*`), `@thinking`/`@fast`, `--aspect`, `--size`, and all `openai:`-only flags (GIF, SVG, markup, complexity, quality, format), because none of them is verified on the subscription. Edits follow the upstream Codex CLI request shape and are not live-tested.
-
-### `zdx mcp ...` (non-interactive helper, scriptable)
-
-- **stdout:**
-  - `servers`, `tools`, and `schema` print structured JSON inspection data.
-  - `call` prints the normal ZDX `ToolOutput` JSON envelope.
-  - `auth` and `logout` print human-readable status/instructions.
-- `servers` may report MCP server states such as `loaded`, `auth_required`, or `failed`.
-- **stderr:** CLI usage/runtime errors.
 
 ### `zdx service ...` (macOS/launchd)
 
@@ -199,7 +189,6 @@ Threads are append-only **JSONL** event logs (thread events are never modified o
 - Base dir: `$ZDX_HOME` (if set) else `~/.zdx`
 - Threads dir: `<base>/threads/`
 - OAuth cache: `<base>/oauth.json` (0600 perms)
-- MCP OAuth cache: `<base>/mcp_oauth.json` (0600 perms)
 - `zdx bot` resolves Telegram credentials/settings from `[telegram]` in `config.toml`. `[telegram]` carries identity, routing, and the optional Mini App server (`bot_token`, allowlists, `profiles`, `server`); the bot's model and thinking level come from the layered config like every other surface.
 - Telegram bot chat profiles live under `telegram.profiles.<name>` in `config.toml` with `chat_id` and `cwd`; matching chats run agent turns from the profile cwd, and unprofiled allowed chats keep using the bot root fallback. A profile plays one of two roles. A **workspace** profile (the default) lists its `cwd`'s project skills and is listed to orchestrators as a worker destination. An **orchestrator** profile (`orchestrator = true`) is a management home base: it keeps the same chat→root binding for its own turns but is excluded from both, and takes an optional `worker_root` (defaulting to `cwd`) used as the default root for workers it creates without one. Any profiles may share a `cwd`: workspace groups on one root each list that root's skills, and an orchestrator home on a workspace's root lists none. Two chats sharing a `cwd` also resolve the same workspace-layer model defaults; per-topic `/model` and the `[subagents.overrides.orchestrator]` override apply on top, unchanged.
 - `telegram.profiles` is rejected at load when: two profiles share a `chat_id`, or a `worker_root` is blank or is not an existing directory. A `worker_root` does not need a covering workspace profile, since workers open no Telegram topic. `zdx bot profile add` and any profile re-save write `orchestrator` and `worker_root` back, so neither is dropped on rewrite.
@@ -440,53 +429,6 @@ Behavior at the boundary:
 
 - Opt-in tools for skills: `skill` loads a skill's instructions or reads one of its files (read-only); `skill_exec` runs a file from a skill's `scripts/` folder through the `Bash` runner and pages saved output of earlier runs. Contract: §14, Skill tools.
 
-### MCP-backed tools
-
-- MCP support is an internal engine backed by a project-local `.mcp.json` file.
-- MCP tools are **not** added to the model-visible tool list by default in `zdx exec`, the TUI, or the Telegram bot.
-- The supported user/skill-facing MCP surface in this slice is `zdx mcp ...`.
-- Supported MCP config source for this slice: `<project-root>/.mcp.json`
-- Supported config shape:
-
-```json
-{
-  "mcpServers": {
-    "xcode": {
-      "type": "stdio",
-      "command": "xcrun",
-      "args": ["mcpbridge"]
-    },
-    "figma": {
-      "url": "https://mcp.figma.com/mcp",
-      "oauth": {
-        "clientId": "your-oauth-client-id",
-        "redirectUri": "http://127.0.0.1:8787/callback",
-        "tokenEndpointAuthMethod": "none",
-        "scopes": ["mcp:connect"]
-      }
-    }
-  }
-}
-```
-
-- Supported transports: `stdio` and streamable `http`.
-- Optional fields:
-  - `stdio`: `env`
-  - `http`: `type` (defaults to `http` when `url` is present), `headers`, `oauth`
-- `zdx mcp servers|auth|logout|tools|schema|call` is the preferred way for skills and operators to inspect/call MCP servers.
-- Discovered MCP tools still get stable, collision-safe internal names in the form `mcp__<server>__<tool>`, which are surfaced in helper metadata/output.
-- Discovery lifecycle for the shipped helper CLI: each `zdx mcp ...` invocation loads the current root's MCP workspace and prints diagnostics/status in JSON.
-- MCP tool execution through the helper CLI uses the same ZDX `ToolOutput` envelope as built-in tools.
-- MCP server failures are isolated per server. A broken or unreachable MCP server does not disable built-in tools or healthy MCP servers.
-- OAuth-protected HTTP MCP servers should surface `auth_required` status and auth metadata in `zdx mcp servers` instead of degrading to a generic load failure when auth requirements can be discovered.
-- OAuth-protected HTTP MCP servers may authenticate with cached bearer tokens from `<base>/mcp_oauth.json`.
-- `zdx mcp auth <SERVER>` performs OAuth discovery and login for HTTP MCP servers. It may use configured OAuth client settings from `.mcp.json` or dynamic client registration when the authorization server allows it.
-- `zdx mcp logout <SERVER>` removes cached OAuth credentials for that HTTP MCP server.
-- Timeout behavior:
-  - connect: 10s
-  - discovery (`tools/list`): 15s
-  - tool call: 30s
-
 ### Envelope
 
 Success:
@@ -611,13 +553,6 @@ Child `zdx exec` processes get the parent turn's `ZDX_*` values explicitly from 
 - Other writes (`zdx config`, mode/Telegram saves) target `$ZDX_HOME/config.toml`.
 - Exception: workspace-scoped model writes commit one unified model spec to `<project root>/.zdx/config.toml`, where the project root is the nearest layered directory (cwd first, never above home) that already contains a `.zdx` directory. `.zdx` is an opt-in marker: a directory with only `.git` is not a project root. Outside any project they fall back to `$ZDX_HOME/config.toml`. The Telegram bot's interactive `/model` selection writes here; in the TUI only the explicit `/model-save` command does.
 - Workspace writes are minimal: only the changed key is written, and a missing overlay file is created empty rather than seeded from the default template.
-
-### MCP configuration
-
-- MCP server configuration is not stored in `config.toml` for this slice.
-- The authoritative supported MCP source is a project-local `.mcp.json` file using the standard `mcpServers` JSON shape.
-- Missing `.mcp.json` is normal and does not affect startup.
-- Invalid `.mcp.json` or server-specific MCP failures are warnings/non-fatal conditions rather than startup errors.
 
 ### Contracts
 

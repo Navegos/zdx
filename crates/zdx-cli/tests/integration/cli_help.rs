@@ -18,7 +18,6 @@ fn test_help_shows_all_commands() {
         .stdout(predicate::str::contains("exec"))
         .stdout(predicate::str::contains("imagine"))
         .stdout(predicate::str::contains("speak"))
-        .stdout(predicate::str::contains("mcp"))
         .stdout(predicate::str::contains("jobs"))
         .stdout(predicate::str::contains("threads"))
         .stdout(predicate::str::contains("--model"))
@@ -36,26 +35,17 @@ fn test_exec_uses_model_spec_without_standalone_thinking_flag() {
 }
 
 #[test]
-fn test_mcp_help_shows_subcommands() {
+fn test_mcp_command_is_removed() {
     crate::fixtures::zdx_cmd()
-        .args(["mcp", "--help"])
+        .arg("--help")
         .assert()
         .success()
-        .stdout(predicate::str::contains("servers"))
-        .stdout(predicate::str::contains("auth"))
-        .stdout(predicate::str::contains("logout"))
-        .stdout(predicate::str::contains("tools"))
-        .stdout(predicate::str::contains("schema"))
-        .stdout(predicate::str::contains("call"));
-}
-
-#[test]
-fn test_mcp_call_help_shows_json_flag() {
+        .stdout(predicate::str::contains("\n  mcp ").not());
     crate::fixtures::zdx_cmd()
-        .args(["mcp", "call", "--help"])
+        .args(["mcp", "servers"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("--json"));
+        .failure()
+        .stderr(predicate::str::contains("unrecognized subcommand 'mcp'"));
 }
 
 #[test]

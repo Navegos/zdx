@@ -287,65 +287,6 @@ fn test_telegram_command_requires_bot_token() {
         .stderr(predicate::str::contains("Telegram bot token is required"));
 }
 
-#[test]
-fn test_mcp_servers_reports_missing_config() {
-    let root = tempdir().unwrap();
-
-    let output = crate::fixtures::zdx_cmd()
-        .args(["--root", root.path().to_str().unwrap(), "mcp", "servers"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let parsed: Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(parsed["config_exists"], Value::Bool(false));
-    assert_eq!(parsed["servers"], Value::Array(Vec::new()));
-}
-
-#[test]
-fn test_mcp_servers_reports_invalid_config() {
-    let root = tempdir().unwrap();
-    fs::write(root.path().join(".mcp.json"), "not json").unwrap();
-
-    let output = crate::fixtures::zdx_cmd()
-        .args(["--root", root.path().to_str().unwrap(), "mcp", "servers"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let parsed: Value = serde_json::from_slice(&output).unwrap();
-    assert_eq!(parsed["config_exists"], Value::Bool(true));
-    assert_eq!(parsed["servers"], Value::Array(Vec::new()));
-    assert_eq!(
-        parsed["diagnostics"][0]["kind"],
-        Value::String("config_error".to_string())
-    );
-}
-
-#[test]
-fn test_mcp_call_rejects_invalid_json() {
-    let root = tempdir().unwrap();
-
-    crate::fixtures::zdx_cmd()
-        .args([
-            "--root",
-            root.path().to_str().unwrap(),
-            "mcp",
-            "call",
-            "demo",
-            "tool",
-            "--json",
-            "not-json",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("parse --json input"));
-}
-
 /// `set-setting` checks the change against every layer before it writes, a
 /// dry run writes nothing, the JSON names the file and which workspaces read
 /// it, and `reset-setting` removes the key again. `workspaces --json` then

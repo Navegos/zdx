@@ -10,7 +10,6 @@ pub mod followups;
 pub mod images;
 pub mod job_scheduler;
 pub mod jobs;
-pub mod mcp;
 pub mod media;
 pub mod models;
 pub mod orchestration;

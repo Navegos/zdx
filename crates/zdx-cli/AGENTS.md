@@ -21,7 +21,6 @@ Scope: CLI argument parsing/router, subcommands, and interactive/exec mode entry
 - `src/cli/commands/speak.rs`: text-to-speech command handler (`zdx speak`); thin wrapper over `zdx_engine::audio::speak::synthesize_speech`
 - `src/cli/commands/transcribe.rs`: speech-to-text command handler (`zdx transcribe <file>`; `--model`, `--language`, `--vocabulary`, `--diarize`, `--json`, `--list-models`); wraps `zdx_engine::audio::transcribe::transcribe_audio_detailed` + `supported_models` and `zdx_engine::audio::vocabulary::load`
 - `src/cli/commands/memory.rs`: native memory commands (`zdx memory index/status/search`); `search` defaults to `--source note --strategy keyword`
-- `src/cli/commands/mcp.rs`: MCP helper commands (`servers`, `tools`, `schema`, `call`)
 - `src/cli/commands/stats.rs`: usage/cost summary command handler (`zdx stats [--days N] [--json]`; text or the shared `usage_report::UsageReport` as JSON)
 - `src/cli/commands/threads.rs`: saved-thread commands; `threads inspect [--json]` is the agent/script entry point to the shared engine trajectory projection; `threads list --workers` is the programmatic worker filter (engine `list_recent_workers`, never a CLI-side rule)
 - `src/cli/commands/quota.rs`: `zdx quota [--json]` execs the Go quota reader (`apps/shared/quota/cli`), `QUOTA` = `zdx-go quota`, as `--root ROOT --zdx-version <CARGO_PKG_VERSION> [--json]`. No quota logic in Rust here
