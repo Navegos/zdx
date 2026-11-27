@@ -117,7 +117,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     } = request;
     let lease = super::runtime::lease_for_turn(&thread_id, run_lease)?;
 
-    let dir = paths::zdx_home().join("run").join("chat-turns");
+    let dir = turn_files_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let name = uuid::Uuid::new_v4();
     let files = TurnFiles {
@@ -238,6 +238,25 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         .collect::<Vec<_>>()
         .join("\n");
     anyhow::bail!("the chat turn process exited before the turn was saved: {tail}")
+}
+
+fn turn_files_dir() -> PathBuf {
+    paths::zdx_home().join("run").join("chat-turns")
+}
+
+/// Removes child-turn files a previous service left: one that was killed
+/// never removed them. Its children were stopped with it (their supervisors
+/// saw its lease close), so none of these files is in use. Called once when
+/// the service starts.
+pub fn remove_stale_files() {
+    let Ok(entries) = std::fs::read_dir(turn_files_dir()) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Err(err) = std::fs::remove_file(entry.path()) {
+            tracing::warn!(path = %entry.path().display(), %err, "Failed to remove a stale chat turn file");
+        }
+    }
 }
 
 /// The turn's input and steer files, removed once the child is gone.

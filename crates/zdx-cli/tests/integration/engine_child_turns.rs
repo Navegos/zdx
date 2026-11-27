@@ -3,6 +3,7 @@
 //! the same turn run in the service.
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -27,6 +28,7 @@ struct Service {
     home: TempDir,
     root: TempDir,
     mock_uri: String,
+    program: std::path::PathBuf,
     process: tokio::process::Child,
 }
 
@@ -37,9 +39,26 @@ impl Service {
 
     /// Like [`Self::start`], with `extra` top-level config lines.
     async fn start_with(chat_turns: &str, extra: &str, mock: &MockServer) -> Self {
+        Self::start_program(chat_turns, extra, mock, env!("CARGO_BIN_EXE_zdx").into()).await
+    }
+
+    /// Like [`Self::start_with`], running `program` as the service.
+    async fn start_program(
+        chat_turns: &str,
+        extra: &str,
+        mock: &MockServer,
+        program: std::path::PathBuf,
+    ) -> Self {
         let home = TempDir::new().unwrap();
         fs::write(home.path().join("extra.toml"), extra).unwrap();
-        Self::spawn_on(home, TempDir::new().unwrap(), chat_turns, mock.uri()).await
+        Self::spawn_on(
+            home,
+            TempDir::new().unwrap(),
+            chat_turns,
+            mock.uri(),
+            program,
+        )
+        .await
     }
 
     /// Stops this service and starts one with `chat_turns` on the same home
@@ -49,14 +68,21 @@ impl Service {
             home,
             root,
             mock_uri,
+            program,
             mut process,
         } = self;
         process.kill().await.ok();
         let _ = process.wait().await;
-        Self::spawn_on(home, root, chat_turns, mock_uri).await
+        Self::spawn_on(home, root, chat_turns, mock_uri, program).await
     }
 
-    async fn spawn_on(home: TempDir, root: TempDir, chat_turns: &str, mock_uri: String) -> Self {
+    async fn spawn_on(
+        home: TempDir,
+        root: TempDir,
+        chat_turns: &str,
+        mock_uri: String,
+        program: std::path::PathBuf,
+    ) -> Self {
         let extra = fs::read_to_string(home.path().join("extra.toml")).unwrap_or_default();
         fs::write(
             home.path().join("config.toml"),
@@ -65,7 +91,7 @@ impl Service {
         .unwrap();
         let socket = home.path().join("run").join("engine.sock");
         let _ = fs::remove_file(&socket);
-        let process = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"))
+        let process = tokio::process::Command::new(&program)
             .env("ZDX_HOME", home.path())
             .env("HOME", home.path())
             .env("ANTHROPIC_API_KEY", "test-api-key")
@@ -83,6 +109,7 @@ impl Service {
             home,
             root,
             mock_uri,
+            program,
             process,
         };
         let mut waited = Duration::ZERO;
@@ -572,5 +599,399 @@ async fn test_child_chat_turn_background_command_outlives_only_the_child() {
     );
     let turns = service.home.path().join("run").join("chat-turns");
     wait_until(|| fs::read_dir(&turns).is_ok_and(|mut dir| dir.next().is_none())).await;
+    service.process.kill().await.ok();
+}
+
+/// The pid of the one `zdx engine chat-turn` process of `thread`.
+fn child_turn_pid(thread: &str) -> Option<i32> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", &format!("engine chat-turn --thread {thread}")])
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse().ok())
+}
+
+/// The thread file as `type`/`role` pairs, for comparing shapes.
+fn shape(events: &[Value]) -> Vec<String> {
+    events
+        .iter()
+        .map(|event| {
+            format!(
+                "{}:{}",
+                event["type"].as_str().unwrap_or_default(),
+                event["role"].as_str().unwrap_or_default()
+            )
+        })
+        .collect()
+}
+
+fn count_text(events: &[Value], needle: &str) -> usize {
+    events
+        .iter()
+        .filter(|event| event.to_string().contains(needle))
+        .count()
+}
+
+/// The engine service dies (SIGKILL) during a turn, then starts again. With
+/// a child turn the child is stopped with it, the lease is free, the next
+/// turn runs, and the saved thread has the same shape as when the service
+/// ran the turn itself. A killed service leaves its child-turn files, and the
+/// next start removes them.
+#[tokio::test]
+async fn test_engine_death_mid_turn_recovers_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut shapes = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |_req: &Request| {
+                let response = sse_response(&text_sse("RECOVERED"));
+                if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                    response.set_delay(Duration::from_mins(1))
+                } else {
+                    response
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+        let mut conn = service
+            .open(&service.submit(None, "slow one", "none"))
+            .await;
+        let thread = conn.submitted().await["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let requests = Arc::clone(&calls);
+        wait_until(|| requests.load(Ordering::SeqCst) == 1).await;
+        let child = child_turn_pid(&thread);
+        assert_eq!(child.is_some(), mode == "child", "{mode}");
+
+        service.process.kill().await.ok();
+        let _ = service.process.wait().await;
+        if mode == "child" {
+            wait_until(|| !child_turn_running(&thread)).await;
+            let turns = service.home.path().join("run").join("chat-turns");
+            let left = fs::read_dir(&turns).map_or(0, Iterator::count);
+            assert!(left > 0, "a killed service cannot remove its files");
+        }
+
+        let mut service = service.restart(mode).await;
+        if mode == "child" {
+            let turns = service.home.path().join("run").join("chat-turns");
+            assert_eq!(fs::read_dir(&turns).map_or(0, Iterator::count), 0);
+        }
+        let (_, next) = service.chat_turn(Some(&thread), "after restart").await;
+        let last = next.last().unwrap();
+        assert_eq!(last["status"]["status"], "completed", "{mode}: {next:?}");
+        assert_eq!(last["final_text"], "RECOVERED", "{mode}");
+        let saved = service.thread_events(&thread);
+        assert_eq!(count_text(&saved, "slow one"), 1, "{mode}: {saved:?}");
+        assert_eq!(count_text(&saved, "after restart"), 1, "{mode}: {saved:?}");
+        shapes.push(shape(&saved));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(shapes[0], shapes[1], "in process vs child");
+}
+
+/// A command turn 1's child moved to the background is read and stopped by
+/// turn 2, which runs in another child: `background_output` sees it running,
+/// `background_kill` stops it, and the first child, which waited for it,
+/// exits then instead of at the command's end.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end
+async fn test_background_command_is_read_and_stopped_from_the_next_turn() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    let bg_id: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let found = Arc::clone(&bg_id);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(body.clone());
+            let id = || {
+                let start = body.find("bg-").expect("a bg_id in the history");
+                body[start..start + 39].to_string()
+            };
+            match bodies.len() {
+                1 => sse_response(&tool_use_sse(
+                    "toolu_job_1",
+                    "bash",
+                    r#"{"command": "sleep 40; echo JOB-DONE", "description": "long job"}"#,
+                )),
+                2 => sse_response(&text_sse("T1")),
+                3 => {
+                    let id = id();
+                    *found.lock().unwrap() = Some(id.clone());
+                    sse_response(&tool_use_sse(
+                        "toolu_out_1",
+                        "background_output",
+                        &json!({"bg_id": id}).to_string(),
+                    ))
+                }
+                4 => sse_response(&tool_use_sse(
+                    "toolu_kill_1",
+                    "background_kill",
+                    &json!({"bg_id": id()}).to_string(),
+                )),
+                _ => sse_response(&text_sse("T2")),
+            }
+        })
+        .mount(&mock)
+        .await;
+    let mut service = Service::start_with("child", "bash_foreground_bound_secs = 1", &mock).await;
+
+    let (reply, first) = service.chat_turn(None, "start the job").await;
+    let thread = reply["thread_id"].as_str().unwrap().to_string();
+    assert_eq!(first.last().unwrap()["final_text"], "T1", "{first:?}");
+    let first_child = child_turn_pid(&thread).expect("turn 1's child drains the job");
+
+    let started = std::time::Instant::now();
+    let (_, second) = service.chat_turn(Some(&thread), "check the job").await;
+    assert_eq!(second.last().unwrap()["final_text"], "T2", "{second:?}");
+    let id = bg_id.lock().unwrap().clone().expect("bg_id");
+    let bodies = bodies.lock().unwrap().clone();
+    let output = &bodies[3];
+    assert!(output.contains(&id), "{output}");
+    assert!(output.contains("running"), "turn 2 reads the job: {output}");
+    assert!(!output.contains("not found"), "{output}");
+    let killed = &bodies[4];
+    assert!(killed.contains("killed"), "turn 2 stops the job: {killed}");
+
+    for _ in 0..100 {
+        if !child_turn_running(&thread) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        !child_turn_running(&thread),
+        "turn 1's child (pid {first_child}) still runs"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "the first child ended with the job, not at its 40 s: {:?}",
+        started.elapsed()
+    );
+    let job = std::process::Command::new("pgrep")
+        .args(["-f", "sleep 40; echo JOB-DONE"])
+        .output()
+        .unwrap();
+    assert!(!job.status.success(), "the job still runs");
+    service.process.kill().await.ok();
+}
+
+/// A steer that arrives during the turn's last model request (after its
+/// last safe point) is not added to that turn: it runs as the next turn, is
+/// saved once as an ordinary user message, and the thread looks the same as
+/// when the service ran the turn.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_late_steer_runs_as_the_next_turn_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut shapes = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(String::from_utf8_lossy(&req.body).to_string());
+                match bodies.len() {
+                    1 => sse_response(&tool_use_sse(
+                        "toolu_quick_1",
+                        "bash",
+                        r#"{"command": "echo quick", "description": "quick"}"#,
+                    )),
+                    2 => sse_response(&text_sse("FIRST")).set_delay(Duration::from_secs(4)),
+                    _ => sse_response(&text_sse("SECOND")),
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+        let mut conn = service
+            .open(&service.submit(None, "do it", "settled"))
+            .await;
+        let thread = conn.submitted().await["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let requests = Arc::clone(&bodies);
+        wait_until(|| requests.lock().unwrap().len() == 2).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+
+        let mut steer = service.submit(Some(&thread), "late note", "none");
+        steer["delivery"] = json!("steer");
+        let steered = service.call(steer).await;
+        assert_eq!(steered["in_turn"], true, "{mode}: {steered}");
+
+        let first = conn.agent_events().await;
+        assert_eq!(first.last().unwrap()["final_text"], "FIRST", "{mode}");
+        assert!(
+            !first
+                .iter()
+                .any(|event| event["type"] == "user_message_injected"),
+            "{mode}: the late steer joined the turn: {first:?}"
+        );
+        let second = conn.agent_events().await;
+        assert_eq!(
+            second.last().unwrap()["final_text"],
+            "SECOND",
+            "{mode}: {second:?}"
+        );
+        assert!(bodies.lock().unwrap()[2].contains("late note"), "{mode}");
+        let saved = service.thread_events(&thread);
+        assert_eq!(count_text(&saved, "late note"), 1, "{mode}: {saved:?}");
+        let note = saved
+            .iter()
+            .find(|event| event.to_string().contains("late note"))
+            .unwrap();
+        assert!(
+            note.get("phase").is_none(),
+            "{mode}: saved as a steer: {note}"
+        );
+        shapes.push(shape(&saved));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(shapes[0], shapes[1], "in process vs child");
+}
+
+/// The child dies (SIGKILL) while it runs a tool, with a steer passed to it
+/// but not yet read. The service fails the turn, and the steer is not lost:
+/// it goes back to the queue, runs as the next turn, and is saved once.
+#[tokio::test]
+async fn test_child_crash_requeues_an_unread_steer() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(String::from_utf8_lossy(&req.body).to_string());
+            if bodies.len() == 1 {
+                sse_response(&tool_use_sse(
+                    "toolu_wait_1",
+                    "bash",
+                    r#"{"command": "sleep 20", "description": "wait"}"#,
+                ))
+            } else {
+                sse_response(&text_sse("AFTER-CRASH"))
+            }
+        })
+        .mount(&mock)
+        .await;
+    let mut service = Service::start_with("child", "bash_foreground_bound_secs = 60", &mock).await;
+    let mut conn = service
+        .open(&service.submit(None, "run it", "settled"))
+        .await;
+    let thread = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let requests = Arc::clone(&bodies);
+    wait_until(|| requests.lock().unwrap().len() == 1).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let mut steer = service.submit(Some(&thread), "keep this note", "none");
+    steer["delivery"] = json!("steer");
+    assert_eq!(service.call(steer).await["in_turn"], true);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let pid = child_turn_pid(&thread).expect("child");
+    // SAFETY: test-only signal to the child process found above.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+
+    let first = conn.agent_events().await;
+    let failed = first.last().unwrap();
+    assert_eq!(failed["status"]["status"], "failed", "{first:?}");
+    let second = conn.agent_events().await;
+    assert_eq!(
+        second.last().unwrap()["final_text"],
+        "AFTER-CRASH",
+        "{second:?}"
+    );
+    let last_request = bodies.lock().unwrap().last().unwrap().clone();
+    assert!(last_request.contains("keep this note"), "{last_request}");
+    let saved = service.thread_events(&thread);
+    assert_eq!(count_text(&saved, "keep this note"), 1, "{saved:?}");
+    service.process.kill().await.ok();
+}
+
+/// After a deploy the service's program path holds a newer build, so its
+/// next child is newer than the service. Simulated with a wrapper at that
+/// path that adds lines and fields this build does not know: the service
+/// skips the unknown lines, ignores the unknown field, and the turn runs.
+#[tokio::test]
+async fn test_a_newer_child_works_under_this_service() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(answer_with(None, "FROM-NEWER"))
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+
+    // As `just install` does: write the new build beside it, then rename.
+    let real = env!("CARGO_BIN_EXE_zdx");
+    let wrapper = format!(
+        "#!/bin/sh\n\"{real}\" \"$@\" | while IFS= read -r line; do\n  \
+         printf '%s\\n' '{{\"event\":{{\"type\":\"from_a_newer_build\",\"detail\":1}}}}'\n  \
+         printf '%s\\n' '\"also_new\"'\n  \
+         printf '%s\\n' \"$line\" | sed 's/^{{\"event\":{{\"type\":\"assistant_completed\",/{{\"event\":{{\"type\":\"assistant_completed\",\"added_later\":true,/'\n\
+         done\n"
+    );
+    let next = bin.path().join("zdx.new");
+    fs::write(&next, wrapper).unwrap();
+    fs::set_permissions(&next, <fs::Permissions as PermissionsExt>::from_mode(0o755)).unwrap();
+    fs::rename(&next, &program).unwrap();
+
+    let (_, events) = service.chat_turn(None, "hello newer").await;
+    let last = events.last().unwrap();
+    assert_eq!(last["status"]["status"], "completed", "{events:?}");
+    assert_eq!(last["final_text"], "FROM-NEWER");
+    assert!(
+        events
+            .iter()
+            .any(|event| event["type"] == "assistant_completed"),
+        "a known event with an added field still arrives: {events:?}"
+    );
+    assert!(
+        service.log().contains("Skipped an unknown chat turn line"),
+        "{}",
+        service.log()
+    );
     service.process.kill().await.ok();
 }

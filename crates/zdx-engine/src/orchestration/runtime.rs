@@ -383,6 +383,7 @@ impl Engine {
     ) -> anyhow::Result<Arc<Self>> {
         let update_delivery = workers.update_delivery;
         let (workers, worker_events) = WorkerManager::from_config(workers)?;
+        super::child_turn::remove_stale_files();
         let runner: TurnRunner = Arc::new(move |request| {
             Box::pin(async move {
                 if chat_turns == crate::config::ChatTurnRunner::Child
