@@ -24,7 +24,6 @@ LLM provider implementations, used by `zdx-engine`.
 - `src/embeddings.rs` — hosted text-embeddings client (OpenAI-compatible `/embeddings`); explicit opt-in corpus/query embedding for native memory — batching, budgets, and persistence live in `zdx-engine`
 - `src/opencode_go.rs` — meta-provider that routes to inner clients based on model registry hints; every route sends `x-opencode-session` using collision-safe encoding of the thread/conversation id, or a client-scoped UUID for one-shot threadless runs. Threadless TUI chats supply a stable conversation id across turns.
 - `src/debug_metrics.rs`, `src/debug_trace.rs` — debug/tracing wrappers for provider streams
-- `src/thinking_parser.rs` — SSE stream content parser
 - `src/tool_names.rs` — per-provider tool names on the wire (`ToolNamePolicy`, `ToolNames`): maps declared tools and replayed tool calls to wire names, and streamed tool calls back; unknown wire names pass through
 
 ## Conventions
