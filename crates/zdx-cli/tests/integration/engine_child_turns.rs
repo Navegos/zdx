@@ -1175,3 +1175,142 @@ async fn test_child_editor_turn_matches_the_in_process_turn() {
     }
     child.process.kill().await.ok();
 }
+
+/// The `bg-…` ids in a provider request, in order of first appearance.
+fn bg_ids(body: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find("bg-") {
+        let id = rest[start..].chars().take(39).collect::<String>();
+        if id.len() == 39 && !ids.contains(&id) {
+            ids.push(id);
+        }
+        rest = &rest[start + 3..];
+    }
+    ids
+}
+
+/// `background_output`'s answer without what differs between two runs.
+fn job_view(output: &Value, mode: &str) -> Value {
+    let data = &output["data"];
+    let text = |key: &str| data[key].as_str().unwrap_or_default().replace(mode, "MODE");
+    json!({
+        "status": data["status"],
+        "exit_code": data["exit_code"],
+        "stdout": text("stdout"),
+        "stderr": text("stderr"),
+        "waited_for": data["waited_for"],
+    })
+}
+
+/// Two `background: true` commands of turn 1, one ending with 0 and one with
+/// 7, read with `background_output` from later turns, the same in both
+/// runners: turn 2 runs while the second still runs and sees the first's
+/// exit code and output; turn 3 waits for the second and sees its code and
+/// stderr. A child turn's child stays while the commands run (the turns
+/// after it are not blocked) and exits once they have ended.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_detached_background_commands_report_their_exits_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let ok_marker = format!("DETACHED-OK-{mode}");
+        let fail_marker = format!("DETACHED-FAIL-{mode}");
+        let mock = MockServer::start().await;
+        let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&bodies);
+        let background = |command: String| {
+            json!({"command": command, "description": "a job", "background": true}).to_string()
+        };
+        let ok_job = background(format!("sleep 1; echo {ok_marker}"));
+        let fail_job = background(format!("sleep 6; echo {fail_marker} >&2; exit 7"));
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(body.clone());
+                let read = |index: usize, wait: Option<u64>| {
+                    let mut input = json!({"bg_id": bg_ids(&body)[index]});
+                    if let Some(secs) = wait {
+                        input["wait_for"] = json!("exit");
+                        input["wait_secs"] = json!(secs);
+                    }
+                    sse_response(&tool_use_sse(
+                        &format!("toolu_read_{}", bodies.len()),
+                        "background_output",
+                        &input.to_string(),
+                    ))
+                };
+                match bodies.len() {
+                    1 => sse_response(&tool_use_sse("toolu_ok_1", "bash", &ok_job)),
+                    2 => sse_response(&tool_use_sse("toolu_fail_1", "bash", &fail_job)),
+                    3 => sse_response(&text_sse("T1")),
+                    4 => read(0, Some(20)),
+                    5 => read(1, None),
+                    6 => sse_response(&text_sse("T2")),
+                    7 => read(1, Some(30)),
+                    _ => sse_response(&text_sse("T3")),
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+
+        let (reply, first) = service.chat_turn(None, "start the jobs").await;
+        let thread = reply["thread_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            first.last().unwrap()["final_text"],
+            "T1",
+            "{mode}: {first:?}"
+        );
+
+        let (_, second) = service.chat_turn(Some(&thread), "the first?").await;
+        assert_eq!(
+            second.last().unwrap()["final_text"],
+            "T2",
+            "{mode}: {second:?}"
+        );
+        assert!(
+            process_running(&fail_marker),
+            "{mode}: turn 2 ran meanwhile"
+        );
+        assert_eq!(
+            child_turn_running(&thread),
+            mode == "child",
+            "{mode}: turn 1's child waits for its commands"
+        );
+
+        let (_, third) = service.chat_turn(Some(&thread), "the second?").await;
+        assert_eq!(
+            third.last().unwrap()["final_text"],
+            "T3",
+            "{mode}: {third:?}"
+        );
+        wait_until(|| !child_turn_running(&thread)).await;
+        let turns = service.home.path().join("run").join("chat-turns");
+        wait_until(|| fs::read_dir(&turns).map_or(true, |mut dir| dir.next().is_none())).await;
+
+        let bodies = bodies.lock().unwrap().clone();
+        let views: Vec<Value> = [4, 5, 7]
+            .into_iter()
+            .map(|after| job_view(&last_tool_result(&bodies[after]), mode))
+            .collect();
+        runs.push(views);
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "in process vs child");
+    let views = &runs[0];
+    assert_eq!(views[0]["status"], "exited", "{views:?}");
+    assert_eq!(views[0]["exit_code"], 0, "{views:?}");
+    assert_eq!(views[0]["stdout"], "DETACHED-OK-MODE\n", "{views:?}");
+    assert_eq!(views[1]["status"], "running", "{views:?}");
+    assert_eq!(views[2]["status"], "exited", "{views:?}");
+    assert_eq!(views[2]["exit_code"], 7, "{views:?}");
+    assert_eq!(views[2]["stderr"], "DETACHED-FAIL-MODE\n", "{views:?}");
+    assert_eq!(views[2]["waited_for"], "exit", "{views:?}");
+}

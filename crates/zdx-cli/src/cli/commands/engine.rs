@@ -60,7 +60,8 @@ pub async fn serve(root: &Path) -> Result<()> {
 }
 
 /// `zdx engine chat-turn` (internal): one chat turn for the engine service,
-/// then its background commands. Contract: `zdx_engine::orchestration::child_turn`.
+/// then its background commands (moved and `background: true`). Contract:
+/// `zdx_engine::orchestration::child_turn`.
 ///
 /// # Errors
 /// When the lease or the input cannot be used, or the events cannot be
@@ -85,6 +86,9 @@ pub async fn chat_turn(
         // Same rule as `zdx exec`: a command moved to the background belongs
         // to this process, which waits for it, on every exit path.
         zdx_engine::tools::background::drain_adopted_jobs().await;
+        // Unlike `zdx exec`, also wait for `background: true` commands, so
+        // their exits are recorded as when the service runs the turn.
+        zdx_engine::tools::background::wait_detached_exits().await;
         result
     }
     #[cfg(not(unix))]

@@ -36,6 +36,27 @@ const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 /// while leaving genuinely repeated work detectable.
 static READ_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// How many `background: true` processes this process still waits on to
+/// record their exit ([`wait_detached_exits`]).
+static DETACHED_WAITERS: std::sync::LazyLock<tokio::sync::watch::Sender<usize>> =
+    std::sync::LazyLock::new(|| tokio::sync::watch::Sender::new(0));
+
+/// Counts one detached waiter while it lives, however its task ends.
+struct DetachedWaiter;
+
+impl DetachedWaiter {
+    fn start() -> Self {
+        DETACHED_WAITERS.send_modify(|count| *count += 1);
+        Self
+    }
+}
+
+impl Drop for DetachedWaiter {
+    fn drop(&mut self) {
+        DETACHED_WAITERS.send_modify(|count| *count -= 1);
+    }
+}
+
 /// Background-mode subset of the `Bash` tool input.
 ///
 /// `timeout_secs` reuses the Bash tool's coercion so `0` and `"0"` mean the
@@ -159,7 +180,9 @@ pub async fn run_background(input: &Value, ctx: &ToolContext) -> ToolOutput {
     // Detached waiter: own the child, reap it on exit, and record the code.
     let waiter_id = bg_id.clone();
     let mut child = spawn.child;
+    let counted = DetachedWaiter::start();
     tokio::spawn(async move {
+        let _counted = counted;
         let code = child.wait().await.ok().and_then(|s| s.code());
         background_activity::mark_exited(&waiter_id, code);
     });
@@ -216,6 +239,17 @@ pub async fn drain_adopted_jobs() {
             }
         }
     }
+}
+
+/// Waits until every `background: true` process this process started has
+/// exited and its exit is recorded. Only this process can reap them, so a
+/// process that exits first leaves their records `running` with no exit
+/// code. A child chat turn awaits this after its turn is saved and its lease
+/// closed, so its commands report their exits as they do under the service.
+/// It never signals a process and has no deadline.
+pub async fn wait_detached_exits() {
+    let mut count = DETACHED_WAITERS.subscribe();
+    let _ = count.wait_for(|count| *count == 0).await;
 }
 
 /// Best-effort teardown of a spawn that failed to register.
