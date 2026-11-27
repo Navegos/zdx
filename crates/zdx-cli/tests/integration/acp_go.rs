@@ -255,8 +255,13 @@ struct Harness {
 }
 
 impl Harness {
-    #[allow(clippy::too_many_lines)]
     async fn start(bin: &std::ffi::OsStr) -> Self {
+        Self::start_with(bin, "").await
+    }
+
+    /// Like [`Self::start`], with `extra` appended to the engine's config.
+    #[allow(clippy::too_many_lines)]
+    async fn start_with(bin: &std::ffi::OsStr, extra: &str) -> Self {
         let dir = tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let (home, zdx_home, root) = (base.join("home"), base.join("zh"), base.join("project"));
@@ -266,7 +271,7 @@ impl Harness {
         std::fs::write(
             zdx_home.join("config.toml"),
             format!(
-                "model = \"{MOCK_MODEL}\"\ntitle_model = \"{MOCK_MODEL}\"\nbash_foreground_bound_secs = 0\n"
+                "model = \"{MOCK_MODEL}\"\ntitle_model = \"{MOCK_MODEL}\"\nbash_foreground_bound_secs = 0\n{extra}"
             ),
         )
         .unwrap();
@@ -487,7 +492,35 @@ fn go_bin() -> Option<std::ffi::OsString> {
 async fn test_real_acp_agent_edits_cancels_and_continues() {
     let Some(bin) = go_bin() else { return };
     let mut h = Harness::start(&bin).await;
+    edit_cancel_and_continue(&mut h).await;
+    h.finish().await;
+}
 
+/// Opt-in: the same flow with `[engine] chat_turns = "child"`: each editor
+/// turn runs in a child `zdx engine chat-turn` process, and the editor sees
+/// the same edit, cancel, and next prompt.
+#[tokio::test]
+async fn test_real_acp_agent_in_child_turns_edits_cancels_and_continues() {
+    let Some(bin) = go_bin() else { return };
+    let mut h = Harness::start_with(&bin, "[engine]\nchat_turns = \"child\"\n").await;
+    edit_cancel_and_continue(&mut h).await;
+    let mut text = std::fs::read_to_string(h.zdx_home.join("engine.log")).unwrap_or_default();
+    for entry in std::fs::read_dir(h.zdx_home.join("logs"))
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
+    }
+    assert_eq!(
+        text.matches("Chat turn runs in a child process").count(),
+        3,
+        "{text}"
+    );
+    h.finish().await;
+}
+
+async fn edit_cancel_and_continue(h: &mut Harness) {
     // 1. An edit through the engine's own tool, on the file on disk.
     let (updates, done) = h.run("PROMPT-EDIT a.txt").await;
     assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
@@ -544,7 +577,6 @@ async fn test_real_acp_agent_edits_cancels_and_continues() {
     assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
     assert_eq!(message_text(&updates), "Back.");
     assert_eq!(h.seen.lock().unwrap().agent_models.len(), 4);
-    h.finish().await;
 }
 
 fn option<'a>(options: &'a Value, id: &str) -> &'a Value {

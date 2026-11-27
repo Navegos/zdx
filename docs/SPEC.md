@@ -867,7 +867,7 @@ A persistent-profile thread (by default the reserved built-in `orchestrator`) is
 
 ### Chat turn runner (pilot)
 
-The service reads `[engine] chat_turns` from its config when it starts. `"in_process"` (default) runs every turn in the service. `"child"` runs each text-only chat TUI turn (ordinary, `chat: true`, no `route`, no images, not a rerun) in a child process, `zdx --root <root> engine chat-turn` (hidden); every other turn stays in the service. The queue, subscriptions, steering, cancel, and the thread's run lease stay in the service, and the child runs the same turn code, so clients see the same events and the thread saves the same turn.
+The service reads `[engine] chat_turns` from its config when it starts. `"in_process"` (default) runs every turn in the service. `"child"` runs each text-only chat TUI or editor turn (ordinary, `chat: true` or `acp: true`, no `route`, no images, not a rerun) in a child process, `zdx --root <root> engine chat-turn` (hidden); every other turn stays in the service. The queue, subscriptions, steering, cancel, and the thread's run lease stay in the service, and the child runs the same turn code, so clients see the same events and the thread saves the same turn.
 
 ```toml
 [engine]
@@ -875,13 +875,13 @@ chat_turns = "child"
 ```
 
 - **Lease.** The service passes its locked run-lease file to the child as descriptor 3. The child checks it is that thread's lock file and marks it close-on-exec, so tools never inherit it. The lock is held while either side has the file open. The child closes it once the turn is saved, before it waits for its background commands, so the next turn and other writers are not blocked by those commands.
-- **Input.** The message text and the config root go in a file under `$ZDX_HOME/run/chat-turns/`; steers go in a steer file there (lines with the service's input id and sender). Both are removed when the child exits; files a killed service left behind are removed when the service starts again (its children were stopped with it).
+- **Input.** The message text, the config root, and the client (`chat` or `acp`, which picks the instruction layer and the surface as in the service) go in a file under `$ZDX_HOME/run/chat-turns/`; steers go in a steer file there (lines with the service's input id and sender). Both are removed when the child exits; files a killed service left behind are removed when the service starts again (its children were stopped with it).
 - **Events.** The child writes one JSON line per agent event (`{"event": …}`; no `turn_checkpoint`, and `turn_finished` without its history), then `"persisted"` once the turn is on disk. The service relays the events as it relays its own turns' events, and ends the turn at `"persisted"`. Lines it does not know are skipped, so a newer child works under an older service.
 - **Steers.** A steer the service admits into the running turn goes to the steer file at once. The child adds it at its next safe point and reports it as `user_message_injected` with the service's input id. A steer the child never reported goes back to the turn's unread steers when the turn ends (the same rules as a turn in the service: queued, or given back after a cancel). A child that exits without `"persisted"` cannot say which steers it read: they are treated as unread and may run again. The saved steer keeps only its text, so the service cannot check the thread file instead.
 - **Cancel.** Cancel sends the child `SIGINT`: it ends the turn as interrupted and saves it. A child that has not finished 15 s later is stopped by its supervisor (`SIGTERM`, then `SIGKILL`).
 - **Lifetime.** The child keeps running after the turn while it waits for commands its turn moved to the background; the service keeps supervising it. When the service stops, its children stop too, as in-process background commands do.
 - **Program.** The child is the service's own executable path (`current_exe`): after a deploy that is the newly installed binary, so a child can be newer than the service it serves.
-- **Not covered.** Images, reruns, routed and editor (`acp`) turns, and persistent-profile turns always run in the service. A failed child start fails the turn; it does not fall back to the service.
+- **Not covered.** Images, reruns, routed turns, and persistent-profile turns always run in the service. A failed child start fails the turn; it does not fall back to the service.
 
 ### Orchestrator topics (Telegram client)
 

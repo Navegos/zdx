@@ -23,8 +23,8 @@
 //! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
 //!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
 //!
-//! Only text-only chat TUI turns run here ([`eligible`]); every other turn
-//! stays in the service.
+//! Only text-only turns of the chat TUI and of editors (ACP) run here
+//! ([`eligible`]); every other turn stays in the service.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -60,20 +60,22 @@ pub enum ChildLine {
 }
 
 /// What a child turn reads from its input file. `config_root` is the
-/// service's value as is, so config layers resolve the same.
+/// service's value as is, so config layers resolve the same; `client` picks
+/// the instruction layer and the surface, as in the service.
 #[derive(Debug, Serialize, Deserialize)]
 struct ChildInput {
     text: String,
     config_root: PathBuf,
+    client: OrdinaryClient,
 }
 
-/// Whether `request` runs in a child: a text-only turn of the chat TUI on an
-/// ordinary thread, not routed and not a rerun.
+/// Whether `request` runs in a child: a text-only turn of the chat TUI or an
+/// editor (ACP) on an ordinary thread, not routed and not a rerun.
 #[must_use]
 pub fn eligible(request: &TurnRequest) -> bool {
     cfg!(unix)
         && request.ordinary
-        && request.client == OrdinaryClient::Chat
+        && matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp)
         && request.route.is_none()
         && request.images.is_empty()
         && !request.rerun
@@ -107,6 +109,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
 
     let TurnRequest {
         thread_id,
+        client,
         config_root,
         text,
         events,
@@ -127,6 +130,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     let input = ChildInput {
         text,
         config_root: config_root.clone(),
+        client,
     };
     std::fs::write(&files.input, serde_json::to_vec(&input)?)
         .with_context(|| format!("write {}", files.input.display()))?;
@@ -409,7 +413,7 @@ async fn run_child(
 ) {
     run_ordinary(OrdinaryTurn {
         thread_id: args.thread_id.clone(),
-        client: OrdinaryClient::Chat,
+        client: input.client,
         rerun: false,
         config_root: input.config_root,
         route: None,

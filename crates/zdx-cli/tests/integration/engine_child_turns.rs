@@ -1107,3 +1107,71 @@ async fn test_engine_death_during_a_background_drain_recovers_like_in_process() 
     }
     assert_eq!(runs[0], runs[1], "in process vs child");
 }
+
+/// An editor (ACP) turn, run first in the service and then in a child: the
+/// same agent events and the same saved thread, down to the prompt's
+/// `prefix_key`, and both prompts carry the editor's instruction layer.
+#[tokio::test]
+async fn test_child_editor_turn_matches_the_in_process_turn() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body).to_string());
+            sse_response(&text_sse("EDITOR-ANSWER"))
+        })
+        .mount(&mock)
+        .await;
+    let editor_turn = |service: &Service| {
+        let mut submit = service.submit(None, "explain this", "turn");
+        submit["chat"] = json!(false);
+        submit["acp"] = json!(true);
+        submit
+    };
+
+    let in_process = Service::start("in_process", &mock).await;
+    let mut conn = in_process.open(&editor_turn(&in_process)).await;
+    let thread_a = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events_a = conn.agent_events().await;
+    assert!(
+        !in_process.log().contains(CHILD_LOG),
+        "{}",
+        in_process.log()
+    );
+    let mut child = in_process.restart("child").await;
+
+    let mut conn = child.open(&editor_turn(&child)).await;
+    let thread_b = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events_b = conn.agent_events().await;
+    assert!(child.log().contains(CHILD_LOG), "{}", child.log());
+    assert_eq!(
+        types(&events_a),
+        types(&events_b),
+        "{events_a:?}\n{events_b:?}"
+    );
+    assert_eq!(events_b.last().unwrap()["final_text"], "EDITOR-ANSWER");
+    assert_eq!(
+        normalized(&child.thread_events(&thread_a)),
+        normalized(&child.thread_events(&thread_b)),
+    );
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert!(body.contains("through the Agent Client Protocol"), "{body}");
+    }
+    child.process.kill().await.ok();
+}

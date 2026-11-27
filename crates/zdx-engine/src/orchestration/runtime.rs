@@ -58,7 +58,8 @@ pub const ACP_ACTIVITY_KIND: &str = "acp";
 /// The client an unrouted ordinary turn is for, from its submit
 /// ([`Submit::chat`], [`Submit::acp`]); it picks the instruction layer and
 /// the surface. A routed turn is the bot's whatever this says.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum OrdinaryClient {
     /// No interactive client: the non-interactive layer.
     #[default]
