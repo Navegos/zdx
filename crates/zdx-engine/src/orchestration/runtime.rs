@@ -377,12 +377,19 @@ impl Engine {
     ///
     /// # Errors
     /// Returns an error when the worker runner is not validly configured.
-    pub fn start(workers: &crate::config::WorkersConfig) -> anyhow::Result<Arc<Self>> {
+    pub fn start(
+        workers: &crate::config::WorkersConfig,
+        chat_turns: crate::config::ChatTurnRunner,
+    ) -> anyhow::Result<Arc<Self>> {
         let update_delivery = workers.update_delivery;
         let (workers, worker_events) = WorkerManager::from_config(workers)?;
-        let runner: TurnRunner = Arc::new(|request| {
+        let runner: TurnRunner = Arc::new(move |request| {
             Box::pin(async move {
-                if request.ordinary {
+                if chat_turns == crate::config::ChatTurnRunner::Child
+                    && super::child_turn::eligible(&request)
+                {
+                    super::child_turn::run_in_child(request).await;
+                } else if request.ordinary {
                     run_ordinary_turn(request).await;
                 } else {
                     run_profile_turn(request).await;
@@ -1992,7 +1999,7 @@ fn load_config(root: &Path) -> Result<Config> {
     Config::load_layered(&paths::config_layer_paths_for(root)).context("load config")
 }
 
-fn failed(message: String) -> AgentEvent {
+pub(super) fn failed(message: String) -> AgentEvent {
     AgentEvent::TurnFinished {
         status: TurnStatus::Failed {
             kind: ErrorKind::Internal,
@@ -2128,9 +2135,45 @@ async fn run_and_persist(
 /// (every builtin tool, the Telegram layer when routed), recorded and
 /// persisted here like a profile turn.
 async fn run_ordinary_turn(request: TurnRequest) {
-    let TurnRequest {
+    run_ordinary(OrdinaryTurn {
+        thread_id: request.thread_id,
+        client: request.client,
+        rerun: request.rerun,
+        config_root: request.config_root,
+        route: request.route,
+        text: request.text,
+        images: request.images,
+        events: request.events,
+        cancel: request.cancel,
+        steer: SteerSource::Inbox(request.steer),
+        run_lease: request.run_lease,
+    })
+    .await;
+}
+
+/// One ordinary turn, in whichever process runs it: the service itself, or
+/// a child `zdx engine chat-turn` ([`super::child_turn`]).
+pub struct OrdinaryTurn {
+    pub thread_id: String,
+    pub client: OrdinaryClient,
+    pub rerun: bool,
+    pub config_root: PathBuf,
+    pub route: Option<Route>,
+    pub text: String,
+    pub images: Vec<InputImage>,
+    /// Agent events of the turn, the last one `TurnFinished`; the turn is
+    /// on disk once this returns.
+    pub events: AgentEventTx,
+    pub cancel: CancellationToken,
+    pub steer: SteerSource,
+    pub run_lease: Option<Arc<ThreadRunLease>>,
+}
+
+/// Prepares, runs, and persists one ordinary turn; resolves once it is on
+/// disk.
+pub async fn run_ordinary(turn: OrdinaryTurn) {
+    let OrdinaryTurn {
         thread_id,
-        ordinary: _,
         client,
         rerun,
         config_root,
@@ -2139,11 +2182,9 @@ async fn run_ordinary_turn(request: TurnRequest) {
         images,
         events,
         cancel,
-        registry: _,
-        workers: _,
         steer,
         run_lease,
-    } = request;
+    } = turn;
     let input = (!rerun).then_some((text, images.as_slice()));
     let layer = match (route, client) {
         (Some(_), _) => OrdinaryLayer::Telegram,
@@ -2179,7 +2220,7 @@ async fn run_ordinary_turn(request: TurnRequest) {
         activity_parent_thread_id: None,
         activity_subagent_name: None,
         tool_timeout: None,
-        steer: Some(SteerSource::Inbox(steer)),
+        steer: Some(steer),
         run_lease: Some(prepared.run_lease),
     };
     run_and_persist(
@@ -2290,7 +2331,7 @@ fn record_failure(thread: &mut Thread, err: &anyhow::Error) {
 /// The drain's lease for this thread, else a lease of the turn's own: this
 /// service's turn is the thread's only writer from before the user message
 /// is recorded until the turn is persisted.
-fn lease_for_turn(
+pub(super) fn lease_for_turn(
     thread_id: &str,
     held: Option<Arc<ThreadRunLease>>,
 ) -> Result<Arc<ThreadRunLease>> {

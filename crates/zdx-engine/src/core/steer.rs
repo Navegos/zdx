@@ -108,6 +108,17 @@ impl SteerInbox {
         self.lock().items.len()
     }
 
+    /// Puts `items` back in front of the pending ones, in their order: steers
+    /// a child turn was given but never added to its turn. Also after
+    /// [`Self::close`]: they are unread, so [`Self::drain_unread`] returns
+    /// them to the owner like any other.
+    pub fn requeue_front(&self, items: Vec<SteerItem>) {
+        let mut state = self.lock();
+        for item in items.into_iter().rev() {
+            state.items.push_front(item);
+        }
+    }
+
     /// Closes the inbox and returns the items the turn never took.
     #[must_use]
     pub fn drain_unread(&self) -> Vec<SteerItem> {
@@ -117,11 +128,17 @@ impl SteerInbox {
     }
 }
 
-/// One line of a worker's steer file.
+/// One line of a steer file. A worker's manager writes `seq` and `text`;
+/// the engine's child turns also write the inbox `id` and `source`, so the
+/// child reports a steer under the id and sender it was accepted with.
 #[derive(Debug, Serialize, Deserialize)]
 struct SteerLine {
     seq: u64,
     text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -193,8 +210,10 @@ fn read_complete_lines(path: &Path, offset: u64) -> std::io::Result<(Vec<SteerIt
         .split(|byte| *byte == b'\n')
         .filter_map(|line| serde_json::from_slice::<SteerLine>(line).ok())
         .map(|line| SteerItem {
-            id: line.seq.to_string(),
-            source: SOURCE_ORCHESTRATOR.to_string(),
+            id: line.id.unwrap_or_else(|| line.seq.to_string()),
+            source: line
+                .source
+                .unwrap_or_else(|| SOURCE_ORCHESTRATOR.to_string()),
             text: line.text,
         })
         .collect();
@@ -207,11 +226,36 @@ fn read_complete_lines(path: &Path, offset: u64) -> std::io::Result<(Vec<SteerIt
 /// # Errors
 /// Returns an error when the file cannot be opened or written.
 pub fn append_steer_line(path: &Path, seq: u64, text: &str) -> std::io::Result<()> {
-    let mut line = serde_json::to_vec(&SteerLine {
-        seq,
-        text: text.to_string(),
-    })
-    .map_err(std::io::Error::other)?;
+    write_steer_line(
+        path,
+        &SteerLine {
+            seq,
+            text: text.to_string(),
+            id: None,
+            source: None,
+        },
+    )
+}
+
+/// Appends `item` as one steer line, keeping its id and source. Same error
+/// rule as [`append_steer_line`].
+///
+/// # Errors
+/// Returns an error when the file cannot be opened or written.
+pub fn append_steer_item(path: &Path, seq: u64, item: &SteerItem) -> std::io::Result<()> {
+    write_steer_line(
+        path,
+        &SteerLine {
+            seq,
+            text: item.text.clone(),
+            id: Some(item.id.clone()),
+            source: Some(item.source.clone()),
+        },
+    )
+}
+
+fn write_steer_line(path: &Path, line: &SteerLine) -> std::io::Result<()> {
+    let mut line = serde_json::to_vec(line).map_err(std::io::Error::other)?;
     line.push(b'\n');
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(&line)?;
@@ -283,6 +327,34 @@ mod tests {
         assert_eq!(inbox.try_push(item("3")), Err(item("3")));
         assert_eq!(inbox.drain_unread(), vec![item("2")]);
         assert!(inbox.drain_unread().is_empty());
+    }
+
+    #[test]
+    fn requeued_items_go_back_in_front_in_order() {
+        let inbox = SteerInbox::new();
+        inbox.try_push(item("3")).unwrap();
+        inbox.requeue_front(vec![item("1"), item("2")]);
+        inbox.close();
+        inbox.requeue_front(vec![item("0")]);
+        assert!(inbox.take().is_empty(), "closed: nothing is taken");
+        assert_eq!(
+            inbox.drain_unread(),
+            vec![item("0"), item("1"), item("2"), item("3")]
+        );
+    }
+
+    /// A child turn's line keeps the inbox id and source; a worker line
+    /// without them reads as before.
+    #[test]
+    fn steer_lines_keep_the_inbox_id_and_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steer.jsonl");
+        append_steer_item(&path, 1, &item("input-7")).unwrap();
+        append_steer_line(&path, 2, "from a manager").unwrap();
+        let taken = SteerFile::new(path).take();
+        assert_eq!(taken[0], item("input-7"));
+        assert_eq!(taken[1].id, "2");
+        assert_eq!(taken[1].source, SOURCE_ORCHESTRATOR);
     }
 
     #[test]

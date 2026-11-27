@@ -25,7 +25,11 @@ const EXEC_ERROR_FD: RawFd = 7;
 const GATE_READ_FD: RawFd = 8;
 const GATE_WRITE_FD: RawFd = 9;
 const TARGET_STDIN_FD: RawFd = 10;
-const FIRST_UNUSED_FD: RawFd = 11;
+/// Slot of the descriptor [`SupervisedCommand::pass_fd3`] hands the target.
+const PASSED_FD: RawFd = 11;
+const FIRST_UNUSED_FD: RawFd = 12;
+/// Where the target finds the passed descriptor.
+const TARGET_PASSED_FD: RawFd = 3;
 const POLL_INTERVAL_MS: i32 = 25;
 
 /// Startup frame tags written on `EXEC_ERROR_FD`.
@@ -83,6 +87,7 @@ pub struct SupervisedCommand {
     cwd: PathBuf,
     env_overrides: Vec<(OsString, OsString)>,
     stdin_null: bool,
+    passed_fd: Option<RawFd>,
 }
 
 impl SupervisedCommand {
@@ -93,6 +98,7 @@ impl SupervisedCommand {
             cwd: PathBuf::from("."),
             env_overrides: Vec::new(),
             stdin_null: false,
+            passed_fd: None,
         }
     }
 
@@ -119,6 +125,15 @@ impl SupervisedCommand {
 
     pub fn stdin_null(&mut self) -> &mut Self {
         self.stdin_null = true;
+        self
+    }
+
+    /// Hands the target a duplicate of `fd` as its descriptor 3, without
+    /// close-on-exec. The supervisor keeps no copy, so the open file is
+    /// shared by the caller and the target only. `fd` must stay open until
+    /// [`Self::spawn`] returns.
+    pub fn pass_fd3(&mut self, fd: RawFd) -> &mut Self {
+        self.passed_fd = Some(fd);
         self
     }
 
@@ -321,6 +336,7 @@ struct PreparedCommand {
     env: Vec<CString>,
     env_ptrs: Vec<usize>,
     cwd: CString,
+    pass_fd3: bool,
 }
 
 impl PreparedCommand {
@@ -345,6 +361,7 @@ impl PreparedCommand {
             env,
             env_ptrs,
             cwd: cstring(command.cwd.as_os_str(), "working directory")?,
+            pass_fd3: command.passed_fd.is_some(),
         })
     }
 
@@ -414,7 +431,7 @@ async fn spawn(
         duplicate_stdin_or_null()?
     };
 
-    let source_fds = [
+    let mut source_fds = vec![
         lease_supervisor.as_raw_fd(),
         completion_supervisor.as_raw_fd(),
         stdout_target.as_raw_fd(),
@@ -424,6 +441,7 @@ async fn spawn(
         gate_supervisor.as_raw_fd(),
         stdin_file.as_raw_fd(),
     ];
+    source_fds.extend(command.passed_fd);
     let high_fds: Vec<OwnedFd> = source_fds
         .into_iter()
         .map(duplicate_high)
@@ -631,11 +649,15 @@ unsafe fn run_supervisor(
         GATE_READ_FD,
         GATE_WRITE_FD,
         TARGET_STDIN_FD,
+        PASSED_FD,
     ];
     for (&source, &target) in sources.iter().zip(&fixed) {
         if unsafe { libc::dup2(source, target) } == -1 {
             unsafe { report_errno_and_exit(sources[4], last_errno()) };
         }
+    }
+    if !command.pass_fd3 {
+        unsafe { libc::close(PASSED_FD) };
     }
     unsafe { close_unrelated_fds(max_fd) };
     unsafe {
@@ -662,6 +684,7 @@ unsafe fn run_supervisor(
         libc::close(STDERR_FD);
         libc::close(GATE_READ_FD);
         libc::close(TARGET_STDIN_FD);
+        libc::close(PASSED_FD);
     }
 
     if unsafe { libc::setpgid(target_pid, target_pid) } == -1 {
@@ -747,6 +770,13 @@ unsafe fn run_target(command: &PreparedCommand, old_signal_mask: libc::sigset_t)
         libc::close(STDOUT_FD);
         libc::close(STDERR_FD);
         libc::close(TARGET_STDIN_FD);
+    }
+    // `LEASE_FD` (3) was closed above; `dup2` clears close-on-exec.
+    if command.pass_fd3 {
+        if unsafe { libc::dup2(PASSED_FD, TARGET_PASSED_FD) } == -1 {
+            unsafe { report_errno_and_exit(EXEC_ERROR_FD, last_errno()) };
+        }
+        unsafe { libc::close(PASSED_FD) };
     }
     if unsafe { libc::fcntl(EXEC_ERROR_FD, libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
         unsafe { report_errno_and_exit(EXEC_ERROR_FD, last_errno()) };
@@ -1170,6 +1200,31 @@ mod tests {
         let outcome = child.wait().await.unwrap();
         assert_eq!(outcome.status.signal(), Some(libc::SIGPIPE));
         assert_eq!(outcome.status.code(), None);
+    }
+
+    #[tokio::test]
+    async fn passes_fd3_to_the_target_only() {
+        let (mut read, write) = std::io::pipe().unwrap();
+        let mut command = SupervisedCommand::new("/bin/sh");
+        command.args(["-c", "echo passed >&3; exec 3>&-; sleep 5"]);
+        command.pass_fd3(write.as_raw_fd());
+        let mut child = command.spawn(Duration::from_secs(1)).await.unwrap();
+        drop(write);
+        let started = std::time::Instant::now();
+        let text = tokio::task::spawn_blocking(move || {
+            let mut text = String::new();
+            read.read_to_string(&mut text).map(|_| text)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(text, "passed\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the supervisor or the target kept a copy of the passed descriptor"
+        );
+        child.cancel();
+        let _ = child.wait().await;
     }
 
     #[tokio::test]

@@ -305,6 +305,13 @@ enabled = true
 # base_url = "https://api.mistral.ai/v1"
 models = ["voxtral-mini-latest"]
 
+# Engine service settings (read when it starts).
+# chat_turns: where chat TUI turns run. "in_process" (default) runs them in
+# the service; "child" (pilot) runs each text-only TUI turn as a child
+# `zdx engine chat-turn` process. Contract: docs/SPEC.md §18.
+[engine]
+chat_turns = "in_process"
+
 # Where the engine service runs worker turns (read when it starts).
 # "local": a child `zdx exec` in the worker's root (default).
 # "external": the launcher in [workers.external] runs each turn elsewhere

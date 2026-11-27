@@ -1,0 +1,506 @@
+//! Chat turns in a child process (`[engine] chat_turns = "child"`, SPEC §18
+//! Chat turn runner): a pilot of running turns outside the engine service.
+//!
+//! The service keeps everything it owns today: the queue, the thread's run
+//! lease, subscriptions, steering, and cancel. Only the turn moves: a child
+//! `zdx engine chat-turn` runs [`run_ordinary`], the same function the
+//! service runs in process, so the recorded user message, the prompt, and the
+//! saved turn are the same.
+//!
+//! The boundary, per turn:
+//! - **Lease.** The service's locked lease file is the child's descriptor 3
+//!   ([`ThreadRunLease::adopt_inherited`]): one open file, so the lock is held
+//!   while either side has it open. The child closes it once the turn is
+//!   saved, before it waits for background commands.
+//! - **Input.** A file with the message text, removed when the child exits.
+//! - **Steers.** The service moves steers from the turn's inbox to a steer
+//!   file the child reads at safe points; a steer the child never reported
+//!   in `user_message_injected` goes back to the inbox unread.
+//! - **Events.** One JSON line per agent event on the child's stdout, then
+//!   [`ChildLine::Persisted`] once the turn is on disk. Lines the service
+//!   does not know are skipped, so a newer child works under an older
+//!   service.
+//! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
+//!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
+//!
+//! Only text-only chat TUI turns run here ([`eligible`]); every other turn
+//! stays in the service.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use tokio_util::sync::CancellationToken;
+
+use super::runtime::{OrdinaryClient, OrdinaryTurn, TurnRequest, failed, run_ordinary};
+use crate::config::paths;
+use crate::core::agent::{AgentEventTx, create_event_channel};
+use crate::core::events::AgentEvent;
+use crate::core::steer::{SteerFile, SteerInbox, SteerItem, SteerSource};
+use crate::core::thread_lease::ThreadRunLease;
+
+/// How long a cancelled child gets to save its interrupted turn.
+const CANCEL_GRACE: Duration = Duration::from_secs(15);
+/// How often the service moves new steers to the child's steer file.
+const STEER_POLL: Duration = Duration::from_millis(50);
+/// After a stop request, how long the supervisor waits before it kills.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+
+/// One line of a child turn's stdout.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChildLine {
+    /// An agent event of the turn, in order.
+    Event(Box<AgentEvent>),
+    /// The turn is on disk and every event and steer report was written.
+    Persisted,
+}
+
+/// What a child turn reads from its input file. `config_root` is the
+/// service's value as is, so config layers resolve the same.
+#[derive(Debug, Serialize, Deserialize)]
+struct ChildInput {
+    text: String,
+    config_root: PathBuf,
+}
+
+/// Whether `request` runs in a child: a text-only turn of the chat TUI on an
+/// ordinary thread, not routed and not a rerun.
+#[must_use]
+pub fn eligible(request: &TurnRequest) -> bool {
+    cfg!(unix)
+        && request.ordinary
+        && request.client == OrdinaryClient::Chat
+        && request.route.is_none()
+        && request.images.is_empty()
+        && !request.rerun
+}
+
+/// The service side: runs `request` as a child turn and resolves once the
+/// turn is saved (or the child is gone). The child keeps running afterwards
+/// while it waits for its background commands.
+pub async fn run_in_child(request: TurnRequest) {
+    #[cfg(unix)]
+    {
+        let events = request.events.clone();
+        if let Err(err) = run_in_child_unix(request).await {
+            tracing::error!(err = %format!("{err:#}"), "Chat turn in a child process failed");
+            let _ = events.send(Arc::new(failed(format!("{err:#}"))));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = request
+            .events
+            .send(Arc::new(failed("child chat turns need Unix".to_string())));
+    }
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // one turn's spawn, relay, cancel, and cleanup
+async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+    use zdx_tools::process_supervisor::SupervisedCommand;
+
+    let TurnRequest {
+        thread_id,
+        config_root,
+        text,
+        events,
+        cancel,
+        steer,
+        run_lease,
+        ..
+    } = request;
+    let lease = super::runtime::lease_for_turn(&thread_id, run_lease)?;
+
+    let dir = paths::zdx_home().join("run").join("chat-turns");
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let name = uuid::Uuid::new_v4();
+    let files = TurnFiles {
+        input: dir.join(format!("{name}.input.json")),
+        steer: dir.join(format!("{name}.steer.jsonl")),
+    };
+    let input = ChildInput {
+        text,
+        config_root: config_root.clone(),
+    };
+    std::fs::write(&files.input, serde_json::to_vec(&input)?)
+        .with_context(|| format!("write {}", files.input.display()))?;
+
+    let program = std::env::current_exe().context("locate the zdx binary")?;
+    let mut command = SupervisedCommand::new(&program);
+    command
+        .args([
+            "--root".as_ref(),
+            config_root.as_os_str(),
+            "engine".as_ref(),
+            "chat-turn".as_ref(),
+            "--thread".as_ref(),
+            thread_id.as_ref(),
+            "--input".as_ref(),
+            files.input.as_os_str(),
+            "--steer-file".as_ref(),
+            files.steer.as_os_str(),
+            "--run-lease-fd".as_ref(),
+            "3".as_ref(),
+        ])
+        .current_dir(&config_root)
+        .stdin_null()
+        .pass_fd3(lease.as_raw_fd());
+    let mut child = command
+        .spawn(SHUTDOWN_GRACE)
+        .await
+        .context("start the chat turn process")?;
+    let pid = child.identity.pid;
+    tracing::info!(thread = %thread_id, pid, "Chat turn runs in a child process");
+    let stdout = child.stdout.take().context("chat turn stdout")?;
+    let mut stderr = child.stderr.take().context("chat turn stderr")?;
+    let stderr_task = tokio::spawn(async move {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text).await;
+        text
+    });
+
+    let bridge = SteerBridge::new(steer.clone(), files.steer.clone());
+    let mut lines = BufReader::new(stdout).lines();
+    let mut injected: HashSet<String> = HashSet::new();
+    let mut persisted = false;
+    let mut interrupted_at: Option<tokio::time::Instant> = None;
+    let mut steer_tick = tokio::time::interval(STEER_POLL);
+    loop {
+        let grace = async {
+            match interrupted_at {
+                Some(at) => tokio::time::sleep_until(at + CANCEL_GRACE).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            line = lines.next_line() => {
+                let Ok(Some(line)) = line else { break };
+                match serde_json::from_str::<ChildLine>(&line) {
+                    Ok(ChildLine::Event(event)) => {
+                        if let AgentEvent::UserMessageInjected { id, .. } = &*event {
+                            injected.insert(id.clone());
+                        }
+                        let _ = events.send(Arc::new(*event));
+                    }
+                    Ok(ChildLine::Persisted) => {
+                        persisted = true;
+                        break;
+                    }
+                    Err(err) => {
+                        tracing::warn!(thread = %thread_id, %err, "Skipped an unknown chat turn line");
+                    }
+                }
+            }
+            () = cancel.cancelled(), if interrupted_at.is_none() => {
+                // SAFETY: `pid` is the supervised target, alive until reaped
+                // by its supervisor, which this handle still leases.
+                unsafe { libc::kill(pid.cast_signed(), libc::SIGINT) };
+                interrupted_at = Some(tokio::time::Instant::now());
+            }
+            () = grace => {
+                tracing::warn!(thread = %thread_id, "Cancelled chat turn did not stop; stopping it");
+                child.cancel();
+                break;
+            }
+            _ = steer_tick.tick() => bridge.forward(),
+        }
+    }
+    bridge.finish(&injected);
+
+    if persisted {
+        // The child keeps running while it drains its background commands;
+        // it must not be stopped, so its handle lives on until it exits.
+        tokio::spawn(async move {
+            while let Ok(Some(_)) = lines.next_line().await {}
+            let _ = child.wait().await;
+            let _ = stderr_task.await;
+            files.remove();
+        });
+        return Ok(());
+    }
+    child.cancel();
+    let _ = child.wait().await;
+    let stderr = stderr_task.await.unwrap_or_default();
+    files.remove();
+    let tail: String = stderr
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    anyhow::bail!("the chat turn process exited before the turn was saved: {tail}")
+}
+
+/// The turn's input and steer files, removed once the child is gone.
+struct TurnFiles {
+    input: PathBuf,
+    steer: PathBuf,
+}
+
+impl TurnFiles {
+    fn remove(&self) {
+        let _ = std::fs::remove_file(&self.input);
+        let _ = std::fs::remove_file(&self.steer);
+    }
+}
+
+/// Moves steers from a turn's inbox to its child's steer file.
+struct SteerBridge {
+    inbox: SteerInbox,
+    path: PathBuf,
+    sent: std::sync::Mutex<BridgeState>,
+}
+
+#[derive(Default)]
+struct BridgeState {
+    seq: u64,
+    sent: Vec<SteerItem>,
+    /// A write failed; later steers stay in the inbox.
+    broken: bool,
+}
+
+impl SteerBridge {
+    fn new(inbox: SteerInbox, path: PathBuf) -> Self {
+        Self {
+            inbox,
+            path,
+            sent: std::sync::Mutex::new(BridgeState::default()),
+        }
+    }
+
+    fn forward(&self) {
+        let mut state = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.broken {
+            return;
+        }
+        for item in self.inbox.take() {
+            if state.broken {
+                self.inbox.requeue_front(vec![item]);
+                continue;
+            }
+            state.seq += 1;
+            if let Err(err) = crate::core::steer::append_steer_item(&self.path, state.seq, &item) {
+                tracing::warn!(%err, "Failed to pass a steer to the chat turn");
+                state.broken = true;
+                self.inbox.requeue_front(vec![item]);
+                continue;
+            }
+            state.sent.push(item);
+        }
+    }
+
+    /// Ends the turn's steering: steers the child never added go back to
+    /// the inbox, which then closes as an in-process turn closes it.
+    fn finish(&self, injected: &HashSet<String>) {
+        let state = self
+            .sent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let unread: Vec<SteerItem> = state
+            .sent
+            .iter()
+            .filter(|item| !injected.contains(&item.id))
+            .cloned()
+            .collect();
+        self.inbox.requeue_front(unread);
+        self.inbox.close();
+    }
+}
+
+/// The child side, `zdx engine chat-turn`: what it was handed.
+pub struct ChildTurnArgs {
+    pub thread_id: String,
+    pub input: PathBuf,
+    pub steer_file: PathBuf,
+    pub run_lease_fd: i32,
+}
+
+/// The child side: runs the chat turn with the inherited lease and writes
+/// its events as [`ChildLine`]s to stdout. `SIGINT` interrupts the turn.
+/// Returns once the turn is saved and the lease is closed; the caller then
+/// waits for background commands.
+///
+/// # Errors
+/// When the lease, the input, or stdout cannot be used. A failed turn is a
+/// `TurnFinished` event, not an error.
+#[cfg(unix)]
+pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
+    use std::io::Write as _;
+
+    let lease = Arc::new(ThreadRunLease::adopt_inherited(
+        &args.thread_id,
+        args.run_lease_fd,
+    )?);
+    let input: ChildInput = serde_json::from_slice(
+        &std::fs::read(&args.input).with_context(|| format!("read {}", args.input.display()))?,
+    )
+    .context("parse the chat turn input")?;
+
+    let cancel = CancellationToken::new();
+    let on_interrupt = cancel.clone();
+    let interrupt = tokio::spawn(async move {
+        crate::core::interrupt::wait_for_interrupt().await;
+        on_interrupt.cancel();
+    });
+    let (events, mut rx) = create_event_channel();
+    let printer = tokio::spawn(async move {
+        let mut ok = true;
+        while let Some(event) = rx.recv().await {
+            let Some(line) = child_line(&event) else {
+                continue;
+            };
+            let mut out = std::io::stdout().lock();
+            ok &= serde_json::to_writer(&mut out, &line).is_ok()
+                && out.write_all(b"\n").is_ok()
+                && out.flush().is_ok();
+        }
+        ok
+    });
+    run_child(&args, input, events, cancel, Arc::clone(&lease)).await;
+    let events_written = printer.await.unwrap_or(false);
+    interrupt.abort();
+    drop(lease);
+    anyhow::ensure!(events_written, "write the chat turn events");
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer(&mut out, &ChildLine::Persisted)?;
+    out.write_all(b"\n")?;
+    out.flush()?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn run_child(
+    args: &ChildTurnArgs,
+    input: ChildInput,
+    events: AgentEventTx,
+    cancel: CancellationToken,
+    lease: Arc<ThreadRunLease>,
+) {
+    run_ordinary(OrdinaryTurn {
+        thread_id: args.thread_id.clone(),
+        client: OrdinaryClient::Chat,
+        rerun: false,
+        config_root: input.config_root,
+        route: None,
+        text: input.text,
+        images: Vec::new(),
+        events,
+        cancel,
+        steer: SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone()))),
+        run_lease: Some(lease),
+    })
+    .await;
+}
+
+/// The line the child writes for `event`. The service ignores checkpoints
+/// and drops the history `TurnFinished` carries, so neither crosses.
+fn child_line(event: &AgentEvent) -> Option<ChildLine> {
+    match event {
+        AgentEvent::TurnCheckpoint { .. } => None,
+        AgentEvent::TurnFinished {
+            status, final_text, ..
+        } => Some(ChildLine::Event(Box::new(AgentEvent::TurnFinished {
+            status: status.clone(),
+            final_text: final_text.clone(),
+            messages: Vec::new(),
+            prior_message_count: 0,
+        }))),
+        other => Some(ChildLine::Event(Box::new(other.clone()))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::events::TurnStatus;
+
+    /// A line of an event this build does not know is not a [`ChildLine`]
+    /// (the service skips it), and known lines round-trip.
+    #[test]
+    fn child_lines_round_trip_and_unknown_events_do_not_parse() {
+        let line = ChildLine::Event(Box::new(AgentEvent::AssistantDelta {
+            text: "hi".to_string(),
+        }));
+        let json = serde_json::to_string(&line).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ChildLine>(&json).unwrap(),
+            ChildLine::Event(event) if matches!(*event, AgentEvent::AssistantDelta { .. })
+        ));
+        let persisted = serde_json::to_string(&ChildLine::Persisted).unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ChildLine>(&persisted).unwrap(),
+            ChildLine::Persisted
+        ));
+        assert!(
+            serde_json::from_str::<ChildLine>(r#"{"event":{"type":"from_the_future"}}"#).is_err()
+        );
+    }
+
+    #[test]
+    fn checkpoints_stay_in_the_child_and_turn_finished_drops_its_history() {
+        assert!(
+            child_line(&AgentEvent::TurnCheckpoint {
+                messages: Vec::new(),
+                prior_message_count: 0,
+            })
+            .is_none()
+        );
+        let finished = child_line(&AgentEvent::TurnFinished {
+            status: TurnStatus::Completed,
+            final_text: "done".to_string(),
+            messages: vec![crate::providers::ChatMessage::user("x")],
+            prior_message_count: 3,
+        });
+        let Some(ChildLine::Event(event)) = finished else {
+            panic!("turn finished");
+        };
+        let AgentEvent::TurnFinished {
+            messages,
+            prior_message_count,
+            final_text,
+            ..
+        } = *event
+        else {
+            panic!("turn finished");
+        };
+        assert!(messages.is_empty());
+        assert_eq!(prior_message_count, 0);
+        assert_eq!(final_text, "done");
+    }
+
+    #[test]
+    fn the_bridge_gives_back_steers_the_child_never_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steer.jsonl");
+        let inbox = SteerInbox::new();
+        let item = |id: &str| SteerItem {
+            id: id.to_string(),
+            source: crate::core::steer::SOURCE_USER.to_string(),
+            text: format!("text {id}"),
+        };
+        inbox.try_push(item("1")).unwrap();
+        inbox.try_push(item("2")).unwrap();
+        let bridge = SteerBridge::new(inbox.clone(), path.clone());
+        bridge.forward();
+        assert_eq!(inbox.pending(), 0, "both went to the file");
+        let read = SteerFile::new(path);
+        let taken = SteerSource::File(Arc::new(read)).take();
+        assert_eq!(taken, vec![item("1"), item("2")]);
+        inbox.try_push(item("3")).unwrap();
+        bridge.finish(&HashSet::from(["1".to_string()]));
+        assert!(!inbox.is_open());
+        assert_eq!(inbox.drain_unread(), vec![item("2"), item("3")]);
+    }
+}

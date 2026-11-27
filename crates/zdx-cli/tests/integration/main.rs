@@ -17,6 +17,7 @@ mod cli_help;
 mod config_path;
 mod custom_provider_api;
 mod engine;
+mod engine_child_turns;
 mod exec_subagent;
 mod git_go;
 mod github_copilot;

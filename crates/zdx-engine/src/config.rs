@@ -643,6 +643,26 @@ pub struct SpeechConfig {
     pub format: Option<String>,
 }
 
+/// Engine service settings. Read once when the service starts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct EngineConfig {
+    /// Where chat TUI turns run (pilot, SPEC §18 Chat turn runner).
+    pub chat_turns: ChatTurnRunner,
+}
+
+/// `[engine] chat_turns`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatTurnRunner {
+    /// In the engine service process (default).
+    #[default]
+    InProcess,
+    /// A child `zdx engine chat-turn` process per turn, for text-only turns
+    /// of the chat TUI; every other turn stays in the service.
+    Child,
+}
+
 /// Where the engine service runs worker turns. Read once when the
 /// service starts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1044,6 +1064,10 @@ pub struct Config {
     /// Orchestrator worker runner configuration.
     #[serde(default)]
     pub workers: WorkersConfig,
+
+    /// Engine service configuration.
+    #[serde(default)]
+    pub engine: EngineConfig,
 
     /// Telegram bot configuration
     #[serde(default)]
@@ -2184,6 +2208,7 @@ impl Default for Config {
             transcription: TranscriptionConfig::default(),
             speech: SpeechConfig::default(),
             workers: WorkersConfig::default(),
+            engine: EngineConfig::default(),
             telegram: TelegramConfig::default(),
         }
     }

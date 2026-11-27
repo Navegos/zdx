@@ -483,6 +483,22 @@ enum EngineCommands {
     /// Run the service: it owns persistent-profile threads and their workers,
     /// and continues a thread when one of its workers finishes
     Serve,
+    /// Internal: run one chat turn for the engine service (`[engine]
+    /// chat_turns = "child"`), with the lease it passes as a descriptor
+    #[command(hide = true)]
+    ChatTurn {
+        #[arg(long, value_name = "ID")]
+        thread: String,
+        /// The turn's input file (message text and config root)
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Steers the service passes while the turn runs
+        #[arg(long, value_name = "FILE")]
+        steer_file: PathBuf,
+        /// The thread's locked run-lease file, inherited from the service
+        #[arg(long, value_name = "FD")]
+        run_lease_fd: i32,
+    },
     /// Send a message to a persistent-profile thread, or with `--ordinary` an
     /// ordinary agent thread (created when missing)
     Send {
@@ -2162,6 +2178,12 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
     let root_path = resolve_root(context.root, context.worktree_id)?;
     match command {
         EngineCommands::Serve => commands::engine::serve(&root_path).await,
+        EngineCommands::ChatTurn {
+            thread,
+            input,
+            steer_file,
+            run_lease_fd,
+        } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd).await,
         EngineCommands::Send {
             thread,
             ordinary,

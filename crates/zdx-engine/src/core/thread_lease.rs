@@ -31,7 +31,7 @@ static HELD_HERE: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::defau
 pub struct ThreadRunLease {
     thread_id: String,
     path: PathBuf,
-    _file: File,
+    file: File,
 }
 
 impl Drop for ThreadRunLease {
@@ -87,7 +87,7 @@ impl ThreadRunLease {
                 Ok(Self {
                     thread_id: thread_id.to_string(),
                     path,
-                    _file: file,
+                    file,
                 })
             }
             Err(TryLockError::WouldBlock) => Err(ThreadBusy {
@@ -98,6 +98,74 @@ impl ThreadRunLease {
                 Err(err).with_context(|| format!("lock {}", path.display()))
             }
         }
+    }
+
+    /// Takes over the lease a parent holds and passed down as `fd`: the
+    /// parent keeps the same open file, so the lock stays held until both
+    /// have closed it. `fd` must be an inherited descriptor nothing else in
+    /// this process uses. It is marked close-on-exec here, so tools this run
+    /// starts never keep the lock.
+    ///
+    /// # Errors
+    /// When `fd` is not this thread's lock file, or its open file does not
+    /// hold the lock ([`ThreadBusy`] if another holder has it).
+    #[cfg(unix)]
+    pub fn adopt_inherited(thread_id: &str, fd: std::os::fd::RawFd) -> Result<Self> {
+        use std::os::fd::FromRawFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        anyhow::ensure!(fd > 2, "descriptor {fd} cannot carry a run lease");
+        // SAFETY: the caller hands over an inherited descriptor that nothing
+        // else in this process owns; on every error below it is closed again.
+        let file = unsafe { File::from_raw_fd(fd) };
+        // SAFETY: `fd` is open (owned by `file`); F_SETFD only sets a flag.
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("keep descriptor {fd} out of child processes"));
+        }
+        let path = lease_path(thread_id);
+        let held = file
+            .metadata()
+            .with_context(|| format!("inspect descriptor {fd}"))?;
+        let expected =
+            std::fs::metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
+        anyhow::ensure!(
+            held.dev() == expected.dev() && held.ino() == expected.ino(),
+            "descriptor {fd} is not the run lease of thread '{thread_id}'"
+        );
+        // Locking the open file that already holds the lock succeeds; any
+        // other open file of it is refused while the holder runs.
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(ThreadBusy {
+                    thread_id: thread_id.to_string(),
+                }
+                .into());
+            }
+            Err(TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("lock {}", path.display()));
+            }
+        }
+        HELD_HERE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(path.clone());
+        Ok(Self {
+            thread_id: thread_id.to_string(),
+            path,
+            file,
+        })
+    }
+
+    /// The locked file's descriptor, to pass to a child that runs this
+    /// lease's turn ([`Self::adopt_inherited`]).
+    #[cfg(unix)]
+    #[must_use]
+    pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd as _;
+        self.file.as_raw_fd()
     }
 
     #[must_use]
@@ -135,6 +203,34 @@ fn lease_path(thread_id: &str) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A duplicate of the holder's descriptor (what a child inherits)
+    /// adopts the lease; the lock stays until both copies are closed. A
+    /// descriptor of another file is refused.
+    #[cfg(unix)]
+    #[test]
+    fn an_inherited_descriptor_adopts_the_lease() {
+        let _home = crate::test_support::temp_zdx_home();
+        let parent = ThreadRunLease::try_acquire("thread-a").unwrap();
+        // SAFETY: dup of an fd `parent` owns; the copy is handed to adopt.
+        let copy = unsafe { libc::dup(parent.as_raw_fd()) };
+        assert!(copy > 2);
+        let adopted = ThreadRunLease::adopt_inherited("thread-a", copy).unwrap();
+        // SAFETY: F_GETFD on the adopted descriptor only reads its flags.
+        let flags = unsafe { libc::fcntl(copy, libc::F_GETFD) };
+        assert_ne!(flags & libc::FD_CLOEXEC, 0, "close-on-exec is set");
+        drop(adopted);
+        let err = ThreadRunLease::try_acquire("thread-a").unwrap_err();
+        assert!(is_busy(&err), "the parent still holds it: {err:#}");
+        drop(parent);
+        assert!(ThreadRunLease::try_acquire("thread-a").is_ok());
+
+        let other = ThreadRunLease::try_acquire("thread-b").unwrap();
+        // SAFETY: as above.
+        let copy = unsafe { libc::dup(other.as_raw_fd()) };
+        let err = ThreadRunLease::adopt_inherited("thread-a", copy).unwrap_err();
+        assert!(format!("{err:#}").contains("not the run lease"), "{err:#}");
+    }
 
     #[test]
     fn second_lease_is_refused_until_the_first_drops() {
