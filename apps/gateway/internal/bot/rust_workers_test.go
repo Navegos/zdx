@@ -63,7 +63,12 @@ func lastTurn(body string) (role, text string, toolResult bool) {
 	for _, b := range blocks {
 		switch b["type"] {
 		case "text":
+			// Blocks are separate (the <live_workers> note follows the
+			// user's text); keep them apart so a word never joins the next.
 			t, _ := b["text"].(string)
+			if text != "" {
+				text += "\n"
+			}
 			text += t
 		case "tool_result":
 			toolResult = true
@@ -83,7 +88,7 @@ func workerScript(w http.ResponseWriter, body, root string) {
 	case toolResult && strings.Contains(body, "toolu_send"):
 		io.WriteString(w, sse("SENT-TO-WORKER"))
 	case strings.Contains(text, "MIRROR-PROMPT"):
-		io.WriteString(w, sseToolUse("toolu_wbash", "Bash", `{"command":"sleep 0.3; true"}`))
+		io.WriteString(w, sseToolUse("toolu_wbash", "Bash", `{"command":"sleep 0.3; true","description":"Sleep briefly"}`))
 	case strings.Contains(text, "please prompt the worker "):
 		_, rest, _ := strings.Cut(text, "please prompt the worker ")
 		input, _ := json.Marshal(map[string]string{"thread_id": strings.Fields(rest)[0], "message": "MIRROR-PROMPT **run** it"})
@@ -305,7 +310,7 @@ func TestRealRustConcurrentTurnsSeeTheirOwnEnvironment(t *testing.T) {
 		if calls.Add(1) == 2 && results.Load() == 0 {
 			overlapped.Store(true)
 		}
-		io.WriteString(w, sseToolUse("toolu_env", "Bash", `{"command":"sleep 1; printf 'ENV[%s|%s]' \"$ZDX_THREAD_ID\" \"$ZDX_ARTIFACT_DIR\""}`))
+		io.WriteString(w, sseToolUse("toolu_env", "Bash", `{"command":"sleep 1; printf 'ENV[%s|%s]' \"$ZDX_THREAD_ID\" \"$ZDX_ARTIFACT_DIR\"","description":"Print the turn environment"}`))
 	})
 	in := func(id, topic int64) Incoming {
 		m := userMessage(t, id, fmt.Sprintf("env check %d", topic))
