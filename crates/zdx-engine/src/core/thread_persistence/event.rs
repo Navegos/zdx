@@ -155,13 +155,6 @@ pub enum ThreadEvent {
         /// matching; `text` stays pure for titles, search, exports, and UI.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_note: Option<String>,
-        /// Code an editor attached to a user message (path, range, and the
-        /// text as it was then). The model gets them as one block after
-        /// `text` (`code_selection::model_block`), live and on replay; `text`
-        /// stays the user's own words. Empty on other messages and older
-        /// transcripts.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        selections: Vec<crate::core::code_selection::CodeSelection>,
         /// Provider-specific replay metadata (e.g. Gemini per-text-part
         /// `thoughtSignature`). Persisted so the request builder can replay
         /// the signature exactly on the next turn. Defaults to `None` for
@@ -397,7 +390,6 @@ impl ThreadEvent {
             context,
             context_key,
             input_note: None,
-            selections: Vec::new(),
             replay: None,
             ts: chrono_timestamp(),
         }
@@ -409,19 +401,6 @@ impl ThreadEvent {
     pub fn with_input_note(mut self, note: Option<String>) -> Self {
         if let Self::Message { input_note, .. } = &mut self {
             *input_note = note;
-        }
-        self
-    }
-
-    /// Sets the code selections of a user message (see
-    /// [`ThreadEvent::Message`]'s `selections`). Other events are unchanged.
-    #[must_use]
-    pub fn with_selections(
-        mut self,
-        list: Vec<crate::core::code_selection::CodeSelection>,
-    ) -> Self {
-        if let Self::Message { selections, .. } = &mut self {
-            *selections = list;
         }
         self
     }
@@ -440,7 +419,6 @@ impl ThreadEvent {
             context: None,
             context_key: None,
             input_note: None,
-            selections: Vec::new(),
             replay: None,
             ts: chrono_timestamp(),
         }

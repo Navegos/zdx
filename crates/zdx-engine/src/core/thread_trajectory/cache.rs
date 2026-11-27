@@ -761,7 +761,6 @@ mod tests {
             context: None,
             context_key: None,
             input_note: None,
-            selections: Vec::new(),
             replay: None,
             ts: ts.to_string(),
         }

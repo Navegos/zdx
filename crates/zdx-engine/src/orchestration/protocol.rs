@@ -89,12 +89,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAPABILITY_ACP_SUBMIT,
     CAPABILITY_REOPEN_THREAD,
     CAPABILITY_SUBSCRIBE_THREAD,
-    CAPABILITY_CODE_SELECTIONS,
 ];
 
-/// [`Submit::selections`]: code an editor attached to a user message, saved
-/// with it and shown in `thread_view`.
-pub const CAPABILITY_CODE_SELECTIONS: &str = "code_selections";
 /// `Submit::ordinary`: ordinary agent threads run in the service.
 pub const CAPABILITY_ORDINARY_SUBMIT: &str = "ordinary_submit";
 /// `Submit::chat`: an ordinary turn of an interactive terminal chat.
@@ -211,11 +207,6 @@ pub struct Submit {
     pub text: String,
     #[serde(default)]
     pub images: Vec<InputImage>,
-    /// Code an editor attached to the message (capability
-    /// `code_selections`): saved with it, sent to the model after the text.
-    /// Never steered; refused with `rerun`.
-    #[serde(default)]
-    pub selections: Vec<crate::core::code_selection::CodeSelection>,
     #[serde(default)]
     pub follow: Follow,
     #[serde(default)]
