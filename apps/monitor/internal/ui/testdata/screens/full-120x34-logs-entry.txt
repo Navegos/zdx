@@ -1,0 +1,34 @@
+ 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background  8 Config
+
+ Log entry  entry 4 of 6 · zdx.log.2026-11-14
+  time        Sat 14 Nov 14:13:40.771 (16m ago)
+  level       WARN
+  source      zdx_engine::core::thread_index
+  message     Slow thread index sync on a read path
+  elapsed_ms  526
+  scope       Meta
+  files       26151
+
+── Raw ─────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  2026-11-14T14:13:40.771002Z  WARN zdx_engine::core::thread_index: Slow thread index sync on a read path elapsed_ms=526
+   scope=Meta files=26151
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+ esc back  n/p next/previous  j/k scroll  q quit  1-8 tabs                        updated 0s ago · ● connected · ? help

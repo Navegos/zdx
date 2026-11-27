@@ -14,7 +14,8 @@
     Threads  ↵  t           open transcript · all threads or workers only
     Usage  Q  [ ]           fetch quotas now · token window 1/7/30/90/365 days
     Usage  m  p             daily chart: tokens, tokens without cache reads, or requests · split by provider
-    Logs  l / esc [ ] G     level · filter text · clear · older/newer day · follow
+    Logs  ↵ l / esc [ ] G   open entry · level · filter text · clear · older/newer day · follow
+    Log entry  n p  esc     next/previous entry · back to the list in the same place
     Config  ↵ x / [ ]       edit · reset · find a scope by typing · previous/next scope
 
   Transcript
@@ -46,5 +47,4 @@
     Config edits (`zdx config set-setting`).
     Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),
     full thread browse and filters.
-
  esc close  j/k scroll                                                                                                                                                                      ● connected

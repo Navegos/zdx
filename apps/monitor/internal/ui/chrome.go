@@ -362,7 +362,10 @@ func (m *Model) hints(width int) string {
 	case tabUsage:
 		tabHints = []string{"Q", "refresh quotas", "[ ]", "days", "m", "metric", "p", "split"}
 	case tabLogs:
-		tabHints = []string{"l", "level", "/", "filter", "esc", "clear", "[ ]", "day", "G", "follow"}
+		tabHints = []string{"↵", "open", "l", "level", "/", "filter", "esc", "clear", "[ ]", "day", "G", "follow"}
+		if m.logs.open {
+			tabHints = []string{"esc", "back", "n/p", "next/previous", "j/k", "scroll"}
+		}
 	case tabConfig:
 		tabHints = []string{"↵", "edit", "x", "reset", "/", "find scope", "[ ]", "step scope"}
 		switch {
@@ -395,7 +398,8 @@ func (m *Model) helpLines() []string {
 		key("Threads  ↵  t", "open transcript · all threads or workers only"),
 		key("Usage  Q  [ ]", "fetch quotas now · token window 1/7/30/90/365 days"),
 		key("Usage  m  p", "daily chart: tokens, tokens without cache reads, or requests · split by provider"),
-		key("Logs  l / esc [ ] G", "level · filter text · clear · older/newer day · follow"),
+		key("Logs  ↵ l / esc [ ] G", "open entry · level · filter text · clear · older/newer day · follow"),
+		key("Log entry  n p  esc", "next/previous entry · back to the list in the same place"),
 		key("Config  ↵ x / [ ]", "edit · reset · find a scope by typing · previous/next scope"),
 		"",
 		"  " + bold.Render("Transcript"),

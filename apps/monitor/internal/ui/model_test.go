@@ -603,14 +603,14 @@ func TestLogsFilterByLevelAndQuery(t *testing.T) {
 	m, _ := newModel(t, f)
 	_, cmd := m.Update(key("6"))
 	pump(m, cmd)
-	if got := len(m.logs.visible); got != 4 {
-		t.Fatalf("visible %d", got)
+	if got := len(m.logs.visible); got != 3 {
+		t.Fatalf("the continuation belongs to the warning entry; visible %d", got)
 	}
 	m.Update(key("l"))
 	m.Update(key("l"))
 	m.Update(key("l")) // WARN+
-	if got := len(m.logs.visible); got != 3 {
-		t.Fatalf("WARN+ must keep the warning, its continuation, and the error; got %d", got)
+	if got := len(m.logs.visible); got != 2 {
+		t.Fatalf("WARN+ must keep the warning and the error; got %d", got)
 	}
 	m.Update(key("/"))
 	for _, r := range "failed" {
@@ -623,6 +623,56 @@ func TestLogsFilterByLevelAndQuery(t *testing.T) {
 	m.Update(key("q")) // a letter outside the editor quits; check the editor took the earlier ones
 	if !m.quitting {
 		t.Fatal("q must quit outside the editor")
+	}
+}
+
+func TestLogEntryOpensInFullAndKeepsPlace(t *testing.T) {
+	long := strings.Repeat("very long reason ", 20) + "(os error 4)"
+	f := &fake{logs: func(int, int, source.LogStamp) (source.LogTail, error) {
+		return source.LogTail{Files: []string{"zdx.log.2026-11-14"}, File: "zdx.log.2026-11-14", Stamp: source.LogStamp{Size: 1}, Lines: []string{
+			"2026-11-14T03:15:27Z  INFO zdx_engine::skills: Loaded skills count=9",
+			"2026-11-14T03:15:28Z  WARN turn: zdx_engine::skills: Skill skipped warning=" + long,
+			"2026-11-14T03:15:29Z  INFO zdx_engine::skills: Loaded skills count=8",
+		}}, nil
+	}}
+	m, _ := newModel(t, f)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 30})
+	_, cmd := m.Update(key("6"))
+	pump(m, cmd)
+	m.Update(key("k"))
+	if m.logs.follow {
+		t.Fatal("moving up must stop following")
+	}
+	m.Update(special(tea.KeyEnter))
+	screen := plain(m)
+	if !m.logs.open || !strings.Contains(screen, "entry 2 of 3") {
+		t.Fatalf("enter must open the selected entry\n%s", screen)
+	}
+	joined := strings.Join(strings.Fields(screen), " ")
+	if !strings.Contains(joined, "warning "+strings.TrimSpace(long)) || !strings.Contains(joined, "span turn") {
+		t.Fatalf("the open entry must show the whole field and its span\n%s", screen)
+	}
+	m.Update(key("n"))
+	if m.logs.list.selected != 2 {
+		t.Fatalf("n must step to the next entry, at %d", m.logs.list.selected)
+	}
+	m.Update(key("p"))
+	m.Update(special(tea.KeyEscape))
+	if m.logs.open || m.logs.list.selected != 1 || m.logs.follow {
+		t.Fatalf("esc must return to the list on the same entry: open=%v selected=%d follow=%v", m.logs.open, m.logs.list.selected, m.logs.follow)
+	}
+}
+
+func TestSplitFields(t *testing.T) {
+	text, fields := splitFields(`Turn started thinking="low x=1" tools=0 warning=Failed to read: Interrupted (os error 4)`)
+	want := []logField{{"thinking", `"low x=1"`}, {"tools", "0"}, {"warning", "Failed to read: Interrupted (os error 4)"}}
+	if text != "Turn started" || len(fields) != len(want) {
+		t.Fatalf("text %q fields %v", text, fields)
+	}
+	for i := range want {
+		if fields[i] != want[i] {
+			t.Fatalf("field %d: %v, want %v", i, fields[i], want[i])
+		}
 	}
 }
 

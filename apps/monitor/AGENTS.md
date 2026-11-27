@@ -32,7 +32,7 @@ ZDX dashboard in Go with Bubble Tea v2 (`charm.land/bubbletea/v2`, Lip Gloss v2)
 | Services | `zdx service status --json --observe` + socket `status` threads | controls (not built; CLI exists, see below) |
 | Jobs | `zdx jobs list --scheduler --json --observe` | model edit, archived list (CLI exists) |
 | Usage | `usage_report` (`[`/`]` days; one bar per day up to 31 days, split by provider (`p`), metric `m`: tokens, tokens without cache reads, requests; longer windows are one compact line) + in-process `apps/shared/quota` (`quota.Fetch`, on entry, `Q`, every 5 min) with an untitled 7-day strip per window from the quota history | the vertical chart for long windows |
-| Logs | rolling log files | target filter picker, copy, line overlay |
+| Logs | rolling log files: one row per entry (a `tracing` line plus the lines under it), a "Selected entry" pane, `↵` opens the entry in full (`n`/`p` step, `esc` returns to the same row) | target filter picker, copy |
 | Background | `monitor_snapshot.background_processes` | detail log tails; kill (CLI exists) |
 | Config | `workspaces` (global scope + workspaces, one row per mode; `/` finds a scope by typing, `[ ]` step) + `monitor_snapshot.config`; edits through `zdx config set-setting|reset-setting` | mode name, description, and alternatives edits; adding or removing a mode; override counts |
 

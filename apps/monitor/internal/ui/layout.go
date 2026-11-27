@@ -359,3 +359,8 @@ func relShort(s string, now time.Time) string {
 	}
 	return compactAge(span(d)) + " ago"
 }
+
+// selectedLine is a plain line on the selection background.
+func selectedLine(s string, width int) string {
+	return lipgloss.NewStyle().Background(selBg).Render(pad(s, width-1))
+}
