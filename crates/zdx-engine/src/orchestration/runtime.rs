@@ -2242,7 +2242,7 @@ fn ordinary_layer(routed: bool, client: OrdinaryClient) -> OrdinaryLayer {
     }
 }
 
-/// Saves an unrouted ordinary turn whose runner stopped before it saved the
+/// Saves an ordinary turn whose runner stopped before it saved the
 /// turn's message: the message (unless `input` is `None`, a rerun or a
 /// message already saved) and `err` as the turn's failure, as a turn in the
 /// service saves a turn that could not start. A rerun then answers this
@@ -2251,6 +2251,7 @@ pub(super) fn save_unfinished_turn(
     thread_id: &str,
     config_root: &Path,
     client: OrdinaryClient,
+    routed: bool,
     input: Option<(String, &[InputImage])>,
     run_lease: Arc<ThreadRunLease>,
     err: &anyhow::Error,
@@ -2264,7 +2265,7 @@ pub(super) fn save_unfinished_turn(
         }
         return;
     }
-    let layer = ordinary_layer(false, client);
+    let layer = ordinary_layer(routed, client);
     match prepare_ordinary_turn(thread_id, config_root, layer, input, Some(run_lease)) {
         Ok(mut prepared) => record_failure(&mut prepared.thread, err),
         // Preparing saved the message and its own failure when it could.

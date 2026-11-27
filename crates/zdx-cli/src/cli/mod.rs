@@ -490,7 +490,7 @@ enum EngineCommands {
         #[arg(long, value_name = "ID")]
         thread: String,
         /// The turn's input file (message text and images or rerun, config
-        /// root, and client)
+        /// root, client, and route)
         #[arg(long, value_name = "FILE")]
         input: PathBuf,
         /// Steers the service passes while the turn runs

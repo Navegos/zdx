@@ -24,8 +24,9 @@
 //! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
 //!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
 //!
-//! Only unrouted turns of the chat TUI and of editors (ACP) run here
-//! ([`eligible`]); every other turn stays in the service.
+//! Only ordinary-thread turns of the chat TUI, editors (ACP), and the bot's
+//! Telegram topics run here ([`eligible`]); persistent-profile turns stay in
+//! the service.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
+use super::protocol::Route;
 use super::runtime::{OrdinaryClient, OrdinaryTurn, TurnRequest, failed, run_ordinary};
 use super::updates::InputImage;
 use crate::config::paths;
@@ -65,11 +67,14 @@ pub enum ChildLine {
 
 /// What a child turn reads from its input file. `config_root` is the
 /// service's value as is, so config layers resolve the same; `client` picks
-/// the instruction layer and the surface, as in the service. A rerun has no
-/// text or images (the service refuses them).
+/// the instruction layer and the surface, as in the service; so does
+/// `route`, which only a Telegram turn of the bot has. A rerun has no text
+/// or images (the service refuses them).
 #[derive(Debug, Serialize, Deserialize)]
 struct ChildInput {
     text: String,
+    #[serde(default)]
+    route: Option<Route>,
     #[serde(default)]
     images: Vec<InputImage>,
     #[serde(default)]
@@ -78,14 +83,17 @@ struct ChildInput {
     client: OrdinaryClient,
 }
 
-/// Whether `request` runs in a child: a turn of the chat TUI or an editor
-/// (ACP) on an ordinary thread that is not routed.
+/// Whether `request` runs in a child: a turn on an ordinary thread of the
+/// chat TUI or an editor (ACP), or a Telegram-routed one of the bot. The
+/// service keeps a routed turn's delivery hold; only the turn moves.
 #[must_use]
 pub fn eligible(request: &TurnRequest) -> bool {
     cfg!(unix)
         && request.ordinary
-        && matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp)
-        && request.route.is_none()
+        && match request.route {
+            Some(_) => request.client == OrdinaryClient::Service,
+            None => matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp),
+        }
 }
 
 /// The service side: runs `request` as a child turn and resolves once the
@@ -119,6 +127,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         client,
         rerun,
         config_root,
+        route,
         text,
         images,
         events,
@@ -138,6 +147,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
     };
     let input = ChildInput {
         text,
+        route,
         images,
         rerun,
         config_root: config_root.clone(),
@@ -281,6 +291,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
             &thread_id,
             &config_root,
             client,
+            input.route.is_some(),
             unsaved,
             lease,
             &err,
@@ -525,7 +536,7 @@ async fn run_child(
         client: input.client,
         rerun: input.rerun,
         config_root: input.config_root,
-        route: None,
+        route: input.route,
         text: input.text,
         images: input.images,
         events,

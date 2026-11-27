@@ -647,8 +647,8 @@ pub struct SpeechConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
-    /// Where chat TUI and editor (ACP) turns run (pilot, SPEC §18 Chat turn
-    /// runner).
+    /// Where ordinary-thread turns of the chat TUI, editors (ACP), and
+    /// Telegram topics run (pilot, SPEC §18 Chat turn runner).
     pub chat_turns: ChatTurnRunner,
 }
 
@@ -659,9 +659,9 @@ pub enum ChatTurnRunner {
     /// In the engine service process (default).
     #[default]
     InProcess,
-    /// A child `zdx engine chat-turn` process per turn, for unrouted turns
-    /// of the chat TUI and of editors (ACP); every other turn stays in the
-    /// service.
+    /// A child `zdx engine chat-turn` process per turn, for ordinary-thread
+    /// turns of the chat TUI, editors (ACP), and Telegram topics; every other
+    /// turn stays in the service.
     Child,
 }
 
