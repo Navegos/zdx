@@ -704,6 +704,7 @@ func (s *Server) runWorker(w *worker) {
 			s.mu.Lock()
 			s.workers.updating[p.Requester]--
 			s.mu.Unlock()
+			s.emitSettled(p.Requester)
 		}
 	}
 }
@@ -950,6 +951,8 @@ func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawM
 		s.mu.Lock()
 		s.workers.updating[owner]--
 		s.mu.Unlock()
+		// An update that was not queued leaves the owner settled now.
+		s.emitSettled(owner)
 	}()
 	if s.ctx.Err() != nil {
 		// A stopping coordinator stops its workers; their results are not
@@ -1046,11 +1049,13 @@ func (s *Server) threadOpened(line []byte) map[string]any {
 		return errorReply("internal", "the runner's answer cannot be read")
 	}
 	if answer.Reply != "thread_opened" {
-		code := "invalid"
+		// Relayed as the runner answered it: the engine service's own
+		// refusal, its code or none.
+		out := map[string]any{"reply": "error", "message": answer.Message, "code": nil}
 		if answer.Code != nil {
-			code = *answer.Code
+			out["code"] = *answer.Code
 		}
-		return errorReply(code, "%s", answer.Message)
+		return out
 	}
 	return nil
 }

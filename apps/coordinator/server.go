@@ -294,9 +294,15 @@ type running struct {
 // subscriber gets the events of one thread (thread != ""), one turn
 // (input != 0), or every thread (renderer). token names its holds.
 type subscriber struct {
-	thread   string
-	input    uint64
-	turn     uint64
+	thread string
+	input  uint64
+	turn   uint64
+	// untilSettled: a follow=settled follower. Once its turn ended it
+	// gets every event of its thread (thread set) until the thread
+	// settles, then closes (emitSettled).
+	untilSettled bool
+	// turnOver: its turn ended (untilSettled followers only).
+	turnOver bool
 	renderer bool
 	replay   bool
 	token    string
@@ -718,15 +724,12 @@ func (r submitRequest) refusal() string {
 		return "`profile` does not apply to an ordinary thread"
 	case r.Route != nil && (r.Chat || r.ACP):
 		return "`chat` and `acp` apply only to an ordinary thread without a route"
-	case r.Ordinary && r.Route == nil && !r.Chat && !r.ACP:
-		return "only chat, editor (acp), Telegram-routed, and persistent-profile turns are served here"
 	case r.Chat && r.ACP:
 		return "a submit is chat or acp, not both"
 	case r.Rerun && (r.Text != "" || len(r.Images) > 0):
 		return "`rerun` runs the persisted history; send no text or images"
-	case len(r.Images) > 0 && !r.Rerun && strings.TrimSpace(r.Text) == "":
-		// The kept input is found again by its text (reconcile-turn).
-		return "a message with images but no text is not served here; add text"
+	case !r.Rerun && strings.TrimSpace(r.Text) == "" && len(r.Images) == 0:
+		return "message is empty"
 	case badImage(r.Images) != "":
 		return badImage(r.Images)
 	case len(r.Selection) > 0 && string(r.Selection) != "null" && string(r.Selection) != "[]":
@@ -735,8 +738,8 @@ func (r submitRequest) refusal() string {
 		return "--model applies only when a thread is created; a rerun answers an existing one"
 	case r.ThreadID == nil:
 		return "a thread_id is required"
-	case r.Follow != "" && r.Follow != "none" && r.Follow != "turn":
-		return "follow " + r.Follow + " is not served here (none or turn)"
+	case r.Follow != "" && r.Follow != "none" && r.Follow != "turn" && r.Follow != "settled":
+		return "follow " + r.Follow + " is not served here (none, turn, or settled)"
 	case r.Delivery != "" && r.Delivery != "queue" && r.Delivery != "steer":
 		return "delivery " + r.Delivery + " is unknown"
 	}
@@ -753,12 +756,14 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("invalid", "%s", why))
 		return
 	}
-	client := "chat"
+	// As the engine service's OrdinaryClient::of: chat, acp, or else a
+	// service turn (routed or not: `zdx engine send --ordinary`).
+	client := "service"
 	switch {
 	case req.ACP:
 		client = "acp"
-	case req.Route != nil || !req.Ordinary:
-		client = "service"
+	case req.Chat:
+		client = "chat"
 	}
 	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Images: req.Images, Client: client, Route: req.Route,
 		Profile: !req.Ordinary, Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
@@ -831,8 +836,8 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, reply)
 		return
 	}
-	if req.Follow == "turn" {
-		q.follow = &subscriber{input: q.id, out: make(chan []byte, 256), done: make(chan struct{})}
+	if req.Follow == "turn" || req.Follow == "settled" {
+		q.follow = &subscriber{input: q.id, untilSettled: req.Follow == "settled", out: make(chan []byte, 256), done: make(chan struct{})}
 		s.subs[q.follow] = struct{}{}
 		// A Telegram-routed follower delivers the reply: its subscription
 		// holds the turn, and only its direct reply carries the token.
@@ -893,6 +898,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			th.draining = false
 			s.releaseIdleLeaseLocked(th)
 			s.mu.Unlock()
+			s.emitSettled(threadID)
 			return
 		}
 		if th.lease == nil {
@@ -1030,8 +1036,43 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			s.waitForRelease(threadID, h)
 		}
 		if q.follow != nil {
-			q.follow.close()
+			s.mu.Lock()
+			until := q.follow.untilSettled
+			if until {
+				// From now on it follows the thread until it settles.
+				q.follow.thread, q.follow.turnOver = threadID, true
+			}
+			s.mu.Unlock()
+			if !until {
+				q.follow.close()
+			}
 		}
+	}
+}
+
+// emitSettled sends `settled` for threadID when it has nothing queued,
+// running, held, or being set up here and none of its workers is busy, as
+// the engine service sends it when a thread becomes settled, and ends the
+// follow=settled followers whose turn ended.
+func (s *Server) emitSettled(threadID string) {
+	s.mu.Lock()
+	th := s.threads[threadID]
+	settled := (th == nil || (th.idleHere() && th.feedback == 0)) && !s.ownerBusy(threadID)
+	var done []*subscriber
+	if settled {
+		for sub := range s.subs {
+			if sub.untilSettled && sub.turnOver && sub.thread == threadID {
+				done = append(done, sub)
+			}
+		}
+	}
+	s.mu.Unlock()
+	if !settled {
+		return
+	}
+	s.emit(threadID, 0, 0, map[string]any{"type": "settled", "thread_id": threadID})
+	for _, sub := range done {
+		sub.close()
 	}
 }
 
@@ -1241,11 +1282,14 @@ func (s *Server) releaseIdleLeaseLocked(th *threadState) {
 // openThread has the runner open a submit's thread before its input is
 // accepted, where the engine service opens it: a persistent-profile thread
 // (created as an orchestrator thread when it does not exist), and with a
-// model (`--model`) a new thread created with it. A model for a thread
-// this server already has work for is refused as the service refuses a
-// model for an existing thread. The error reply to send, or nil.
+// model (`--model`) a new thread created with it. The runner's refusals are
+// relayed as it answers them. A model for an ordinary thread this server
+// already has work for (its file may not be written yet) is refused as the
+// service refuses a model for an existing ordinary thread (`invalid`); a
+// profile thread is written at its first submit, so the runner refuses it.
+// The error reply to send, or nil.
 func (s *Server) openThread(t Turn, profile, model *string) map[string]any {
-	if model != nil {
+	if model != nil && !t.Profile {
 		s.mu.Lock()
 		th := s.threads[t.ThreadID]
 		busy := th != nil && !th.idleHere()

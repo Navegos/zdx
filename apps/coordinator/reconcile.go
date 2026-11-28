@@ -68,7 +68,13 @@ func reconcileLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Rec
 	if err := runnable(t.Runner); err != nil {
 		return Reconciled{}, err
 	}
-	files, err := writeTurnFiles(t.Home, childInput{Text: in.Text, Route: in.Route, Images: []json.RawMessage{}, ConfigRoot: in.Root, Client: in.Client})
+	// The kept images go too: a message of images alone is found by its
+	// empty text, which reconcile-turn takes only with images.
+	images := in.Images
+	if images == nil {
+		images = []json.RawMessage{}
+	}
+	files, err := writeTurnFiles(t.Home, childInput{Text: in.Text, Route: in.Route, Images: images, ConfigRoot: in.Root, Client: in.Client})
 	if err != nil {
 		return Reconciled{}, err
 	}
