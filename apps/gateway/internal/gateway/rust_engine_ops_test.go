@@ -18,7 +18,7 @@ import (
 // coordinatorUnserved are the service capabilities the Go coordinator does
 // not serve yet: against it, preflight must name exactly these, so the
 // gateway refuses it until they are served.
-var coordinatorUnserved = []string{engine.CapFeedbackSubmit}
+var coordinatorUnserved = []string{}
 
 func sendTo(chat float64, prefix string) func(flowCall) bool {
 	return func(c flowCall) bool {
