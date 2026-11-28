@@ -44,11 +44,13 @@ const Protocol = 2
 // goLine starts the turn: the first line the runner reads on its stdin.
 var goLine = []byte("\"go\"\n")
 
-// stdinHeldLine follows the go (child_turn.rs STDIN_HELD_LINE): this
-// coordinator keeps the runner's stdin open until the runner exits, so its
-// end, even after the turn is saved, tells the runner the coordinator is
-// gone. The runner then stops waiting for its background commands, as the
-// Rust service's children stop with it. A runner that does not know the
+// stdinHeldLine follows the go, in the same write (child_turn.rs
+// STDIN_HELD_LINE): this coordinator keeps the runner's stdin open until
+// the runner exits, so its end, even after the turn is saved, tells the
+// runner the coordinator is gone. The runner then stops waiting for its
+// background commands, as the Rust service's children stop with it. One
+// write (below PIPE_BUF, so whole or nothing) leaves no window in which a
+// runner has the go but not the line. A runner that does not know the
 // line skips it.
 var stdinHeldLine = []byte("\"stdin_held\"\n")
 
@@ -533,9 +535,6 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		stop()
 		return keep(t, in, StateAmbiguous, "the runner may have started without the compatibility check: "+withStderr(reason, stderr))
 	}
-	// A failed write means the runner is gone; the relay sees it end.
-	_, _ = stdinW.Write(stdinHeldLine)
-
 	var (
 		persisted bool
 		done      *finished
@@ -714,9 +713,11 @@ func check(ctx context.Context, t Turn, lines <-chan []byte, stdin io.Writer) (g
 			if ctx.Err() != nil {
 				return gateCancelled, ""
 			}
-			n, err := stdin.Write(goLine)
+			n, err := stdin.Write(append(append([]byte(nil), goLine...), stdinHeldLine...))
 			switch {
-			case err == nil && n == len(goLine):
+			case n >= len(goLine):
+				// The whole go was written; a cut held line only leaves
+				// the runner as a Rust service child.
 				return gateAccepted, ""
 			case nothingWritten(n, err):
 				return gateRefused, "it went away before the go"
