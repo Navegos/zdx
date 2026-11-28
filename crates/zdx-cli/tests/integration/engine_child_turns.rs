@@ -2478,3 +2478,208 @@ async fn test_thread_controls_end_with_the_child_turn() {
     }
     service.process.kill().await.ok();
 }
+
+/// Runs a chat turn with a steer that joins it, then kills the child
+/// during the model request that carries the steer. With `program` a
+/// wrapper that drops `user_message_injected` lines, the steer's report is
+/// lost on the way (the window between the child adding the steer and the
+/// service reading its report). Returns the saved thread and how many model
+/// requests carried the steer.
+async fn steer_then_kill_child(program: Option<&str>) -> (Vec<Value>, usize) {
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(body.clone());
+            let carries = body.contains("STEER-NOTE");
+            let first_with_steer =
+                carries && bodies.iter().filter(|b| b.contains("STEER-NOTE")).count() == 1;
+            if bodies.len() == 1 {
+                sse_response(&tool_use_sse(
+                    "toolu_wait",
+                    "bash",
+                    r#"{"command": "sleep 2", "description": "wait"}"#,
+                ))
+            } else if first_with_steer {
+                sse_response(&text_sse("NEVER")).set_delay(Duration::from_mins(1))
+            } else {
+                sse_response(&text_sse("AFTER"))
+            }
+        })
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let path_ = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &path_).unwrap();
+    let mut service = Service::start_program(
+        "child",
+        "bash_foreground_bound_secs = 60",
+        &mock,
+        path_.clone(),
+    )
+    .await;
+    if let Some(script) = program {
+        install_program(&path_, script);
+    }
+    let mut conn = service
+        .open(&service.submit(None, "do it", "settled"))
+        .await;
+    let thread = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let requests = Arc::clone(&bodies);
+    wait_until(|| requests.lock().unwrap().len() == 1).await;
+    let mut steer = service.submit(Some(&thread), "STEER-NOTE", "none");
+    steer["delivery"] = json!("steer");
+    assert_eq!(service.call(steer).await["in_turn"], true);
+    let requests = Arc::clone(&bodies);
+    wait_until(|| {
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|b| b.contains("STEER-NOTE"))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    std::process::Command::new("pkill")
+        .args([
+            "-KILL",
+            "-f",
+            &format!("engine chat-turn --thread {thread}"),
+        ])
+        .status()
+        .unwrap();
+    until_settled(&mut conn).await;
+    let saved = service.thread_events(&thread);
+    let carried = bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("STEER-NOTE"))
+        .count();
+    service.process.kill().await.ok();
+    (saved, carried)
+}
+
+/// The steer-replay window of child turns, both sides of it. A child killed
+/// after it reported a steer it added (the model already had it): the
+/// steer is saved once and does not run again. A child killed after it
+/// added a steer whose report never reached the service (simulated by a
+/// wrapper that drops the report): the service gives the steer back and
+/// it runs again as the next turn, so the model gets it twice and the
+/// thread saves it twice.
+#[tokio::test]
+async fn test_child_death_around_a_steer_report() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let (saved, carried) = steer_then_kill_child(None).await;
+    assert_eq!(count_text(&saved, "STEER-NOTE"), 1, "{saved:?}");
+    assert_eq!(carried, 1, "the reported steer never runs again");
+    assert_eq!(notices(&saved, "turn_failed"), 1, "{saved:?}");
+
+    let (saved, carried) = steer_then_kill_child(Some(
+        "#!/bin/sh\n\"{real}\" \"$@\" | grep --line-buffered -v '\"type\":\"user_message_injected\"'\n",
+    ))
+    .await;
+    assert_eq!(carried, 2, "the unreported steer ran again");
+    assert_eq!(count_text(&saved, "STEER-NOTE"), 2, "{saved:?}");
+}
+
+/// With `[workers] update_delivery = "queue"`, a worker's result never
+/// joins a running child turn: it waits and runs as its own update turn,
+/// first in the service and then in a child. No `user_message_injected`,
+/// so no steer for a dying child to give back.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_queued_worker_updates_never_join_a_child_turn() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let orchestrator: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&orchestrator);
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                if !is_orchestrator_request(&body) {
+                    return sse_response(&text_sse("QUICK-RESULT"));
+                }
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(body.clone());
+                let last = last_message(&body);
+                if last.contains("QUICK-RESULT") {
+                    sse_response(&text_sse("UPDATE-TURN"))
+                } else if body.contains("toolu_make") {
+                    // Look until the worker is done, so its result arrives
+                    // while this turn runs.
+                    let worker = last_tool_result(&bodies[1])["data"]["thread_id"].clone();
+                    if body.contains("\"completed\"") {
+                        sse_response(&text_sse("FIRST-TURN"))
+                    } else {
+                        sse_response(&tool_use_sse(
+                            &format!("toolu_look_{}", bodies.len()),
+                            "Get_Thread_Status",
+                            &json!({"thread_id": worker}).to_string(),
+                        ))
+                        .set_delay(Duration::from_millis(300))
+                    }
+                } else {
+                    sse_response(&tool_use_sse(
+                        "toolu_make",
+                        "Create_Thread",
+                        &json!({"prompt": "QUICK-TASK", "root": root, "model": MOCK_MODEL})
+                            .to_string(),
+                    ))
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service =
+            Service::start_with(mode, "[workers]\nupdate_delivery = \"queue\"\n", &mock).await;
+        let thread = "orc-queue";
+        let mut conn = service
+            .open(&orchestrator_submit(
+                &service, thread, "make one", "settled", None,
+            ))
+            .await;
+        conn.submitted().await;
+        let (events, ended) = until_settled(&mut conn).await;
+        assert!(
+            !events
+                .iter()
+                .any(|event| event["type"] == "user_message_injected"),
+            "{mode}: {events:?}"
+        );
+        let finals: Vec<&str> = events
+            .iter()
+            .filter(|event| event["type"] == "turn_finished")
+            .filter_map(|event| event["final_text"].as_str())
+            .collect();
+        assert_eq!(finals, ["FIRST-TURN", "UPDATE-TURN"], "{mode}: {events:?}");
+        assert_eq!(ended.len(), 2, "{mode}");
+        assert_eq!(
+            child_turn_logs(&service, thread),
+            if mode == "child" { 2 } else { 0 },
+            "{mode}"
+        );
+        let saved = service.thread_events(thread);
+        assert_eq!(count_text(&saved, "QUICK-RESULT"), 1, "{mode}: {saved:?}");
+        runs.push((finals.len(), shape(&saved)));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "in process vs child");
+}
