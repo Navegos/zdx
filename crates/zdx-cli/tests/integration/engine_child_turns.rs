@@ -4,6 +4,7 @@
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream as StdUnixStream;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -112,8 +113,9 @@ impl Service {
             program,
             process,
         };
+        // The socket file appears at bind, before the service listens.
         let mut waited = Duration::ZERO;
-        while !socket.exists() {
+        while StdUnixStream::connect(&socket).is_err() {
             assert!(
                 waited < Duration::from_secs(30),
                 "service never listened: {}",
