@@ -450,6 +450,8 @@ func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
 		t.Fatalf("each answer is sent once: %d", n)
 	}
 	r.requireSentIn("UPDATE-SEEN", -100, 5)
+	// The cancelled result's one notice, in the topic, before its review.
+	r.requireNoticeBefore(`🚫 Worker 🛠 <a href="https://t.me/x/app?startapp=`+id+`">six worker</a> was cancelled · reviewing…`, "UPDATE-SEEN")
 	r.requireRunner(realThread, 4)
 	if r.coordinator != "" {
 		if kept := r.keptInputs(); len(kept) != 0 {
@@ -545,6 +547,30 @@ func checkNoReplay(t *testing.T, r *realRust, requests []string) {
 		t.Fatalf("the update is delivered once; no Try again: %d", n)
 	}
 	r.requireSentIn("UPDATE-ANSWER", -100, 5)
+	r.requireNoticeBefore(`✅ Worker 🛠 <a href="https://t.me/x/app?startapp=`+workers[0]+`">one worker</a> finished · reviewing…`, "UPDATE-ANSWER")
+}
+
+// requireNoticeBefore fails unless notice was sent exactly once, in topic
+// 5 of chat -100, before the one answer starting with answer, and no other
+// worker notice was sent.
+func (r *realRust) requireNoticeBefore(notice, answer string) {
+	r.t.Helper()
+	noticeAt, answerAt, notices := -1, -1, 0
+	for i, c := range r.tg.of("sendMessage") {
+		s, _ := c.body["text"].(string)
+		if strings.Contains(s, " Worker 🛠 ") && (strings.HasPrefix(s, "✅") || strings.HasPrefix(s, "🚫") || strings.HasPrefix(s, "❌")) {
+			notices++
+			if s == notice && c.body["chat_id"] == float64(-100) && c.body["message_thread_id"] == float64(5) {
+				noticeAt = i
+			}
+		}
+		if strings.HasPrefix(s, answer) {
+			answerAt = i
+		}
+	}
+	if notices != 1 || noticeAt < 0 || answerAt < noticeAt {
+		r.t.Fatalf("want one worker notice %q in -100/5 before %q: %d notices, at %d, answer at %d", notice, answer, notices, noticeAt, answerAt)
+	}
 }
 
 // Go coordinator: the runner dies (SIGKILL) right after Create_Thread took

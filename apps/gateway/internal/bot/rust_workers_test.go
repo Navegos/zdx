@@ -10,11 +10,13 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
+	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
 )
 
 // sseToolUse is one Anthropic streaming answer that calls a tool.
@@ -111,17 +113,62 @@ func workerScript(w http.ResponseWriter, body, root string) {
 	}
 }
 
-// A real worker, end to end: an orchestrator topic's turn creates a worker
-// through the Create_Thread tool, the worker runs as a child process of
-// the service, and its result comes back as a worker_update turn that the
-// Go renderer bridge delivers to the topic. Then a legacy mirror topic for
-// that worker (a thread fixture with worker_topic and alias_to, read and
-// validated by Rust's resolve_thread) queues a message to the worker
-// through enqueue_from_topic.
+// workerTG is the Telegram calls of the worker scenario that the worker
+// features make, in order: sends and edits in topics 5 and 9 and deletes,
+// as "method chat/topic text" (text cut to 120 runes).
+func (r *realRust) workerTG(from int) []string {
+	r.tg.mu.Lock()
+	calls := append([]tgCall(nil), r.tg.calls[from:]...)
+	r.tg.mu.Unlock()
+	var out []string
+	for _, c := range calls {
+		switch c.method {
+		case "sendMessage", "editMessageText", "deleteMessage":
+		default:
+			continue
+		}
+		text, _ := c.body["text"].(string)
+		if r := []rune(text); len(r) > 120 {
+			text = string(r[:120])
+		}
+		out = append(out, fmt.Sprintf("%s %v/%v %s", c.method, c.body["chat_id"], c.body["message_thread_id"], text))
+	}
+	return out
+}
+
+// count is how many calls were recorded.
+func (f *fakeTG) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+// countPrefix is how many sendMessage calls in topic start with prefix.
+func (r *realRust) countPrefix(topic int64, prefix string) int {
+	n := 0
+	for _, c := range r.tg.of("sendMessage") {
+		if s, _ := c.body["text"].(string); strings.HasPrefix(s, prefix) && c.body["message_thread_id"] == float64(topic) {
+			n++
+		}
+	}
+	return n
+}
+
+// A real worker, end to end, against the Rust service and the Go
+// coordinator: an orchestrator topic's turn creates a worker through the
+// Create_Thread tool, the worker runs as its own process, and its result
+// comes back as a worker_update turn that the Go renderer bridge delivers to
+// the topic, after the worker's completion notice. Then a legacy mirror
+// topic for that worker (a thread fixture with worker_topic and alias_to,
+// read and validated by Rust's resolve_thread) queues a message to the
+// worker through enqueue_from_topic. After a restart (mirror topics are
+// read at start) the orchestrator prompts the worker, and the mirror feed
+// posts the prompt, the live tool line, and the result in the mirror
+// topic. Every notice, link, and answer goes to its exact topic once.
 func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 	var r *realRust
 	root := ""
-	r = startRealRust(t, func(_ context.Context, n int, w http.ResponseWriter) {
+	startOrchestrator(t, &r, func(_ context.Context, n int, w http.ResponseWriter) {
 		r.mu.Lock()
 		body := r.requests[n]
 		r.mu.Unlock()
@@ -129,13 +176,12 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 	})
 	root = r.h.RootForChat(-100)
 	threadID := realThread
-	m := mockModel
-	setup, err := r.eng.SubmitFollow(context.Background(), engine.Submit{ThreadID: &threadID, Root: r.h.RootForChat(-100), Model: &m, Text: "setup"})
-	if err != nil {
-		t.Fatalf("create the orchestrator thread: %v\n%s", err, r.log())
+	for _, c := range []string{engine.CapTouchedWorkers, engine.CapWorkerMirrorRoute} {
+		if r.eng.Require(context.Background(), c) != nil {
+			sandbox.RustFeatureMissing(t, "the service lacks "+c)
+		}
 	}
-	setup.Turn.Wait()
-	r.waitFor("setup settled", 20*time.Second, func() bool { return r.settled(realThread) })
+	start := r.tg.count()
 
 	r.h.Presenter.Planner = ServicePlanner{Engine: r.eng, MiniAppBase: "https://t.me/x/app"}
 	r.h.Dispatch(context.Background(), userMessage(t, 42, "please start a worker"))
@@ -158,50 +204,56 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
 
 	workers, err := r.eng.ListWorkers(context.Background(), &threadID)
 	if err != nil || len(workers) != 1 {
 		t.Fatalf("workers: %+v %v", workers, err)
 	}
 	worker := workers[0].ThreadID
+	app := `<a href="https://t.me/x/app?startapp=` + worker + `">synthetic worker</a>`
 	// The turn that created the worker links it under its reply
 	// (turn_ended.touched_workers), with the title Rust gave it.
-	if r.eng.Require(context.Background(), engine.CapTouchedWorkers) == nil {
-		link := "\n\n🛠 <a href=\"https://t.me/x/app?startapp=" + worker + "\">synthetic worker</a>"
-		found := false
-		for _, c := range r.tg.of("sendMessage") {
-			if s, _ := c.body["text"].(string); strings.HasPrefix(s, "STARTED-WORKER") {
-				found = strings.Contains(s, link)
-				if !found {
-					t.Fatalf("worker link missing: %q", s)
-				}
+	link := "\n\n🛠 " + app
+	found := false
+	for _, c := range r.tg.of("sendMessage") {
+		if s, _ := c.body["text"].(string); strings.HasPrefix(s, "STARTED-WORKER") {
+			found = strings.Contains(s, link)
+			if !found {
+				t.Fatalf("worker link missing: %q", s)
 			}
 		}
-		if !found {
-			t.Fatal("no STARTED-WORKER reply")
-		}
 	}
+	if !found {
+		t.Fatal("no STARTED-WORKER reply")
+	}
+	notice := `✅ Worker 🛠 ` + app + ` finished · reviewing…`
 	// The worker's notice precedes the review turn's answer, in the topic.
-	notice, answerAt := -1, -1
+	noticeAt, answerAt := -1, -1
 	for i, c := range r.tg.of("sendMessage") {
 		text, _ := c.body["text"].(string)
 		if strings.HasPrefix(text, "✅ Worker 🛠 ") && c.body["message_thread_id"] == float64(5) {
-			notice = i
-			want := `✅ Worker 🛠 <a href="https://t.me/x/app?startapp=` + worker + `">synthetic worker</a> finished · reviewing…`
-			if text != want {
-				t.Fatalf("notice:\n got %q\nwant %q", text, want)
+			noticeAt = i
+			if text != notice {
+				t.Fatalf("notice:\n got %q\nwant %q", text, notice)
 			}
 		}
 		if strings.Contains(text, "UPDATE-ANSWER") {
 			answerAt = i
 		}
 	}
-	if notice < 0 || answerAt < notice {
-		t.Fatalf("the worker notice must come before the review answer: notice=%d answer=%d", notice, answerAt)
+	if noticeAt < 0 || answerAt < noticeAt {
+		t.Fatalf("the worker notice must come before the review answer: notice=%d answer=%d", noticeAt, answerAt)
 	}
 	if d := r.events(realThread, "delivery"); len(d) != 4 {
 		t.Fatalf("the user turn and the worker update each record pending and final: %d", len(d))
 	}
+	if n, m, k := r.countPrefix(5, "✅ Worker"), r.countPrefix(5, "UPDATE-ANSWER"), len(r.sendsOf("STARTED-WORKER")); n != 1 || m != 1 || k != 1 {
+		t.Fatalf("one notice, one review answer, one orchestrator answer: %d %d %d\n%s", n, m, k, strings.Join(r.workerTG(start), "\n"))
+	}
+	r.requireSentIn("STARTED-WORKER", -100, 5)
+	r.requireSentIn("UPDATE-ANSWER", -100, 5)
+	first := r.workerTG(start)
 
 	// A legacy mirror topic (topic 9) for the worker, as the Rust bot wrote
 	// them: a thin thread with worker_topic and alias_to.
@@ -239,27 +291,33 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 	if n := len(r.events(mirror, "message")); n != 0 {
 		t.Fatalf("a mirror topic never gets its own messages: %d", n)
 	}
-	if r.eng.Require(context.Background(), engine.CapWorkerMirrorRoute) != nil {
-		return
-	}
-
-	// The legacy feed (capability worker_mirror_route). The service reads
-	// mirror topics at start, so restart it; then the orchestrator prompts
-	// the worker, which runs a tool and answers.
+	// The worker kept its owner: its result is reviewed in topic 5, after
+	// its own notice, once.
+	r.waitFor("the second review", 60*time.Second, func() bool { return r.countPrefix(5, "UPDATE-ANSWER") == 2 })
 	r.waitFor("worker idle", 60*time.Second, func() bool {
 		w, err := r.eng.GetWorker(context.Background(), worker)
 		return err == nil && w != nil && w.Status != "running" && w.Status != "queued" && w.QueueDepth == 0
 	})
 	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
+	if n, q := r.countPrefix(5, "✅ Worker"), r.countPrefix(9, "📨 Queued to the worker"); n != 2 || q != 1 {
+		t.Fatalf("two notices in topic 5, one queued ack in topic 9: %d %d\n%s", n, q, strings.Join(r.workerTG(start), "\n"))
+	}
+	second := r.workerTG(start)[len(first):]
+
+	// The legacy feed (capability worker_mirror_route). The service reads
+	// mirror topics at start, so restart it; then the orchestrator prompts
+	// the worker, which runs a tool and answers.
 	r.restartService()
 	r.waitFor("the service again", 30*time.Second, func() bool { return r.settled(realThread) })
 	time.Sleep(300 * time.Millisecond) // the bridge resubscribes
-	before = len(r.tg.calls)
+	from := r.tg.count()
 	r.h.Dispatch(context.Background(), userMessage(t, 60, "please prompt the worker "+worker))
 	r.waitFor("the second worker update", 60*time.Second, func() bool { return r.sent("UPDATE-ANSWER-2") })
 	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
 	r.tg.mu.Lock()
-	calls := append([]tgCall(nil), r.tg.calls[before:]...)
+	calls := append([]tgCall(nil), r.tg.calls[from:]...)
 	r.tg.mu.Unlock()
 	var inMirror []string
 	statusID := int64(0)
@@ -280,12 +338,61 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 		inMirror[len(inMirror)-1] != "sendMessage:WORKER-MIRRORED\n\n<a href=\"https://t.me/x/app?startapp="+worker+"\">↗ Open thread</a>" {
 		t.Fatalf("mirror feed:\n%s", strings.Join(inMirror, "\n"))
 	}
-	// The prompting turn's reply links the worker it touched.
+	sends := 0
+	for _, m := range inMirror {
+		if strings.HasPrefix(m, "sendMessage:") {
+			sends++
+		}
+	}
+	if sends != 3 {
+		t.Fatalf("the mirror topic gets the prompt, one live line, and the result, once each:\n%s", strings.Join(inMirror, "\n"))
+	}
+	// The prompting turn's reply links the worker it touched; its result
+	// gets one notice in topic 5 before its one review answer.
 	for _, c := range calls {
 		if s, _ := c.body["text"].(string); strings.HasPrefix(s, "SENT-TO-WORKER") && !strings.Contains(s, "startapp="+worker+"\">synthetic worker</a>") {
 			t.Fatalf("touched worker link: %q", s)
 		}
 	}
+	if n, m := r.countPrefix(5, "✅ Worker"), r.countPrefix(5, "UPDATE-ANSWER-2"); n != 3 || m != 1 {
+		t.Fatalf("a third notice and one review answer: %d %d", n, m)
+	}
+	third := r.workerTG(from)
+	noticeAt, answerAt = -1, -1
+	for i, line := range third {
+		if strings.HasPrefix(line, "sendMessage -100/5 ✅ Worker") {
+			noticeAt = i
+		}
+		if strings.HasPrefix(line, "sendMessage -100/5 UPDATE-ANSWER-2") {
+			answerAt = i
+		}
+	}
+	if noticeAt < 0 || answerAt < noticeAt {
+		t.Fatalf("the third notice precedes its review answer:\n%s", strings.Join(third, "\n"))
+	}
+	// setup, start, review, steer review, prompt, review.
+	r.requireRunner(realThread, 6)
+	if r.coordinator != "" && strings.Count(r.log(), "worker "+worker+" of thread "+realThread+" runs") != 3 {
+		t.Fatalf("the coordinator ran the worker's three prompts:\n%s", r.log())
+	}
+	// The worker events, as the bridge got them: per prompt, the same
+	// kinds in the same order, owned by the orchestrator and routed to its
+	// topic (the first prompt's created first; the mirror message has no
+	// prompted; the restart's prompt one).
+	r.mu.Lock()
+	events := strings.Join(r.workerEvents, "\n")
+	r.mu.Unlock()
+	events = strings.ReplaceAll(events, worker, "W")
+	tail := " " + realThread + " -100/5 W"
+	want := strings.Join([]string{
+		"created" + tail, "completed:completed" + tail,
+		"completed:completed" + tail,
+		"prompted" + tail, "activity:tool_started=bash" + tail, "activity:tool_input" + tail, "activity:tool_finished" + tail, "completed:completed" + tail,
+	}, "\n")
+	if events != want {
+		t.Fatalf("worker events:\n got %s\nwant %s", events, want)
+	}
+	t.Logf("worker events:\n%s\nTelegram, first round:\n%s\nmirror message:\n%s\nafter the restart:\n%s", events, strings.Join(first, "\n"), strings.Join(second, "\n"), strings.Join(third, "\n"))
 }
 
 // Per-turn environment (reviewer H3), through the real service: two topics'
@@ -355,3 +462,80 @@ func TestRealRustConcurrentTurnsSeeTheirOwnEnvironment(t *testing.T) {
 }
 
 var envResult = regexp.MustCompile(`ENV\[(telegram-[^|\]]+)\|([^\]]*)\]`)
+
+// The bot's `⏹ Cancel worker` (cancel_worker, what the mirror topic's
+// button sends), against the Rust service and the Go coordinator: a
+// running worker is stopped, the reply is its snapshot, its cancelled
+// result gets one notice in its owner's topic before one review answer,
+// and its prompt never answers. Cancelling a thread that is not a managed
+// worker is refused.
+func TestRealRustCancelWorkerFromTheBot(t *testing.T) {
+	var r *realRust
+	root := ""
+	started := make(chan struct{})
+	var once sync.Once
+	startOrchestrator(t, &r, func(ctx context.Context, n int, w http.ResponseWriter) {
+		r.mu.Lock()
+		body := r.requests[n]
+		r.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, text, toolResult := lastTurn(body)
+		switch {
+		case !strings.Contains(body, "ZDX Orchestrator"):
+			once.Do(func() { close(started) })
+			select {
+			case <-ctx.Done():
+			case <-time.After(45 * time.Second):
+				io.WriteString(w, sse("WORKER-NEVER"))
+			}
+		case toolResult:
+			io.WriteString(w, sse("STARTED-WORKER"))
+		case strings.Contains(text, "[worker update]") && strings.Contains(text, "cancelled"):
+			io.WriteString(w, sse("CANCEL-REVIEWED"))
+		case strings.Contains(text, "start a worker"):
+			input, _ := json.Marshal(map[string]any{"prompt": "SLOW-TASK", "title": "slow worker", "model": mockModel, "root": root})
+			io.WriteString(w, sseToolUse("toolu_1", "Create_Thread", string(input)))
+		default:
+			io.WriteString(w, sse("OK"))
+		}
+	})
+	root = r.h.RootForChat(-100)
+	r.h.Dispatch(context.Background(), userMessage(t, 42, "please start a worker"))
+	select {
+	case <-started:
+	case <-time.After(60 * time.Second):
+		t.Fatal("the worker never asked the model")
+	}
+	r.waitFor("the orchestrator answer", 30*time.Second, func() bool { return r.sent("STARTED-WORKER") })
+	threadID := realThread
+	workers, err := r.eng.ListWorkers(context.Background(), &threadID)
+	if err != nil || len(workers) != 1 || workers[0].Status != "running" {
+		t.Fatalf("one running worker: %+v %v", workers, err)
+	}
+	worker := workers[0].ThreadID
+	snap, err := r.eng.CancelWorker(context.Background(), worker)
+	if err != nil || snap.ThreadID != worker || snap.QueueDepth != 0 {
+		t.Fatalf("cancel_worker: %+v %v", snap, err)
+	}
+	r.waitFor("the review", 60*time.Second, func() bool { return r.sent("CANCEL-REVIEWED") })
+	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
+	if w, err := r.eng.GetWorker(context.Background(), worker); err != nil || w == nil || w.Status != "cancelled" {
+		t.Fatalf("the worker ends cancelled: %+v %v", w, err)
+	}
+	r.requireNoticeBefore(`🚫 Worker 🛠 <a href="https://t.me/x/app?startapp=`+worker+`">slow worker</a> was cancelled · reviewing…`, "CANCEL-REVIEWED")
+	if n := len(r.sendsOf("CANCEL-REVIEWED")); n != 1 || r.sent("WORKER-NEVER") {
+		t.Fatalf("one review, no answer from the stopped prompt: %d", n)
+	}
+	if _, err := r.eng.CancelWorker(context.Background(), realThread); err == nil {
+		t.Fatal("cancelling a thread that is not a managed worker is refused")
+	}
+	r.mu.Lock()
+	events := strings.ReplaceAll(strings.Join(r.workerEvents, "\n"), worker, "W")
+	r.mu.Unlock()
+	tail := " " + realThread + " -100/5 W"
+	if want := "created" + tail + "\nqueue_changed" + tail + "\ncompleted:cancelled" + tail; events != want {
+		t.Fatalf("worker events:\n got %s\nwant %s", events, want)
+	}
+	r.requireRunner(realThread, 3)
+}

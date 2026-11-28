@@ -59,6 +59,9 @@ type realRust struct {
 
 	mu       sync.Mutex
 	requests []string
+	// workerEvents are the worker events the bridge observed, in order, as
+	// "kind owner route worker" (activity with its own kind).
+	workerEvents []string
 }
 
 // providerReply answers model request n (0-based); it may block on ctx.
@@ -196,7 +199,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	ctx, cancel := context.WithCancel(context.Background())
 	steer := SteerObserver(ctx, acks, r.h, quiet)
 	workers := &WorkerNotices{Telegram: client, Engine: r.eng, MiniAppBase: "https://t.me/x/app", Mirrors: mirrors, Log: quiet}
-	observe := func(ev engine.Event) { steer(ev); workers.Observe(ctx, ev) }
+	observe := func(ev engine.Event) { r.recordWorker(ev); steer(ev); workers.Observe(ctx, ev) }
 	r.newBridge = func() *Bridge {
 		b := &Bridge{Engine: r.eng, Renderer: pres, Observe: observe, Ready: ready, Log: quiet, Delay: 100 * time.Millisecond, Replay: r.holds}
 		if mirrors != nil {
@@ -215,6 +218,43 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	// reconnect delay once the capabilities pass.
 	time.Sleep(300 * time.Millisecond)
 	return r
+}
+
+// recordWorker keeps a worker event's shape (workerEvents).
+func (r *realRust) recordWorker(ev engine.Event) {
+	if ev.Type != engine.EventWorker {
+		return
+	}
+	we, err := ev.WorkerEvent()
+	if err != nil {
+		r.t.Errorf("worker event %s: %v", ev.Inner, err)
+		return
+	}
+	kind := we.Kind
+	if kind == engine.WorkerActivity {
+		var a struct{ Kind, Name string }
+		_ = json.Unmarshal(we.Activity, &a)
+		kind += ":" + a.Kind
+		if a.Name != "" {
+			kind += "=" + a.Name
+		}
+	}
+	if kind == engine.WorkerCompleted {
+		kind += ":" + we.Status
+	}
+	owner, route := "-", "-"
+	if ev.OwnerThreadID != nil {
+		owner = *ev.OwnerThreadID
+	}
+	if ev.Route != nil {
+		route = fmt.Sprint(ev.Route.Chat)
+		if ev.Route.Topic != nil {
+			route += fmt.Sprintf("/%d", *ev.Route.Topic)
+		}
+	}
+	r.mu.Lock()
+	r.workerEvents = append(r.workerEvents, kind+" "+owner+" "+route+" "+we.WorkerThreadID)
+	r.mu.Unlock()
 }
 
 // restartService stops the service and starts it again on the same home
