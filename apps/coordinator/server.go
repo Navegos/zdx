@@ -101,8 +101,8 @@ type Server struct {
 // another build changes nothing here; a server started after it gets that
 // build. The check is a worker request (child protocol and worker exec
 // contract) the runner must answer; a runner that is missing, is not
-// executable, or does not answer is an error, and nothing is started,
-// reconciled, or written.
+// executable, or does not answer is an error, and nothing is served or
+// reconciled (a runner that started may have written its own log).
 func (s *Server) Prepare(ctx context.Context) error {
 	if s.Root == "" {
 		if wd, err := os.Getwd(); err == nil {

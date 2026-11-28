@@ -56,6 +56,8 @@ type realRust struct {
 	// coordinator is the zdx-go whose Go coordinator serves the socket
 	// (sandbox.CoordinatorEnv), running turns through the zdx binary.
 	coordinator string
+	// providerURL is the mock model endpoint.
+	providerURL string
 	// runner is the zdx the service runs (the coordinator's --runner):
 	// the binary of sandbox.RustBinaryEnv unless a test points it at
 	// another path before a restart.
@@ -114,6 +116,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 		reply(req.Context(), n, w)
 	}))
 	t.Cleanup(provider.Close)
+	r.providerURL = provider.URL
 
 	r.serve = func() (func(), func()) {
 		logFile, _ := os.OpenFile(r.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

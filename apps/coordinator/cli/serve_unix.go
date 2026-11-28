@@ -28,7 +28,7 @@ func serve(ctx context.Context, zdxHome, root, runner string, stderr io.Writer) 
 	}
 	s := &coordinator.Server{Home: zdxHome, Runner: runner, Root: root}
 	// Before the socket and the PID file: a runner that cannot serve
-	// this coordinator leaves the home exactly as it was.
+	// this coordinator takes over nothing and reconciles nothing.
 	if err := s.Prepare(ctx); err != nil {
 		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
 		return 1

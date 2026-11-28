@@ -3,6 +3,7 @@ package bot
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -86,10 +87,35 @@ func (i *installRoot) use(name string) {
 	}
 }
 
-// calls are the runner invocations of generation name, one per line.
+// calls are the runner invocations of generation name, one per line;
+// none when it has run nothing.
 func (i *installRoot) calls(name string) []string {
-	data, _ := os.ReadFile(filepath.Join(i.gen(name), "calls"))
-	return strings.Split(strings.TrimSpace(string(data)), "\n")
+	data, err := os.ReadFile(filepath.Join(i.gen(name), "calls"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		i.t.Fatal(err)
+	}
+	if text := strings.TrimSpace(string(data)); text != "" {
+		return strings.Split(text, "\n")
+	}
+	return nil
+}
+
+// launcher writes the install root's coordinator launcher: it resolves
+// `current` once and starts that generation's zdx-go with that same
+// generation's runner, so a flip during a start can never pair one
+// generation's coordinator with another's runner. (The harness passes its
+// own --runner; the launcher's comes last, and the last one wins.)
+func (i *installRoot) launcher() string {
+	i.t.Helper()
+	path := filepath.Join(i.root, "zdx-coordinator")
+	script := "#!/bin/sh\ngen=$(cd '" + i.current() + "' && pwd -P) || exit 1\nexec \"$gen/zdx-go\" \"$@\" --runner \"$gen/zdx\"\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		i.t.Fatal(err)
+	}
+	return path
 }
 
 // count is how many invocations of generation name contain each of words.
@@ -236,7 +262,7 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 	inst.add("C", coordinatorBin, old)
 	inst.add("D", coordinatorBin, "")
 	inst.use("A")
-	r.coordinator = filepath.Join(inst.current(), "zdx-go")
+	r.coordinator = inst.launcher()
 	r.runner = filepath.Join(inst.current(), "zdx")
 	r.restartService()
 	r.waitFor("the coordinator on A", 30*time.Second, func() bool { return r.settled(realThread) })
@@ -382,18 +408,15 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 	before := snapshot()
 	for gen, why := range map[string]string{"C": "cannot serve this coordinator", "D": "cannot be resolved"} {
 		inst.use(gen)
-		cmd := exec.Command(filepath.Join(inst.current(), "zdx-go"), "coordinator", "--root", root, "serve", "--runner", filepath.Join(inst.current(), "zdx"))
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		cmd := exec.CommandContext(ctx, r.coordinator, "coordinator", "--root", root, "serve", "--runner", r.runner)
 		cmd.Dir = root
-		cmd.Env = childEnv(os.Environ(), r.home)
-		done := make(chan struct{})
-		var out []byte
-		var err error
-		go func() { out, err = cmd.CombinedOutput(); close(done) }()
-		select {
-		case <-done:
-		case <-time.After(30 * time.Second):
-			_ = cmd.Process.Kill()
-			t.Fatalf("%s: the start did not fail", gen)
+		cmd.Env = childEnv(os.Environ(), r.home, "ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL="+r.providerURL)
+		out, err := cmd.CombinedOutput()
+		timedOut := ctx.Err() != nil
+		cancel()
+		if timedOut {
+			t.Fatalf("%s: the start did not fail: %s", gen, out)
 		}
 		if err == nil || !strings.Contains(string(out), why) || strings.Contains(string(out), "serving") {
 			t.Fatalf("%s: the start fails visibly (%v): %s", gen, err, out)
@@ -408,6 +431,9 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 	}
 
 	// Back to A: the start reconciles the killed turn on A, once.
+	r.mu.Lock()
+	requests := len(r.requests)
+	r.mu.Unlock()
 	inst.use("A")
 	r.stopService, r.killService = r.serve()
 	r.waitFor("the coordinator on A again", 30*time.Second, func() bool {
@@ -417,15 +443,13 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 	if !serving("A") || inst.count("A", "reconcile-turn") != 1 {
 		t.Fatalf("A reconciles the killed turn once: %v\n%s", inst.calls("A"), r.log())
 	}
+	settle("settled after the reconcile")
 	r.mu.Lock()
-	requests := len(r.requests)
+	after := len(r.requests)
 	r.mu.Unlock()
-	time.Sleep(time.Second)
-	r.mu.Lock()
-	if len(r.requests) != requests {
-		t.Fatal("the killed turn ran again")
+	if after != requests {
+		t.Fatalf("the killed turn ran again: %d -> %d model requests", requests, after)
 	}
-	r.mu.Unlock()
 	if users := threadMessages(r, realThread, "user"); count(users, "CRASH-ME") != 1 {
 		t.Fatalf("the killed turn's message is saved once: %q", users)
 	}
