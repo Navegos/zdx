@@ -37,6 +37,13 @@ func lockLease(home, threadID string) (*os.File, error) {
 	return f, nil
 }
 
+// alive reports whether a process with this id runs (one of another user
+// included).
+func alive(pid int) bool {
+	err := syscall.Kill(pid, 0)
+	return err == nil || errors.Is(err, syscall.EPERM)
+}
+
 // prepare puts the runner in its own process group, so stopping the group
 // stops what it started.
 func prepare(cmd *exec.Cmd) {

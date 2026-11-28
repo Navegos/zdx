@@ -30,7 +30,8 @@ func deadPID(t *testing.T) int {
 // ambiguous; one whose runner got the go is reconciled by the runner
 // under the thread's lease (here: recorded). An input of a live process, a
 // record without an owner, one whose thread another run holds, and the
-// ones already settled stay as they were. While its thread is reconciled,
+// ones already settled stay as they were (the held thread waits for its
+// lease once, then keeps all of its inputs pending). While its thread is reconciled,
 // a rerun is refused busy and a new message waits, then runs.
 func TestServerReconcilesInputsLeftByStoppedCoordinators(t *testing.T) {
 	f := newFixture(t)
@@ -48,6 +49,7 @@ func TestServerReconcilesInputsLeftByStoppedCoordinators(t *testing.T) {
 		"c1": {ThreadID: "thread-c", State: StatePending, Owner: dead, SinceLines: &zero},
 		"d1": {ThreadID: "thread-d", State: StatePending, Owner: live.Process.Pid, SinceLines: &zero},
 		"e1": {ThreadID: "thread-e", State: StatePending, Owner: dead, SinceLines: &zero},
+		"e2": {ThreadID: "thread-e", State: StatePending, Owner: dead},
 		"g1": {ThreadID: "thread-g", State: StatePending, SinceLines: &zero},
 		"h1": {ThreadID: "thread-h", State: StateAmbiguous, Owner: dead, Reason: "kept"},
 		"h2": {ThreadID: "thread-h", State: StateRecorded, Owner: dead, Reason: "kept", SinceLines: &zero},
@@ -83,7 +85,8 @@ sleep 1
 	if !f.exists("rlog") || f.read("log") != "start next\nend next\n" {
 		t.Fatalf("the new message did not wait for the reconcile: rlog %v, log %q", f.exists("rlog"), f.read("log"))
 	}
-	for deadline := time.Now().Add(StartupLeaseWait + 5*time.Second); ; {
+	// One wait for the thread, not one per input.
+	for deadline := time.Now().Add(StartupLeaseWait + 2*time.Second); ; {
 		report, _ := raw(t, f.home, `{"op":"status","thread_id":"thread-e"}`)["report"].(map[string]any)
 		if threads, _ := report["threads"].([]any); len(threads) == 1 && threads[0].(map[string]any)["settled"] == true {
 			break
@@ -98,7 +101,7 @@ sleep 1
 		t.Fatalf("the runner reconciled %q", got)
 	}
 	want := map[string]string{"a1": StateNotStarted, "b1": StateAmbiguous, "c1": StateRecorded, "d1": StatePending,
-		"e1": StatePending, "g1": StatePending, "h1": StateAmbiguous, "h2": StateRecorded}
+		"e1": StatePending, "e2": StatePending, "g1": StatePending, "h1": StateAmbiguous, "h2": StateRecorded}
 	inputs, err := Inputs(f.home)
 	if err != nil {
 		t.Fatal(err)

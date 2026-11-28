@@ -14,6 +14,8 @@ func lockLease(string, string) (*os.File, error) {
 	return nil, errors.New("the coordinator needs Unix")
 }
 
+func alive(int) bool { return true }
+
 func prepare(*exec.Cmd)   {}
 func interrupt(*exec.Cmd) {}
 func kill(cmd *exec.Cmd)  { _ = cmd.Process.Kill() }

@@ -147,15 +147,44 @@ func settle(t Turn, in Input, rec Reconciled, err error, messageSaved bool) Outc
 	return keep(t, in, StateAmbiguous, "the thread does not say what happened: "+rec.Reason)
 }
 
-// settleUnstarted settles a pending input without SinceLines: no attempt
-// of its own started (the runner starts only after SinceLines is saved).
-// A steered one was given to another turn's runner, which may have added
-// it to the thread: that stays ambiguous.
+// settleUnstarted settles an input without SinceLines: no attempt of its
+// own started (the runner starts only after SinceLines is saved). A
+// steered one was given to another turn's runner, which may have added it
+// to the thread; so may one kept before inputs had an owner (steers were
+// not marked then): those stay ambiguous.
 func settleUnstarted(t Turn, in Input) Outcome {
-	if in.Steered {
+	switch {
+	case in.Steered:
 		return keep(t, in, StateAmbiguous, "it was sent into a running turn that stopped without saying whether it was added; check the thread")
+	case in.Owner == 0:
+		return keep(t, in, StateAmbiguous, "it was kept by a coordinator that did not mark steers, so it may have been sent into a running turn; check the thread")
 	}
 	return keep(t, in, StateNotStarted, "no runner was started for it")
+}
+
+// active reports whether a live coordinator process other than this one
+// keeps in pending: its attempt may still run, so it is not settled here.
+func active(in Input) bool {
+	return in.State == StatePending && in.Owner != 0 && in.Owner != os.Getpid() && alive(in.Owner)
+}
+
+// settleLocked settles in under its thread's lease (held by the caller),
+// as Reconcile does. It settles only the record read before: false when
+// the input changed or went meanwhile, or ctx ended during the runner's
+// check (what it found is unknown); the input is then left as it is.
+func settleLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Outcome, bool) {
+	now, err := LoadInput(t.Home, in.ID)
+	if err != nil || now.State != in.State || now.UpdatedAt != in.UpdatedAt || ctx.Err() != nil {
+		return Outcome{}, false
+	}
+	if in.SinceLines == nil {
+		return settleUnstarted(t, in), true
+	}
+	rec, err := reconcileLocked(ctx, t, in, lease)
+	if ctx.Err() != nil {
+		return Outcome{}, false
+	}
+	return settle(t, in, rec, err, in.State == StateRecorded || in.Rerun), true
 }
 
 // Reconcile finds out what happened to a kept input whose attempt ended
@@ -164,7 +193,8 @@ func settleUnstarted(t Turn, in Input) Outcome {
 // it may save the turn's failure after its saved message. Calling it
 // again changes nothing more. The thread alone never shows a turn
 // answered (a completed turn writes no end line), so a turn whose last line
-// is an answer stays ambiguous: check the thread, then Discard.
+// is an answer stays ambiguous: check the thread, then Discard. An input a
+// live coordinator keeps pending is refused: it may still run.
 func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 	in, err := LoadInput(t.Home, id)
 	if err != nil {
@@ -173,8 +203,8 @@ func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 	if in.State == StateNotStarted {
 		return Outcome{Result: NotStarted, Reason: in.Reason, Input: in.ID}, nil
 	}
-	if in.SinceLines == nil {
-		return settleUnstarted(t, in), nil
+	if active(in) {
+		return Outcome{}, fmt.Errorf("input %s is still active: coordinator process %d keeps it pending", id, in.Owner)
 	}
 	if t.Runner == "" {
 		t.Runner = in.Runner
@@ -184,6 +214,9 @@ func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 		return Outcome{}, fmt.Errorf("thread %s: %w", in.ThreadID, err)
 	}
 	defer lease.Close()
-	rec, err := reconcileLocked(ctx, t, in, lease)
-	return settle(t, in, rec, err, in.State == StateRecorded || in.Rerun), nil
+	out, ok := settleLocked(ctx, t, in, lease)
+	if !ok {
+		return Outcome{}, fmt.Errorf("input %s changed while it was reconciled, or the reconcile stopped; look at it again", id)
+	}
+	return out, nil
 }

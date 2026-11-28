@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
@@ -531,18 +532,41 @@ func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T)
 
 // Reconcile of an input whose coordinator stopped mid-attempt: without a
 // line count, no runner was started, so nothing ran (no runner needed);
-// with one, the runner reconciles. A failed turn the runner saved keeps
-// the input as recorded; Discard drops an input and changes no thread.
+// with one, the runner reconciles. A record without an owner (from before
+// steers were marked) and without a line count may have been a steer: it
+// is ambiguous. One a live coordinator keeps pending is refused and stays
+// as it is. A failed turn the runner saved keeps the input as recorded;
+// Discard drops an input and changes no thread.
 func TestReconcileAndDiscard(t *testing.T) {
 	f := newFixture(t)
 	stamp := now()
-	early := Input{ID: "aaaa", ThreadID: "thread-1", Root: f.root, Client: "service", Text: "hello", State: StatePending, Runner: "/absent", CreatedAt: stamp, UpdatedAt: stamp}
-	if err := save(f.home, early); err != nil {
+	early := Input{ID: "aaaa", ThreadID: "thread-1", Root: f.root, Client: "service", Text: "hello", State: StatePending, Runner: "/absent", Owner: deadPID(t), CreatedAt: stamp, UpdatedAt: stamp}
+	ownerless := early
+	ownerless.ID, ownerless.Owner = "cccc", 0
+	live := exec.Command("/bin/sleep", "60")
+	if err := live.Start(); err != nil {
 		t.Fatal(err)
+	}
+	defer func() { _ = live.Process.Kill(); _ = live.Wait() }()
+	running := early
+	running.ID, running.Owner = "dddd", live.Process.Pid
+	for _, in := range []Input{early, ownerless, running} {
+		if err := save(f.home, in); err != nil {
+			t.Fatal(err)
+		}
 	}
 	out, err := Reconcile(context.Background(), Turn{Home: f.home}, "aaaa")
 	if err != nil || out.Result != NotStarted {
 		t.Fatalf("%+v %v", out, err)
+	}
+	if out, err := Reconcile(context.Background(), Turn{Home: f.home}, "cccc"); err != nil || out.Result != Ambiguous {
+		t.Fatalf("ownerless: %+v %v", out, err)
+	}
+	if _, err := Reconcile(context.Background(), Turn{Home: f.home}, "dddd"); err == nil || !strings.Contains(err.Error(), "still active") {
+		t.Fatalf("a live owner's input: %v", err)
+	}
+	if in, _ := LoadInput(f.home, "dddd"); in.State != StatePending || in.UpdatedAt != stamp {
+		t.Fatalf("a live owner's input changed: %+v", in)
 	}
 	since := 0
 	late := early

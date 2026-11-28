@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log"
 	"os"
-	"syscall"
 	"time"
 )
 
@@ -21,13 +20,6 @@ const (
 	// held after it keeps its inputs pending.
 	StartupLeaseWait = 5 * time.Second
 )
-
-// alive reports whether a process with this id runs (one of another user
-// included).
-func alive(pid int) bool {
-	err := syscall.Kill(pid, 0)
-	return err == nil || errors.Is(err, syscall.EPERM)
-}
 
 // leftBehind are the pending inputs that stopped coordinators left, by
 // thread, oldest first, at most StartupLimit: those whose owner no longer
@@ -75,9 +67,7 @@ func (s *Server) reconcileAtStart(ctx context.Context) {
 		s.startup.Add(1)
 		go func() {
 			defer s.startup.Done()
-			for _, in := range inputs {
-				s.reconcileLeft(ctx, in)
-			}
+			s.reconcileThread(ctx, threadID, inputs)
 			s.mu.Lock()
 			th.reconciling = false
 			start := len(th.queue) > 0 && th.running == nil && th.held == nil
@@ -89,27 +79,20 @@ func (s *Server) reconcileAtStart(ctx context.Context) {
 	}
 }
 
-// reconcileLeft settles one input a stopped coordinator left. A thread
-// whose lease stays busy, or a server that stops meanwhile, leaves the
-// input pending.
-func (s *Server) reconcileLeft(ctx context.Context, in Input) {
-	t := Turn{Home: s.Home, Runner: s.Runner, Env: s.Env}
-	report := func(out Outcome) {
-		log.Printf("zdx-go coordinator: input %s of thread %s, left by stopped coordinator %d: %s: %s", in.ID, in.ThreadID, in.Owner, out.Result, out.Reason)
-	}
-	if in.SinceLines == nil {
-		report(settleUnstarted(t, in))
-		return
-	}
+// reconcileThread settles the inputs stopped coordinators left on one
+// thread, under its run lease, taken once (waiting at most
+// StartupLeaseWait). A thread another run still holds, and a server that
+// stops meanwhile, leave its inputs pending.
+func (s *Server) reconcileThread(ctx context.Context, threadID string, inputs []Input) {
 	var lease *os.File
 	for deadline := time.Now().Add(StartupLeaseWait); ; {
 		var err error
-		lease, err = lockLease(s.Home, in.ThreadID)
+		lease, err = lockLease(s.Home, threadID)
 		if err == nil {
 			break
 		}
 		if !errors.Is(err, errBusy) || time.Now().After(deadline) {
-			log.Printf("zdx-go coordinator: input %s of thread %s stays pending: %v", in.ID, in.ThreadID, err)
+			log.Printf("zdx-go coordinator: %d inputs of thread %s, left by stopped coordinators, stay pending: %v", len(inputs), threadID, err)
 			return
 		}
 		select {
@@ -119,15 +102,14 @@ func (s *Server) reconcileLeft(ctx context.Context, in Input) {
 		}
 	}
 	defer lease.Close()
-	// What the input is now, under the lease: only the record read before
-	// is reconciled.
-	if now, err := LoadInput(s.Home, in.ID); err != nil || now.State != StatePending || now.UpdatedAt != in.UpdatedAt {
-		return
+	t := Turn{Home: s.Home, Runner: s.Runner, Env: s.Env}
+	for _, in := range inputs {
+		out, ok := settleLocked(ctx, t, in, lease)
+		if ctx.Err() != nil {
+			return
+		}
+		if ok {
+			log.Printf("zdx-go coordinator: input %s of thread %s, left by stopped coordinator %d: %s: %s", in.ID, threadID, in.Owner, out.Result, out.Reason)
+		}
 	}
-	rec, err := reconcileLocked(ctx, t, in, lease)
-	if ctx.Err() != nil {
-		// Stopping: the runner was stopped, so what it found is unknown.
-		return
-	}
-	report(settle(t, in, rec, err, in.Rerun))
 }
