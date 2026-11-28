@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net"
 	"os"
@@ -94,6 +95,31 @@ func (s *Server) currentRenderer() *holderRef {
 		}
 	}
 	return nil
+}
+
+// waitForLease takes threadID's run lease, waiting while another run holds
+// it; nil when ctx ends first or the lease cannot be taken (the attempt
+// then reports why and keeps the input not_started).
+func (s *Server) waitForLease(ctx context.Context, home, threadID string) *os.File {
+	logged := false
+	for {
+		lease, err := lockLease(home, threadID)
+		if err == nil {
+			return lease
+		}
+		if !errors.Is(err, errBusy) {
+			return nil
+		}
+		if !logged {
+			log.Printf("zdx-go coordinator: thread %s: another run holds the thread; the queued input waits for it", threadID)
+			logged = true
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
 }
 
 // orphan is what waitForRelease does about a hold whose owner is gone.
@@ -306,9 +332,17 @@ func (s *Server) recordDelivery(ctx context.Context, conn net.Conn, line []byte)
 		h.started = true
 		h.record = req.Record
 		// A copy of the lease, so the write keeps the thread's lease even
-		// when the hold ends meanwhile.
+		// when the hold ends meanwhile. Close-on-exec, set under ForkLock:
+		// a worker process started meanwhile must not inherit the lease (it
+		// would hold the thread for its whole run).
 		if h.lease != nil {
-			if fd, err := syscall.Dup(int(h.lease.Fd())); err == nil {
+			syscall.ForkLock.RLock()
+			fd, err := syscall.Dup(int(h.lease.Fd()))
+			if err == nil {
+				syscall.CloseOnExec(fd)
+			}
+			syscall.ForkLock.RUnlock()
+			if err == nil {
 				lease = os.NewFile(uintptr(fd), h.lease.Name())
 			}
 		}

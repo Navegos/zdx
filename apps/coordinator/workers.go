@@ -10,6 +10,8 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 )
@@ -48,6 +50,23 @@ type worker struct {
 	running    bool
 	stop       func()
 	cancelling bool
+	// run is the steering of the running prompt, nil when it takes none.
+	run *runSteer
+}
+
+// runSteer is one running prompt's steering, as the engine service's
+// RunSteer: its steer file (`zdx exec --steer-file`), the steers written to
+// it, and what the child reported.
+type runSteer struct {
+	path    string
+	open    bool
+	pending []pendingSteer
+}
+
+type pendingSteer struct {
+	id        uint64
+	text      string
+	requester string
 }
 
 type queuedPrompt struct {
@@ -74,6 +93,41 @@ func (w *worker) snapshot() json.RawMessage {
 	}
 	data, _ := json.Marshal(v)
 	return data
+}
+
+// receipt is one steer receipt (Rust SteerReceipt).
+func receipt(id uint64, state string, promptID *uint64, reason string) json.RawMessage {
+	v := map[string]any{"steer_id": id, "state": state}
+	if promptID != nil {
+		v["prompt_id"] = *promptID
+	}
+	if reason != "" {
+		v["reason"] = reason
+	}
+	data, _ := json.Marshal(v)
+	return data
+}
+
+// recordReceipt keeps r as w's receipt of its steer (replacing an older
+// one), the newest 20.
+func (w *worker) recordReceipt(r json.RawMessage) {
+	var id struct {
+		SteerID uint64 `json:"steer_id"`
+	}
+	_ = json.Unmarshal(r, &id)
+	for i, old := range w.steers {
+		var o struct {
+			SteerID uint64 `json:"steer_id"`
+		}
+		if json.Unmarshal(old, &o) == nil && o.SteerID == id.SteerID {
+			w.steers[i] = r
+			return
+		}
+	}
+	w.steers = append(w.steers, r)
+	if len(w.steers) > 20 {
+		w.steers = w.steers[len(w.steers)-20:]
+	}
 }
 
 // workerState is the Server's worker bookkeeping (under s.mu).
@@ -133,16 +187,20 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 	s.mu.Lock()
 	workers := []json.RawMessage{}
 	cancelling := []string{}
+	steerFiles := map[string]string{}
 	for _, w := range s.workers.byID {
 		workers = append(workers, w.snapshot())
 		if w.cancelling {
 			cancelling = append(cancelling, w.id)
 		}
+		if w.run != nil && w.run.open && !w.cancelling && w.status == "running" {
+			steerFiles[w.id] = w.run.path
+		}
 	}
 	next := s.workers.nextPromptID + 1
 	s.mu.Unlock()
 	line, _ := json.Marshal(map[string]any{"op": "coordinator_thread_control", "owner_thread_id": threadID, "config_root": configRoot,
-		"tool": tool, "input": input, "workers": workers, "cancelling": cancelling, "next_prompt_id": next})
+		"tool": tool, "input": input, "workers": workers, "cancelling": cancelling, "steer_files": steerFiles, "next_prompt_id": next})
 	reply, err := s.runThreadOp(context.Background(), line, nil, false)
 	if err != nil {
 		// The call may have written (a worker thread, a title): never run
@@ -167,6 +225,9 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 			ThreadID  string  `json:"thread_id"`
 			Root      string  `json:"root"`
 			ExecModel *string `json:"exec_model"`
+			SteerID   uint64  `json:"steer_id"`
+			Text      string  `json:"text"`
+			Requester string  `json:"requester_thread_id"`
 		} `json:"effects"`
 	}
 	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "thread_control" {
@@ -197,11 +258,27 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 		}
 	}
 	for _, e := range answer.Effects {
-		if w := s.workers.byID[e.ThreadID]; e.Effect == "stop" && w != nil {
+		w := s.workers.byID[e.ThreadID]
+		if w == nil {
+			continue
+		}
+		switch e.Effect {
+		case "stop":
 			// Before its process started, the prompt then never starts.
 			w.cancelling = true
+			if w.run != nil {
+				w.run.open = false
+			}
 			if w.stop != nil {
 				w.stop()
+			}
+		case "steer_pending":
+			if w.run != nil {
+				w.run.pending = append(w.run.pending, pendingSteer{id: e.SteerID, text: e.Text, requester: e.Requester})
+			}
+		case "close_steer":
+			if w.run != nil {
+				w.run.open = false
 			}
 		}
 	}
@@ -248,11 +325,14 @@ func (s *Server) runWorker(w *worker) {
 		p := w.queue[0]
 		w.queue = w.queue[1:]
 		w.status = "running"
+		w.run = s.newRunSteer(w.id)
 		s.mu.Unlock()
 		s.workers.ctl.Unlock()
-		text, err := s.execWorker(w, p)
+		res := s.execWorker(w, p)
+		text, err := res.text, res.err
 		s.workers.ctl.Lock()
 		s.mu.Lock()
+		steers := s.settleWorkerSteers(w, res, w.cancelling)
 		status := "completed"
 		switch {
 		case err != nil && w.cancelling:
@@ -267,20 +347,37 @@ func (s *Server) runWorker(w *worker) {
 			w.latestFinal, w.lastError = &text, nil
 		}
 		w.status, w.stop, w.cancelling = status, nil, false
+		if w.run != nil {
+			_ = os.Remove(w.run.path)
+			w.run = nil
+		}
 		s.workers.updating[p.Requester]++
 		s.mu.Unlock()
 		s.workers.ctl.Unlock()
-		s.queueWorkerUpdate(w, p.Requester, status, text, err)
+		s.queueWorkerUpdate(w, p.Requester, status, text, err, steers)
 	}
+}
+
+// execResult is how one worker prompt ended: its answer or error, and the
+// steer reports its child wrote.
+type execResult struct {
+	text     string
+	err      error
+	injected map[string]bool
+	closed   bool
 }
 
 // execWorker runs one prompt as `zdx --root ROOT --thread ID exec` of the
 // runner (the Rust service's worker runner: activity kind worker, parent
-// the orchestrator), and returns its answer, its stdout trimmed.
-func (s *Server) execWorker(w *worker, p queuedPrompt) (string, error) {
+// the orchestrator, `--steer-file` when the prompt takes steers), and reads
+// its JSONL stdout as Rust does (run_child_streaming): the turn's answer,
+// the steers it added (user_message_injected), and its closing steer
+// marker.
+func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
+	fail := func(err error) execResult { return execResult{err: err} }
 	f, err := os.CreateTemp("", "zdx-worker-prompt-*.md")
 	if err != nil {
-		return "", err
+		return fail(err)
 	}
 	defer os.Remove(f.Name())
 	_, werr := f.WriteString(p.Text)
@@ -288,9 +385,14 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) (string, error) {
 		werr = cerr
 	}
 	if werr != nil {
-		return "", werr
+		return fail(werr)
 	}
 	args := []string{"--root", w.root, "--thread", w.id, "exec", "--prompt-file", f.Name()}
+	s.mu.Lock()
+	if w.run != nil {
+		args = append(args, "--steer-file", w.run.path)
+	}
+	s.mu.Unlock()
 	if w.model != "" {
 		args = append(args, "-m", w.model)
 	}
@@ -298,7 +400,7 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) (string, error) {
 	cmd := exec.Command(s.Runner, args...)
 	cmd.Dir = w.root
 	if s.ctx.Err() != nil {
-		return "", fmt.Errorf("the coordinator is stopping")
+		return fail(fmt.Errorf("the coordinator is stopping"))
 	}
 	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})
 	var stdout bytes.Buffer
@@ -308,33 +410,137 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) (string, error) {
 	s.mu.Lock()
 	if w.cancelling {
 		s.mu.Unlock()
-		return "", fmt.Errorf("cancelled")
+		return fail(fmt.Errorf("cancelled"))
 	}
 	if err := cmd.Start(); err != nil {
 		s.mu.Unlock()
-		return "", err
+		return fail(err)
 	}
 	w.stop = func() { kill(cmd) }
 	s.mu.Unlock()
 	log.Printf("zdx-go coordinator: worker %s of thread %s runs (pid %d)", w.id, w.owner, cmd.Process.Pid)
-	if err := cmd.Wait(); err != nil {
-		if msg := stderr.lines(5); msg != "" {
-			return "", fmt.Errorf("Subagent failed: %s", msg)
+	waitErr := cmd.Wait()
+	res := execResult{injected: map[string]bool{}}
+	var turn *struct {
+		Status struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		} `json:"status"`
+		FinalText string `json:"final_text"`
+	}
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
 		}
-		return "", fmt.Errorf("Subagent failed: %v", err)
+		if line == steerClosedLine {
+			res.closed = true
+			continue
+		}
+		var ev struct {
+			Type   string `json:"type"`
+			ID     string `json:"id"`
+			Status struct {
+				Status  string `json:"status"`
+				Message string `json:"message"`
+			} `json:"status"`
+			FinalText string `json:"final_text"`
+		}
+		if json.Unmarshal([]byte(line), &ev) != nil {
+			continue
+		}
+		switch ev.Type {
+		case "user_message_injected":
+			res.injected[ev.ID] = true
+		case "turn_finished":
+			t := ev
+			turn = &struct {
+				Status struct {
+					Status  string `json:"status"`
+					Message string `json:"message"`
+				} `json:"status"`
+				FinalText string `json:"final_text"`
+			}{Status: t.Status, FinalText: t.FinalText}
+		}
 	}
-	text := strings.TrimSpace(stdout.String())
-	if text == "" {
-		return "", fmt.Errorf("Subagent returned empty output")
+	switch {
+	case turn != nil && turn.Status.Status == "failed":
+		res.err = fmt.Errorf("Subagent turn failed: %s", turn.Status.Message)
+	case waitErr != nil:
+		if msg := stderr.lines(5); msg != "" {
+			res.err = fmt.Errorf("Subagent failed: %s", msg)
+		} else {
+			res.err = fmt.Errorf("Subagent failed: %v", waitErr)
+		}
+	case turn == nil || strings.TrimSpace(turn.FinalText) == "":
+		res.err = fmt.Errorf("Subagent returned empty output")
+	default:
+		res.text = turn.FinalText
 	}
-	return text, nil
+	return res
+}
+
+// steerClosedLine is the line `zdx exec --steer-file` writes once every
+// steer report is out (Rust STEER_CLOSED_LINE).
+const steerClosedLine = `{"type":"steer_closed"}`
+
+// newRunSteer is a prompt's steering: a new steer file under
+// $ZDX_HOME/run/steer (the runner creates it on the first steer), or nil
+// when that directory cannot be made (the prompt then takes no steers).
+func (s *Server) newRunSteer(workerID string) *runSteer {
+	dir := filepath.Join(s.Home, "run", "steer")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		log.Printf("zdx-go coordinator: worker %s takes no steers: %v", workerID, err)
+		return nil
+	}
+	name, err := newID()
+	if err != nil {
+		return nil
+	}
+	return &runSteer{path: filepath.Join(dir, workerID+"-"+name+".jsonl"), open: true}
+}
+
+// settleWorkerSteers ends the steers of w's prompt that just ended (s.mu held),
+// as the engine service settles a local worker's (`settle_steers`): a
+// steer the child added is injected; else a cancel dropped it; else, when
+// the child closed its reports, it is queued as the next prompt
+// (turn_ended), behind the ones already waiting; else whether it was read
+// is unknown, and it is not sent again. Returns the receipts.
+func (s *Server) settleWorkerSteers(w *worker, res execResult, cancelled bool) []json.RawMessage {
+	if w.run == nil {
+		return nil
+	}
+	var out []json.RawMessage
+	for _, st := range w.run.pending {
+		var r json.RawMessage
+		switch {
+		case res.injected[strconv.FormatUint(st.id, 10)]:
+			r = receipt(st.id, "injected", nil, "")
+		case cancelled:
+			r = receipt(st.id, "discarded", nil, "")
+		case res.closed:
+			s.workers.nextPromptID++
+			id := s.workers.nextPromptID
+			steerID := st.id
+			w.queue = append(w.queue, queuedPrompt{ID: id, Text: st.text, Requester: st.requester, SteerID: &steerID})
+			r = receipt(st.id, "queued", &id, "turn_ended")
+		default:
+			r = receipt(st.id, "uncertain", nil, "")
+		}
+		w.recordReceipt(r)
+		out = append(out, r)
+	}
+	if len(out) > 0 {
+		log.Printf("zdx-go coordinator: worker %s: settled %d steers (closed %t, cancelled %t)", w.id, len(out), res.closed, cancelled)
+	}
+	return out
 }
 
 // queueWorkerUpdate queues a finished prompt's `[worker update]` (Rust's
 // text) on the orchestrator thread that queued it, as its own turn: routed
 // to the owner's route and held for the renderer, never steered into a
 // running turn (update_delivery = "queue").
-func (s *Server) queueWorkerUpdate(w *worker, owner, status, text string, runErr error) {
+func (s *Server) queueWorkerUpdate(w *worker, owner, status, text string, runErr error, steers []json.RawMessage) {
 	defer func() {
 		s.mu.Lock()
 		s.workers.updating[owner]--
@@ -342,6 +548,9 @@ func (s *Server) queueWorkerUpdate(w *worker, owner, status, text string, runErr
 	}()
 	event := map[string]any{"owner_thread_id": owner, "worker_thread_id": w.id, "status": status,
 		"final_text": nil, "error": nil, "mirror_url": nil}
+	if len(steers) > 0 {
+		event["steers"] = steers
+	}
 	if runErr != nil {
 		event["error"] = runErr.Error()
 	} else {

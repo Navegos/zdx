@@ -93,6 +93,9 @@ type threadState struct {
 	route *Route
 	// root is the config root its last submit gave it.
 	root string
+	// draining: a drainThread runs this thread's queue (one at a time, so
+	// a turn never starts before the last one's lease is closed).
+	draining bool
 }
 
 type queued struct {
@@ -591,10 +594,19 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 // drainThread runs the thread's queue, one turn at a time, until it is
 // empty.
 func (s *Server) drainThread(ctx context.Context, threadID string) {
+	s.mu.Lock()
+	if th := s.threads[threadID]; th == nil || th.draining {
+		s.mu.Unlock()
+		return
+	} else {
+		th.draining = true
+	}
+	s.mu.Unlock()
 	for {
 		s.mu.Lock()
 		th := s.threads[threadID]
-		if th == nil || len(th.queue) == 0 || th.running != nil || th.held != nil {
+		if len(th.queue) == 0 || th.running != nil || th.held != nil {
+			th.draining = false
 			s.mu.Unlock()
 			return
 		}
@@ -615,11 +627,9 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			route = q.turn.Route
 			// A routed turn's thread stays this coordinator's through its
 			// delivery hold: the lease is taken here and kept until the
-			// hold ends. A busy lease is left to the attempt, which keeps
-			// the input not_started.
-			if lease, err := lockLease(q.turn.Home, threadID); err == nil {
-				q.turn.Lease = lease
-			}
+			// hold ends. While another run holds it, the turn waits for
+			// it, as the engine service's queue does (lease_for_drain).
+			q.turn.Lease = s.waitForLease(ctx, q.turn.Home, threadID)
 			// A routed turn nobody follows is held for the renderer
 			// subscribed as it starts; one that connects later never
 			// learned of the turn.
