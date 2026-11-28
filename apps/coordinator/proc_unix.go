@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 // errBusy: another process holds the thread's run lease.
@@ -45,9 +46,12 @@ func alive(pid int) bool {
 }
 
 // prepare puts the runner in its own process group, so stopping the group
-// stops what it started.
+// stops what it started. A group kill can miss a child the runner forks at
+// that moment, which then holds the runner's output open: WaitDelay bounds
+// how long Wait waits for that output once the runner itself is gone.
 func prepare(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.WaitDelay = time.Second
 }
 
 // interrupt asks the runner to end its turn as interrupted and save it.
@@ -55,7 +59,9 @@ func interrupt(cmd *exec.Cmd) {
 	_ = cmd.Process.Signal(syscall.SIGINT)
 }
 
-// kill stops the runner's whole process group.
+// kill stops the runner's whole process group. Call it again once the
+// runner was reaped: the group outlives its leader while a child it forked
+// during the first kill still runs.
 func kill(cmd *exec.Cmd) {
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 }

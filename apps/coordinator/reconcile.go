@@ -99,6 +99,7 @@ func reconcileLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Rec
 	case <-ctx.Done():
 		kill(cmd)
 		<-waited
+		kill(cmd)
 		return Reconciled{}, errors.New("the runner did not reconcile in time")
 	}
 	if err != nil {

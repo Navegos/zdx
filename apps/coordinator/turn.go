@@ -541,9 +541,22 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	// stop ends the runner and reaps it; the reader then sees the end.
 	stop := func() {
 		kill(cmd)
+		// Until the output ends: a child forked during a kill holds it.
+		ended := make(chan struct{})
+		go func() {
+			for {
+				select {
+				case <-ended:
+					return
+				case <-time.After(200 * time.Millisecond):
+					kill(cmd)
+				}
+			}
+		}()
 		for range lines {
 		}
 		<-readDone
+		close(ended)
 		_ = cmd.Wait()
 	}
 
