@@ -1236,7 +1236,7 @@ async fn test_detached_background_commands_report_their_exits_like_in_process() 
             json!({"command": command, "description": "a job", "background": true}).to_string()
         };
         let ok_job = background(format!("sleep 1; echo {ok_marker}"));
-        let fail_job = background(format!("sleep 6; echo {fail_marker} >&2; exit 7"));
+        let fail_job = background(format!("sleep 15; echo {fail_marker} >&2; exit 7"));
         Mock::given(method("POST"))
             .and(path("/v1/messages"))
             .respond_with(move |req: &Request| {
