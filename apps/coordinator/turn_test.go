@@ -1,0 +1,377 @@
+//go:build unix
+
+package coordinator
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/tallesborges/zdx/apps/shared/sandbox"
+)
+
+func TestMain(m *testing.M) { os.Exit(sandbox.Main(m.Run)) }
+
+const finishedLine = `{"event":{"type":"turn_finished","status":{"status":"completed"},"final_text":"FAKE","messages":[],"prior_message_count":0}}`
+
+// helloAndGo is a fake runner's check: its hello, then the go on stdin
+// (recorded in $DIR/go).
+const helloAndGo = `printf '%s\n' '{"hello":{"protocol":2}}'
+IFS= read -r go
+printf '%s' "$go" > "$DIR/go"
+`
+
+type fixture struct {
+	t    *testing.T
+	home string
+	root string
+	dir  string
+}
+
+func newFixture(t *testing.T) *fixture {
+	t.Helper()
+	base, err := os.MkdirTemp("", "co")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.RemoveAll(base) })
+	base, _ = filepath.EvalSymlinks(base)
+	f := &fixture{t: t, home: filepath.Join(base, "h"), root: filepath.Join(base, "r"), dir: filepath.Join(base, "d")}
+	for _, d := range []string{f.home, f.root, f.dir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return f
+}
+
+// runner writes a fake runner script; $DIR is the fixture's scratch
+// directory, and the script records its arguments in $DIR/args.
+func (f *fixture) runner(body string) string {
+	f.t.Helper()
+	path := filepath.Join(f.dir, "zdx")
+	script := "#!/bin/sh\nDIR='" + f.dir + "'\nprintf '%s\\n' \"$@\" > \"$DIR/args\"\n" + body
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	return path
+}
+
+func (f *fixture) turn(runner string) Turn {
+	return Turn{Home: f.home, Root: f.root, ThreadID: "thread-1", Text: "hello", Client: "service",
+		Runner: runner, Env: []string{"PATH=/usr/bin:/bin"}, HelloTimeout: 5 * time.Second, CancelGrace: 2 * time.Second}
+}
+
+func (f *fixture) exists(name string) bool {
+	_, err := os.Stat(filepath.Join(f.dir, name))
+	return err == nil
+}
+
+func (f *fixture) read(name string) string {
+	b, _ := os.ReadFile(filepath.Join(f.dir, name))
+	return string(b)
+}
+
+// kept checks the one kept input: its state and text.
+func (f *fixture) kept(state string) Input {
+	f.t.Helper()
+	inputs, err := Inputs(f.home)
+	if err != nil || len(inputs) != 1 {
+		f.t.Fatalf("want one kept input, got %+v (%v)", inputs, err)
+	}
+	in := inputs[0]
+	if in.State != state || in.Text != "hello" || in.ThreadID != "thread-1" {
+		f.t.Fatalf("kept input: %+v, want state %s", in, state)
+	}
+	info, _ := os.Stat(inputPath(f.home, in.ID))
+	if info.Mode().Perm() != 0o600 {
+		f.t.Fatalf("input mode %v", info.Mode())
+	}
+	return in
+}
+
+// clean checks that nothing of the turn is left: no turn files, and the
+// lease is free.
+func (f *fixture) clean() {
+	f.t.Helper()
+	entries, _ := os.ReadDir(filepath.Join(f.home, "run", "go-turns"))
+	if len(entries) != 0 {
+		f.t.Fatalf("turn files left: %v", entries)
+	}
+	lease, err := lockLease(f.home, "thread-1")
+	if err != nil {
+		f.t.Fatalf("the lease is not free: %v", err)
+	}
+	lease.Close()
+}
+
+func run1(t *testing.T, turn Turn) Outcome {
+	t.Helper()
+	out, err := Run(context.Background(), turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+// A runner that never got the go ran nothing: the outcome is not_started,
+// the input is kept (retryable), and nothing is left behind. Each way a
+// runner can refuse: missing, a build that rejects --protocol, another
+// protocol, an explicit refusal, an exit, silence, and a busy thread.
+func TestARunnerThatNeverGotTheGoKeepsTheInput(t *testing.T) {
+	cases := map[string]struct {
+		body    string
+		missing bool
+		busy    bool
+		reason  string
+	}{
+		"missing":       {missing: true, reason: "missing or not executable"},
+		"old build":     {body: "echo \"error: unexpected argument '--protocol' found\" >&2\nexit 2\n", reason: "unexpected argument '--protocol'"},
+		"protocol 1":    {body: "printf '%s\\n' '{\"hello\":{\"protocol\":1}}'\nIFS= read -r go && [ -n \"$go\" ] && touch \"$DIR/go\"\nsleep 5\n", reason: "child protocol 1, this coordinator 2"},
+		"refused":       {body: "printf '%s\\n' '{\"refused\":{\"reason\":\"synthetic refusal\"}}'\n", reason: "synthetic refusal"},
+		"exits":         {body: "exit 0\n", reason: "exited before it answered"},
+		"silent":        {body: "sleep 5\n", reason: "did not answer the check in time"},
+		"unknown lines": {body: "printf '%s\\n' 'noise' '{\"from_the_future\":1}'\nexit 0\n", reason: "exited before it answered"},
+		"busy":          {body: helloAndGo + finishedLine + "\n", busy: true, reason: "busy"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			runner := f.runner(c.body)
+			if c.missing {
+				runner = filepath.Join(f.dir, "absent")
+			}
+			turn := f.turn(runner)
+			turn.HelloTimeout = 500 * time.Millisecond
+			if c.busy {
+				lease, err := lockLease(f.home, "thread-1")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer lease.Close()
+			}
+			out := run1(t, turn)
+			if out.Result != NotStarted || !strings.Contains(out.Reason, c.reason) {
+				t.Fatalf("outcome %+v, want not_started with %q", out, c.reason)
+			}
+			in := f.kept(StateNotStarted)
+			if !in.Retryable() || out.Input != in.ID {
+				t.Fatalf("kept %+v, outcome %+v", in, out)
+			}
+			if f.exists("go") {
+				t.Fatal("the runner got the go")
+			}
+			if c.busy {
+				if f.exists("args") {
+					t.Fatal("a busy thread started the runner")
+				}
+				return
+			}
+			f.clean()
+		})
+	}
+}
+
+// The runner gets exactly the protocol 2 arguments and input, and the
+// lease as descriptor 3, locked.
+func TestTheRunnerGetsTheProtocolTwoInputAndTheLease(t *testing.T) {
+	f := newFixture(t)
+	// The runner checks that descriptor 3 is the thread's lease file and
+	// that another open file of it cannot be locked meanwhile.
+	body := `ls -l /dev/fd/3 > /dev/null 2>&1 && echo yes > "$DIR/fd3"
+input=$(sed -n '/^--input$/{n;p;}' "$DIR/args")
+cp "$input" "$DIR/input.json"
+` + helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
+`
+	turn := f.turn(f.runner(body))
+	turn.Client = "chat"
+	var events []string
+	turn.Emit = func(ev json.RawMessage) { events = append(events, string(ev)) }
+	out := run1(t, turn)
+	if out.Result != Saved || out.Status != "completed" || out.FinalText != "FAKE" {
+		t.Fatalf("outcome %+v", out)
+	}
+	if len(events) != 1 || !strings.Contains(events[0], "turn_finished") {
+		t.Fatalf("events %v", events)
+	}
+	if got := f.read("go"); got != `"go"` {
+		t.Fatalf("go line %q", got)
+	}
+	want := []string{"--root", f.root, "engine", "chat-turn", "--thread", "thread-1", "--input"}
+	args := strings.Split(strings.TrimSpace(f.read("args")), "\n")
+	if len(args) != 14 || strings.Join(args[:7], " ") != strings.Join(want, " ") ||
+		args[8] != "--steer-file" || args[10] != "--run-lease-fd" || args[11] != "3" || args[12] != "--protocol" || args[13] != "2" {
+		t.Fatalf("args %q", args)
+	}
+	var input map[string]any
+	if err := json.Unmarshal([]byte(f.read("input.json")), &input); err != nil {
+		t.Fatal(err)
+	}
+	wantInput := `{"client":"chat","config_root":"` + f.root + `","images":[],"profile":null,"rerun":false,"route":null,"text":"hello"}`
+	if got, _ := json.Marshal(input); string(got) != wantInput {
+		t.Fatalf("input\n got %s\nwant %s", got, wantInput)
+	}
+	if f.read("fd3") != "yes\n" {
+		t.Fatal("descriptor 3 was not open in the runner")
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("a saved turn keeps no input: %+v", inputs)
+	}
+	f.clean()
+}
+
+// After the go: turn_finished then an exit without "persisted" is the
+// saved outcome (protocol 2 sends it only once the turn is on disk); an
+// exit before turn_finished may have run part of the turn (ambiguous); a
+// turn line before the hello is unchecked (ambiguous). None is retried.
+func TestEndsAfterTheGo(t *testing.T) {
+	cases := map[string]struct {
+		body   string
+		result string
+		reason string
+	}{
+		"finished, no persisted": {body: helloAndGo + "printf '%s\\n' '" + finishedLine + "'\nkill -9 $$\n", result: Saved},
+		"dies after the go":      {body: helloAndGo + "echo 'synthetic crash' >&2\nexit 3\n", result: Ambiguous, reason: "synthetic crash"},
+		"line before hello":      {body: "printf '%s\\n' '{\"event\":{\"type\":\"assistant_delta\",\"text\":\"x\"}}'\nsleep 5\n", result: Ambiguous, reason: "before its hello"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			out := run1(t, f.turn(f.runner(c.body)))
+			if out.Result != c.result || !strings.Contains(out.Reason, c.reason) {
+				t.Fatalf("outcome %+v, want %s with %q", out, c.result, c.reason)
+			}
+			if c.result == Ambiguous {
+				in := f.kept(StateAmbiguous)
+				if in.Retryable() {
+					t.Fatal("an ambiguous input is retryable")
+				}
+				if _, err := Retry(context.Background(), f.turn(""), in.ID, false); err == nil || !strings.Contains(err.Error(), "may have run") {
+					t.Fatalf("retry of an ambiguous input: %v", err)
+				}
+			}
+			f.clean()
+		})
+	}
+}
+
+// A cancel during the check runs nothing: the runner never gets the go,
+// and the input is kept as not started. A cancel after the go interrupts
+// the runner (SIGINT), which saves the turn.
+func TestCancel(t *testing.T) {
+	t.Run("during the check", func(t *testing.T) {
+		f := newFixture(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() { time.Sleep(300 * time.Millisecond); cancel() }()
+		out, err := Run(ctx, f.turn(f.runner("sleep 5\n")))
+		if err != nil || out.Result != NotStarted || !strings.Contains(out.Reason, "cancelled") {
+			t.Fatalf("%+v %v", out, err)
+		}
+		f.kept(StateNotStarted)
+		f.clean()
+	})
+	t.Run("after the go", func(t *testing.T) {
+		f := newFixture(t)
+		interrupted := `{"event":{"type":"turn_finished","status":{"status":"interrupted"},"final_text":"","messages":[],"prior_message_count":0}}`
+		if err := os.WriteFile(filepath.Join(f.dir, "end"), []byte(interrupted+"\n\"persisted\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		body := helloAndGo + "trap 'cat \"$DIR/end\"; exit 0' INT\ntouch \"$DIR/running\"\nwhile :; do sleep 0.1; done\n"
+		ctx, cancel := context.WithCancel(context.Background())
+		go func() {
+			for !f.exists("running") {
+				time.Sleep(20 * time.Millisecond)
+			}
+			cancel()
+		}()
+		out, err := Run(ctx, f.turn(f.runner(body)))
+		if err != nil || out.Result != Saved || out.Status != "interrupted" {
+			t.Fatalf("%+v %v", out, err)
+		}
+		f.clean()
+	})
+}
+
+// A thread-control call of an ordinary turn is refused on the runner's
+// stdin and runs nothing.
+func TestAThreadControlCallIsRefused(t *testing.T) {
+	f := newFixture(t)
+	body := helloAndGo + `printf '%s\n' '{"tool_call":{"id":7,"tool":"Create_Thread","input":{}}}'
+IFS= read -r reply
+printf '%s' "$reply" > "$DIR/reply"
+printf '%s\n' '` + finishedLine + `' '"persisted"'
+`
+	if out := run1(t, f.turn(f.runner(body))); out.Result != Saved {
+		t.Fatalf("%+v", out)
+	}
+	var reply struct {
+		ID     int `json:"id"`
+		Output struct {
+			OK    bool `json:"ok"`
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		} `json:"output"`
+	}
+	if err := json.Unmarshal([]byte(f.read("reply")), &reply); err != nil || reply.ID != 7 || reply.Output.OK || reply.Output.Error.Code != "orchestrator_unavailable" {
+		t.Fatalf("reply %q (%v)", f.read("reply"), err)
+	}
+}
+
+// A not-started input is sent again with --retry and removed once saved.
+func TestRetryOfANotStartedInput(t *testing.T) {
+	f := newFixture(t)
+	out := run1(t, f.turn(filepath.Join(f.dir, "absent")))
+	in := f.kept(StateNotStarted)
+	good := f.runner(helloAndGo + "printf '%s\\n' '" + finishedLine + "' '\"persisted\"'\n")
+	t2 := f.turn(good)
+	t2.ThreadID, t2.Text = "", ""
+	again, err := Retry(context.Background(), t2, out.Input, false)
+	if err != nil || again.Result != Saved {
+		t.Fatalf("%+v %v", again, err)
+	}
+	if !strings.Contains(f.read("args"), "thread-1") {
+		t.Fatal("the retry ran another thread")
+	}
+	if _, err := LoadInput(f.home, in.ID); err == nil {
+		t.Fatal("the saved input is still kept")
+	}
+}
+
+// Invalid requests take nothing.
+func TestInvalidRequestsKeepNothing(t *testing.T) {
+	f := newFixture(t)
+	for _, mutate := range []func(*Turn){
+		func(t *Turn) { t.ThreadID = "../x" },
+		func(t *Turn) { t.Runner = "zdx" },
+		func(t *Turn) { t.Root = "relative" },
+		func(t *Turn) { t.Client = "bot" },
+		func(t *Turn) { t.Text = "" },
+	} {
+		turn := f.turn(filepath.Join(f.dir, "absent"))
+		mutate(&turn)
+		if _, err := Run(context.Background(), turn); err == nil {
+			t.Fatalf("accepted %+v", turn)
+		}
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+}
+
+func TestGoWriteToAGoneReaderWroteNothing(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+	n, err := w.Write(goLine)
+	if !nothingWritten(n, err) {
+		t.Fatalf("n=%d err=%v (EPIPE %v)", n, err, syscall.EPIPE)
+	}
+}

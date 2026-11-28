@@ -12,6 +12,7 @@
 //	jobs     the jobs program (`zdx jobs`, and the scheduler service)
 //	git      the Git views as JSON (`zdx git`)
 //	acp      the Agent Client Protocol agent for editors (`zdx acp`)
+//	coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
 //	version  print the zdx version this binary was built with
 package main
 
@@ -21,6 +22,7 @@ import (
 	"os"
 
 	acp "github.com/tallesborges/zdx/apps/acp/cli"
+	coordinator "github.com/tallesborges/zdx/apps/coordinator/cli"
 	gateway "github.com/tallesborges/zdx/apps/gateway/cli"
 	monitor "github.com/tallesborges/zdx/apps/monitor/cli"
 	git "github.com/tallesborges/zdx/apps/shared/gitview/cli"
@@ -39,18 +41,20 @@ const usage = `usage: zdx-go <command> ARGS
   jobs     the jobs program (zdx jobs, and the scheduler service)
   git      the Git views as JSON (zdx git)
   acp      the Agent Client Protocol agent for editors (zdx acp)
+  coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
   version  print the zdx version this binary was built with
 
 Run these through zdx; it passes --root, ZDX_HOME, and ZDX_BIN.`
 
 var commands = map[string]func([]string) int{
-	"gateway": gateway.Main,
-	"monitor": monitor.Main,
-	"tui":     tui.Main,
-	"quota":   quota.Main,
-	"jobs":    jobs.Main,
-	"git":     git.Main,
-	"acp":     acp.Main,
+	"gateway":     gateway.Main,
+	"monitor":     monitor.Main,
+	"tui":         tui.Main,
+	"quota":       quota.Main,
+	"jobs":        jobs.Main,
+	"git":         git.Main,
+	"acp":         acp.Main,
+	"coordinator": coordinator.Main,
 }
 
 func main() {

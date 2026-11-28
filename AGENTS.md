@@ -19,6 +19,7 @@ This monorepo now uses scoped `AGENTS.md` files per crate.
 - `apps/monitor/AGENTS.md`: Go monitor `zdx-go monitor`: the read-only dashboard `zdx monitor` runs (reads the engine socket views and read-only CLI JSON)
 - `apps/acp/AGENTS.md`: Go ACP agent `zdx-go acp`: ZDX as an Agent Client Protocol v1 agent for editors such as Zed (`zdx acp`; a client of the engine socket, like the chat TUI)
 - `apps/gateway/AGENTS.md`: Go gateway `zdx-go gateway`: the Telegram bot and Mini App server (talks to Rust only through the engine socket and CLI)
+- `apps/coordinator/AGENTS.md`: Go coordinator pilot `zdx-go coordinator`: one ordinary turn through a pinned Rust runner (child protocol 2), opt-in, not run by `zdx`
 - `apps/shared/AGENTS.md`: shared Go packages the gateway, the monitor, the chat TUI, and the ACP agent import (socket transport, wire types, chat client, transcript layout, quota, jobs, Git views, version), and the `zdx-go` commands `quota`, `jobs`, and `git` that `zdx quota`, `zdx jobs` (all but `history`), and `zdx git` exec
 
 ### Scope and precedence
@@ -40,6 +41,7 @@ This monorepo now uses scoped `AGENTS.md` files per crate.
 - `apps/monitor/`, `apps/tui/`: Go monitor and chat TUI (see their `AGENTS.md`)
 - `apps/acp/`: Go ACP agent for editors (`zdx acp`, see `apps/acp/AGENTS.md`)
 - `apps/shared/`: shared Go packages and the `quota`, `jobs`, and `git` commands (see `apps/shared/AGENTS.md`)
+- `apps/coordinator/`: Go coordinator pilot (`zdx-go coordinator`, see `apps/coordinator/AGENTS.md`)
 - `.github/workflows/`: CI/release workflows
 - `.cargo/config.toml`: cargo aliases, lld linker, and incremental builds for workspace crates (overrides a global `incremental = false`; works with a global sccache wrapper, which still caches dependencies)
 - `justfile`: common development tasks
