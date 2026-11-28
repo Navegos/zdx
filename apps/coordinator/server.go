@@ -574,6 +574,21 @@ type submitRequest struct {
 	Selection json.RawMessage   `json:"selections"`
 }
 
+// badImage says why an inline image is not one the runner takes (Rust
+// InputImage: a mime_type and base64 data, both strings), or "".
+func badImage(images []json.RawMessage) string {
+	for i, raw := range images {
+		var img struct {
+			MimeType *string `json:"mime_type"`
+			Data     *string `json:"data"`
+		}
+		if json.Unmarshal(raw, &img) != nil || img.MimeType == nil || img.Data == nil || *img.MimeType == "" || *img.Data == "" {
+			return fmt.Sprintf("image %d needs a mime_type and data", i+1)
+		}
+	}
+	return ""
+}
+
 // refusal says why a submit is outside this slice, or "".
 func (r submitRequest) refusal() string {
 	switch {
@@ -593,6 +608,11 @@ func (r submitRequest) refusal() string {
 		return "`rerun` runs the persisted history; send no text or images"
 	case len(r.Images) > 0 && !r.Ordinary:
 		return "images are not served for a persistent-profile turn here"
+	case len(r.Images) > 0 && !r.Rerun && strings.TrimSpace(r.Text) == "":
+		// The kept input is found again by its text (reconcile-turn).
+		return "a message with images but no text is not served here; add text"
+	case badImage(r.Images) != "":
+		return badImage(r.Images)
 	case len(r.Selection) > 0 && string(r.Selection) != "null" && string(r.Selection) != "[]":
 		return "code selections are not served here"
 	case r.Model != nil:

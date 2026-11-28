@@ -160,10 +160,19 @@ func TestRealRustVoiceNoteEndToEnd(t *testing.T) {
 	failSTT = false
 	mu.Unlock()
 	voice(44, "v3", "MODEL-FAILS")
+	// The error replaces the turn's status line, which was sent in the
+	// topic: count it, and check where its status line went.
 	failed := func() int {
 		n := 0
+		inTopic := map[float64]bool{}
 		for _, c := range r.tg.calls {
+			if c.method == "sendMessage" && c.body["chat_id"] == float64(-100) && c.body["message_thread_id"] == float64(voiceTopic) {
+				inTopic[float64(c.id)] = true
+			}
 			if s, _ := c.body["text"].(string); strings.HasPrefix(s, "❌ Request failed.") && strings.Contains(s, "synthetic model refusal") {
+				if c.method == "editMessageText" && !inTopic[toFloat(c.body["message_id"])] {
+					t.Errorf("the error edits a message outside topic %d: %v", voiceTopic, c.body)
+				}
 				n++
 			}
 		}
@@ -197,7 +206,19 @@ func TestRealRustVoiceNoteEndToEnd(t *testing.T) {
 	}
 	r.requireSentIn("TEXT-ANSWER", -100, voiceTopic)
 	r.requireRunner(voiceThread, 4)
-	if r.coordinator != "" && strings.Count(r.log(), " of thread "+realThread+" ") != 0 {
-		t.Fatalf("nothing ran in another topic:\n%s", r.log())
+	if r.coordinator != "" {
+		if all := strings.Count(r.log(), " runs in a Rust runner "); all != 4 {
+			t.Fatalf("the four turns are the coordinator's only turns: %d\n%s", all, r.log())
+		}
 	}
+	for _, c := range r.tg.of("sendMessage") {
+		if c.body["message_thread_id"] != float64(voiceTopic) {
+			t.Fatalf("a message went outside topic %d: %v", voiceTopic, c.body)
+		}
+	}
+}
+
+func toFloat(v any) float64 {
+	f, _ := v.(float64)
+	return f
 }
