@@ -35,7 +35,7 @@ use crate::config::{Config, TextVerbosity, paths};
 use crate::core::agent::{
     self, AgentEventRx, AgentEventTx, AgentOptions, ToolConfig, ToolSelection, create_event_channel,
 };
-use crate::core::events::{AgentEvent, ErrorKind, TurnStatus};
+use crate::core::events::{AgentEvent, ErrorKind, ToolOutput, TurnStatus};
 use crate::core::steer::{SOURCE_USER, SOURCE_WORKER_UPDATE, SteerInbox, SteerItem, SteerSource};
 use crate::core::thread_lease::ThreadRunLease;
 use crate::core::thread_persistence::{self, Thread};
@@ -385,12 +385,14 @@ impl Engine {
         let update_delivery = workers.update_delivery;
         let (workers, worker_events) = WorkerManager::from_config(workers)?;
         super::child_turn::remove_stale_files();
+        let manager = Arc::clone(&workers);
         let runner: TurnRunner = Arc::new(move |request| {
+            let manager = Arc::clone(&manager);
             Box::pin(async move {
                 if chat_turns == crate::config::ChatTurnRunner::Child
                     && super::child_turn::eligible(&request)
                 {
-                    super::child_turn::run_in_child(request).await;
+                    super::child_turn::run_in_child(request, manager).await;
                 } else if request.ordinary {
                     run_ordinary_turn(request).await;
                 } else {
@@ -2017,11 +2019,46 @@ pub(super) fn failed(message: String) -> AgentEvent {
 /// The production turn runner: prepares the thread's profile, records the
 /// input, runs the agent, and resolves once the turn is persisted.
 async fn run_profile_turn(request: TurnRequest) {
-    let TurnRequest {
+    run_profile(ProfileTurn {
+        thread_id: request.thread_id,
+        config_root: request.config_root,
+        route: request.route,
+        text: request.text,
+        images: request.images,
+        events: request.events,
+        cancel: request.cancel,
+        registry: request.registry,
+        workers: request.workers,
+        steer: SteerSource::Inbox(request.steer),
+        run_lease: request.run_lease,
+    })
+    .await;
+}
+
+/// One persistent-profile turn, in whichever process runs it: the service
+/// itself, or a child `zdx engine chat-turn` ([`super::child_turn`]), whose
+/// `registry` passes thread-control calls to the service.
+pub struct ProfileTurn {
+    pub thread_id: String,
+    pub config_root: PathBuf,
+    pub route: Option<Route>,
+    pub text: String,
+    pub images: Vec<InputImage>,
+    pub events: AgentEventTx,
+    pub cancel: CancellationToken,
+    /// Builtins with the thread-control tools of the process that runs it.
+    pub registry: ToolRegistry,
+    /// The thread's workers as the service held them when the turn started.
+    pub workers: Vec<WorkerSnapshot>,
+    pub steer: SteerSource,
+    pub run_lease: Option<Arc<ThreadRunLease>>,
+}
+
+/// Prepares, runs, and persists one persistent-profile turn; resolves once
+/// it is on disk.
+pub async fn run_profile(turn: ProfileTurn) {
+    let ProfileTurn {
         thread_id,
-        ordinary: _,
-        client: _,
-        rerun: _,
         config_root,
         route,
         text,
@@ -2032,7 +2069,7 @@ async fn run_profile_turn(request: TurnRequest) {
         workers,
         steer,
         run_lease,
-    } = request;
+    } = turn;
     let prepared = match prepare_profile_turn(
         &thread_id,
         &config_root,
@@ -2085,7 +2122,7 @@ async fn run_profile_turn(request: TurnRequest) {
         activity_parent_thread_id: None,
         activity_subagent_name: None,
         tool_timeout: None,
-        steer: Some(SteerSource::Inbox(steer)),
+        steer: Some(steer),
         run_lease: Some(run_lease),
     };
     run_and_persist(
@@ -2247,11 +2284,15 @@ fn ordinary_layer(routed: bool, client: OrdinaryClient) -> OrdinaryLayer {
 /// message already saved) and `err` as the turn's failure, as a turn in the
 /// service saves a turn that could not start. A rerun then answers this
 /// message.
+/// `profile_workers` is `Some` for a persistent-profile turn: the workers
+/// its message is recorded with.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn save_unfinished_turn(
     thread_id: &str,
     config_root: &Path,
     client: OrdinaryClient,
-    routed: bool,
+    route: Option<Route>,
+    profile_workers: Option<&[WorkerSnapshot]>,
     input: Option<(String, &[InputImage])>,
     run_lease: Arc<ThreadRunLease>,
     err: &anyhow::Error,
@@ -2265,7 +2306,27 @@ pub(super) fn save_unfinished_turn(
         }
         return;
     }
-    let layer = ordinary_layer(routed, client);
+    if let Some(workers) = profile_workers {
+        let Some((text, images)) = input else {
+            return;
+        };
+        match prepare_profile_turn(
+            thread_id,
+            config_root,
+            route,
+            text,
+            images,
+            workers,
+            Some(run_lease),
+        ) {
+            Ok(mut prepared) => record_failure(&mut prepared.thread, err),
+            Err(prep_err) => {
+                tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
+            }
+        }
+        return;
+    }
+    let layer = ordinary_layer(route.is_some(), client);
     match prepare_ordinary_turn(thread_id, config_root, layer, input, Some(run_lease)) {
         Ok(mut prepared) => record_failure(&mut prepared.thread, err),
         // Preparing saved the message and its own failure when it could.
@@ -2392,6 +2453,83 @@ struct ReadyTurn {
     messages: Vec<crate::providers::ChatMessage>,
 }
 
+/// A persistent-profile turn's config and profile, as the turn loads them.
+fn profile_turn_config(
+    thread_id: &str,
+    config_root: &Path,
+    run_root: &Path,
+) -> Result<(Config, subagents::SubagentDefinition)> {
+    let profile = thread_persistence::read_persistent_profile(thread_id)?
+        .context("thread has no persistent profile")?;
+    let definition = subagents::load_persistent_profile(run_root, &profile)?;
+    // Modes mean what the thread's own run root defines, whichever root
+    // submitted this turn.
+    let mut config = load_config(config_root)?;
+    config.use_modes_of(config_root, run_root)?;
+    let config = turn_config(
+        config,
+        &definition,
+        thread_persistence::read_thread_model_override(thread_id)?.as_deref(),
+        thread_persistence::read_thread_thinking_override(thread_id)?,
+    )?;
+    Ok((config, definition))
+}
+
+/// What a persistent-profile turn the service runs in a child may do with
+/// the service's workers: the thread-control tools of its profile, as its
+/// thread, with the turn's config. Everything comes from the service's own
+/// view of the thread, never from the child.
+pub(super) struct ThreadControlScope {
+    pub thread_id: String,
+    pub allowed: Vec<String>,
+    pub ctx: crate::tools::ToolContext,
+}
+
+impl ThreadControlScope {
+    pub(super) fn load(thread_id: &str, config_root: &Path) -> Result<Self> {
+        let run_root = thread_persistence::read_thread_root_path(thread_id)?
+            .map_or_else(|| config_root.to_path_buf(), PathBuf::from);
+        let (config, definition) = profile_turn_config(thread_id, config_root, &run_root)?;
+        let ctx = crate::tools::ToolContext::new(run_root.canonicalize().unwrap_or(run_root), None)
+            .with_current_thread_id(Some(thread_id))
+            .with_config(&config);
+        Ok(Self {
+            thread_id: thread_id.to_string(),
+            allowed: definition.tools.unwrap_or_default(),
+            ctx,
+        })
+    }
+
+    /// Runs `tool` for this scope's thread with `manager`, or refuses it when
+    /// it is not a thread-control tool of the profile.
+    pub(super) async fn call(
+        &self,
+        manager: &Arc<WorkerManager>,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> ToolOutput {
+        let allowed = self
+            .allowed
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(tool));
+        let control = crate::tools::orchestrator::OrchestratorTool::bound_named(manager, tool);
+        match control {
+            Some(control) if allowed => {
+                use crate::tools::Tool as _;
+                control.execute(input, &self.ctx).await
+            }
+            _ => ToolOutput::failure(
+                "tool_not_allowed",
+                format!(
+                    "`{tool}` is not a thread-control tool of thread '{}'",
+                    self.thread_id
+                ),
+                None,
+            ),
+        }
+    }
+}
+
 fn prepare_profile_turn(
     thread_id: &str,
     config_root: &Path,
@@ -2411,19 +2549,7 @@ fn prepare_profile_turn(
         .unwrap_or_else(|| config_root.to_path_buf());
 
     let prepared = (|| {
-        let profile = thread_persistence::read_persistent_profile(thread_id)?
-            .context("thread has no persistent profile")?;
-        let definition = subagents::load_persistent_profile(&run_root, &profile)?;
-        // Modes mean what the thread's own run root defines, whichever root
-        // submitted this turn.
-        let mut config = load_config(config_root)?;
-        config.use_modes_of(config_root, &run_root)?;
-        let config = turn_config(
-            config,
-            &definition,
-            thread_persistence::read_thread_model_override(thread_id)?.as_deref(),
-            thread_persistence::read_thread_thinking_override(thread_id)?,
-        )?;
+        let (config, definition) = profile_turn_config(thread_id, config_root, &run_root)?;
         // Tools get the run's ZDX_* values from their context; never the
         // process environment, which concurrent turns share.
         let _ = crate::skills::ensure_bundled_skills_materialized();
@@ -2618,6 +2744,44 @@ mod tests {
             }
             other => panic!("expected one notice after the message: {other:?}"),
         }
+    }
+
+    /// A child turn's thread-control call runs as the scope's thread with
+    /// the service's manager, and only for the scope's profile tools: a
+    /// tool the profile lacks, or one that is not a thread control, is
+    /// refused and touches no worker.
+    #[tokio::test]
+    async fn thread_control_calls_run_as_the_scope_thread_and_only_its_tools() {
+        let _home = crate::test_support::temp_zdx_home();
+        let root = tempfile::tempdir().unwrap();
+        let (workers, _events) = instant_workers();
+        let scope = ThreadControlScope {
+            thread_id: "owner-1".to_string(),
+            allowed: vec!["create_thread".to_string(), "get_thread_status".to_string()],
+            ctx: crate::tools::ToolContext::new(root.path().to_path_buf(), None)
+                .with_current_thread_id(Some("owner-1")),
+        };
+        let create = serde_json::json!({"prompt": "do it", "root": root.path()});
+        for tool in ["Bash", "Cancel_Thread", "Invoke_Subagent"] {
+            let out = scope.call(&workers, tool, &create).await;
+            assert!(
+                serde_json::to_string(&out)
+                    .unwrap()
+                    .contains("tool_not_allowed"),
+                "{tool}: {out:?}"
+            );
+        }
+        assert!(workers.list_for_owner("owner-1").is_empty());
+
+        let out = scope.call(&workers, "create_THREAD", &create).await;
+        assert!(out.is_ok(), "{out:?}");
+        let owned = workers.list_for_owner("owner-1");
+        assert_eq!(owned.len(), 1, "created for the scope's thread");
+        let status = scope
+            .call(&workers, "Get_Thread_Status", &serde_json::json!({}))
+            .await;
+        assert!(status.is_ok(), "{status:?}");
+        assert!(workers.list_for_owner("other").is_empty());
     }
 
     /// Worker runner that finishes at once with `done:<prompt>`.

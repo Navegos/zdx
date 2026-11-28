@@ -9,6 +9,8 @@
 //! [`WorkerManager`](crate::core::workers::WorkerManager) — the orchestrator
 //! service (`crate::orchestration`) — replace them with bound instances via
 //! [`ToolRegistry::register_boxed`](super::ToolRegistry::register_boxed).
+//! A turn the service runs in a child process gets [`OrchestratorTool::remote`]
+//! instances instead, which pass each call to the service's manager.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -44,10 +46,25 @@ const ALL_OPS: [Op; 6] = [
     Op::Cancel,
 ];
 
+/// Runs thread-control calls in another process: the engine service, for a
+/// turn it runs in a child process. The service decides which thread the
+/// call acts for; `tool` and `input` are all the child sends.
+pub trait RemoteThreadControls: Send + Sync {
+    fn call(&self, tool: String, input: Value) -> ToolFuture;
+}
+
+/// Where a thread-control tool runs.
+#[derive(Clone)]
+enum Backend {
+    Unbound,
+    Local(Arc<WorkerManager>),
+    Remote(Arc<dyn RemoteThreadControls>),
+}
+
 /// One orchestrator thread-control tool, optionally bound to a live manager.
 pub struct OrchestratorTool {
     op: Op,
-    manager: Option<Arc<WorkerManager>>,
+    backend: Backend,
 }
 
 impl OrchestratorTool {
@@ -57,7 +74,10 @@ impl OrchestratorTool {
     pub fn stubs() -> Vec<Self> {
         ALL_OPS
             .into_iter()
-            .map(|op| Self { op, manager: None })
+            .map(|op| Self {
+                op,
+                backend: Backend::Unbound,
+            })
             .collect()
     }
 
@@ -68,9 +88,34 @@ impl OrchestratorTool {
             .into_iter()
             .map(|op| Self {
                 op,
-                manager: Some(Arc::clone(manager)),
+                backend: Backend::Local(Arc::clone(manager)),
             })
             .collect()
+    }
+
+    /// Instances that pass every call to `controls`.
+    #[must_use]
+    pub fn remote(controls: &Arc<dyn RemoteThreadControls>) -> Vec<Self> {
+        ALL_OPS
+            .into_iter()
+            .map(|op| Self {
+                op,
+                backend: Backend::Remote(Arc::clone(controls)),
+            })
+            .collect()
+    }
+
+    /// The instance named `name` (case-insensitive), bound to `manager`;
+    /// `None` when `name` is not a thread-control tool.
+    #[must_use]
+    pub fn bound_named(manager: &Arc<WorkerManager>, name: &str) -> Option<Self> {
+        ALL_OPS
+            .into_iter()
+            .find(|op| definition_for(*op).name.eq_ignore_ascii_case(name))
+            .map(|op| Self {
+                op,
+                backend: Backend::Local(Arc::clone(manager)),
+            })
     }
 }
 
@@ -81,10 +126,17 @@ impl Tool for OrchestratorTool {
 
     fn execute(&self, input: &Value, ctx: &ToolContext) -> ToolFuture {
         let op = self.op;
-        let manager = self.manager.clone();
+        let backend = self.backend.clone();
         let input = input.clone();
         let ctx = ctx.clone();
         Box::pin(async move {
+            let manager = match backend {
+                Backend::Local(manager) => Some(manager),
+                Backend::Remote(controls) => {
+                    return controls.call(definition_for(op).name, input).await;
+                }
+                Backend::Unbound => None,
+            };
             let Some(manager) = manager else {
                 return ToolOutput::failure(
                     "orchestrator_unavailable",
@@ -909,7 +961,7 @@ mod tests {
             .unwrap();
         let tool = OrchestratorTool {
             op: Op::Status,
-            manager: Some(Arc::clone(&manager)),
+            backend: Backend::Local(Arc::clone(&manager)),
         };
         let ctx =
             ToolContext::new(home.path().to_path_buf(), None).with_current_thread_id(Some("owner"));
@@ -1200,7 +1252,7 @@ mod tests {
         let _home = crate::test_support::temp_zdx_home();
         let stub = OrchestratorTool {
             op: Op::Status,
-            manager: None,
+            backend: Backend::Unbound,
         };
         let ctx = ToolContext::new(std::path::PathBuf::from("."), None)
             .with_current_thread_id(Some("owner"));
@@ -1218,7 +1270,7 @@ mod tests {
         }));
         let tool = OrchestratorTool {
             op: Op::Status,
-            manager: Some(manager),
+            backend: Backend::Local(manager),
         };
         let ctx = ToolContext::new(std::path::PathBuf::from("."), None);
         let output = tool.execute(&json!({}), &ctx).await;

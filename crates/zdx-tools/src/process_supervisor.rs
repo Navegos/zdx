@@ -87,6 +87,7 @@ pub struct SupervisedCommand {
     cwd: PathBuf,
     env_overrides: Vec<(OsString, OsString)>,
     stdin_null: bool,
+    stdin_fd: Option<RawFd>,
     passed_fd: Option<RawFd>,
 }
 
@@ -98,6 +99,7 @@ impl SupervisedCommand {
             cwd: PathBuf::from("."),
             env_overrides: Vec::new(),
             stdin_null: false,
+            stdin_fd: None,
             passed_fd: None,
         }
     }
@@ -125,6 +127,15 @@ impl SupervisedCommand {
 
     pub fn stdin_null(&mut self) -> &mut Self {
         self.stdin_null = true;
+        self
+    }
+
+    /// Gives the target a duplicate of `fd` as its stdin. The supervisor keeps
+    /// no copy, so the target sees end of file once the caller closes `fd`
+    /// (and every other copy). `fd` must stay open until [`Self::spawn`]
+    /// returns.
+    pub fn stdin_from(&mut self, fd: RawFd) -> &mut Self {
+        self.stdin_fd = Some(fd);
         self
     }
 
@@ -425,7 +436,9 @@ async fn spawn(
     let (exec_error_owner, exec_error_target) = StdUnixStream::pair()?;
     let (gate_supervisor, gate_target) = StdUnixStream::pair()?;
 
-    let stdin_file = if command.stdin_null {
+    let stdin_file = if let Some(fd) = command.stdin_fd {
+        File::from(duplicate_high(fd)?)
+    } else if command.stdin_null {
         File::open("/dev/null")?
     } else {
         duplicate_stdin_or_null()?
@@ -1225,6 +1238,37 @@ mod tests {
         );
         child.cancel();
         let _ = child.wait().await;
+    }
+
+    /// The target reads the caller's descriptor as stdin, and sees end of
+    /// file once the caller closes it: the supervisor keeps no copy.
+    #[tokio::test]
+    async fn stdin_from_is_the_targets_stdin_until_the_caller_closes_it() {
+        use std::io::Write as _;
+        let (read, mut write) = std::io::pipe().unwrap();
+        let (mut out, out_write) = std::io::pipe().unwrap();
+        let mut command = SupervisedCommand::new("/bin/sh");
+        command.args(["-c", "cat >&3"]);
+        command.stdin_from(read.as_raw_fd());
+        command.pass_fd3(out_write.as_raw_fd());
+        let mut child = command.spawn(Duration::from_secs(1)).await.unwrap();
+        drop(read);
+        drop(out_write);
+        write.write_all(b"line\n").unwrap();
+        drop(write);
+        let text = tokio::task::spawn_blocking(move || {
+            let mut text = String::new();
+            out.read_to_string(&mut text).map(|_| text)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(text, "line\n");
+        let outcome = tokio::time::timeout(Duration::from_secs(3), child.wait())
+            .await
+            .expect("the target saw end of file")
+            .unwrap();
+        assert!(outcome.status.success());
     }
 
     #[tokio::test]

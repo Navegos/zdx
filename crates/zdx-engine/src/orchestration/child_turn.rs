@@ -23,10 +23,17 @@
 //!   service.
 //! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
 //!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
+//! - **Thread controls.** A persistent-profile turn's worker tools run in
+//!   the service: the child writes [`ChildLine::ToolCall`], and the service
+//!   answers on the child's stdin ([`ToolReply`]) after it runs the call with
+//!   its own worker manager, as the turn's thread, with the profile's tools
+//!   only ([`super::runtime::ThreadControlScope`]). The channel is the
+//!   child's own pipes, so no other client can use it. The service refuses
+//!   calls once the turn is cancelled or finished, and closes the channel
+//!   when the turn ends.
 //!
-//! Only ordinary-thread turns of the chat TUI, editors (ACP), and the bot's
-//! Telegram topics run here ([`eligible`]); persistent-profile turns stay in
-//! the service.
+//! Ordinary-thread turns of the chat TUI, editors (ACP), and the bot's
+//! Telegram topics, and persistent-profile turns, run here ([`eligible`]).
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -38,14 +45,18 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::protocol::Route;
-use super::runtime::{OrdinaryClient, OrdinaryTurn, TurnRequest, failed, run_ordinary};
+use super::runtime::{
+    OrdinaryClient, OrdinaryTurn, ProfileTurn, TurnRequest, failed, run_ordinary, run_profile,
+};
 use super::updates::InputImage;
 use crate::config::paths;
 use crate::core::agent::{AgentEventTx, create_event_channel};
-use crate::core::events::AgentEvent;
+use crate::core::events::{AgentEvent, ToolOutput};
 use crate::core::steer::{SteerFile, SteerInbox, SteerItem, SteerSource};
 use crate::core::thread_lease::ThreadRunLease;
 use crate::core::thread_persistence::ThreadEvent;
+use crate::core::workers::{WorkerManager, WorkerSnapshot};
+use crate::tools::orchestrator::{OrchestratorTool, RemoteThreadControls};
 
 /// How long a cancelled child gets to save its interrupted turn.
 const CANCEL_GRACE: Duration = Duration::from_secs(15);
@@ -63,6 +74,21 @@ pub enum ChildLine {
     Event(Box<AgentEvent>),
     /// The turn is on disk and every event and steer report was written.
     Persisted,
+    /// A thread-control tool call of a persistent-profile turn, for the
+    /// service to run; answered by a [`ToolReply`] with the same `id`.
+    ToolCall {
+        id: u64,
+        tool: String,
+        input: serde_json::Value,
+    },
+}
+
+/// The service's answer to a [`ChildLine::ToolCall`], one line on the
+/// child's stdin.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ToolReply {
+    pub id: u64,
+    pub output: ToolOutput,
 }
 
 /// What a child turn reads from its input file. `config_root` is the
@@ -81,35 +107,42 @@ struct ChildInput {
     rerun: bool,
     config_root: PathBuf,
     client: OrdinaryClient,
+    /// A persistent-profile turn, with the thread's workers as the service
+    /// held them when the turn started.
+    #[serde(default)]
+    profile: Option<Vec<WorkerSnapshot>>,
 }
 
 /// Whether `request` runs in a child: a turn on an ordinary thread of the
-/// chat TUI or an editor (ACP), or a Telegram-routed one of the bot. The
-/// service keeps a routed turn's delivery hold; only the turn moves.
+/// chat TUI or an editor (ACP), or a Telegram-routed one of the bot, or a
+/// persistent-profile turn. The service keeps a routed turn's delivery hold
+/// and the workers; only the turn moves.
 #[must_use]
 pub fn eligible(request: &TurnRequest) -> bool {
     cfg!(unix)
-        && request.ordinary
-        && match request.route {
-            Some(_) => request.client == OrdinaryClient::Service,
-            None => matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp),
-        }
+        && (!request.ordinary
+            || match request.route {
+                Some(_) => request.client == OrdinaryClient::Service,
+                None => matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp),
+            })
 }
 
 /// The service side: runs `request` as a child turn and resolves once the
 /// turn is saved (or the child is gone). The child keeps running afterwards
-/// while it waits for its background commands.
-pub async fn run_in_child(request: TurnRequest) {
+/// while it waits for its background commands. `workers` runs the
+/// thread-control calls of a persistent-profile turn.
+pub async fn run_in_child(request: TurnRequest, workers: Arc<WorkerManager>) {
     #[cfg(unix)]
     {
         let events = request.events.clone();
-        if let Err(err) = run_in_child_unix(request).await {
+        if let Err(err) = run_in_child_unix(request, workers).await {
             tracing::error!(err = %format!("{err:#}"), "Chat turn in a child process failed");
             let _ = events.send(Arc::new(failed(format!("{err:#}"))));
         }
     }
     #[cfg(not(unix))]
     {
+        let _ = workers;
         let _ = request
             .events
             .send(Arc::new(failed("child chat turns need Unix".to_string())));
@@ -118,12 +151,14 @@ pub async fn run_in_child(request: TurnRequest) {
 
 #[cfg(unix)]
 #[allow(clippy::too_many_lines)] // one turn's spawn, relay, cancel, and cleanup
-async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
+async fn run_in_child_unix(request: TurnRequest, workers: Arc<WorkerManager>) -> Result<()> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use zdx_tools::process_supervisor::SupervisedCommand;
 
     let TurnRequest {
         thread_id,
+        ordinary,
+        workers: worker_snapshots,
         client,
         rerun,
         config_root,
@@ -152,6 +187,37 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         rerun,
         config_root: config_root.clone(),
         client,
+        profile: (!ordinary).then_some(worker_snapshots),
+    };
+    // A profile turn's thread controls: the scope is the service's own view
+    // of the thread. When it cannot be loaded, every call is refused; the
+    // child's own preparation then fails the turn as the service would.
+    let controls = if ordinary {
+        None
+    } else {
+        Some(
+            match super::runtime::ThreadControlScope::load(&thread_id, &config_root) {
+                Ok(scope) => Some(Arc::new(scope)),
+                Err(err) => {
+                    tracing::warn!(thread = %thread_id, err = %format!("{err:#}"), "Thread controls of the child turn are unavailable");
+                    None
+                }
+            },
+        )
+    };
+    let (reply_tx, reply_task) = match &controls {
+        Some(_) => {
+            use std::os::unix::net::UnixStream;
+            let (ours, theirs) = UnixStream::pair()?;
+            ours.set_nonblocking(true)?;
+            let ours = tokio::net::UnixStream::from_std(ours)?;
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<ToolReply>();
+            (
+                Some(tx),
+                Some((theirs, tokio::spawn(write_replies(ours, rx)))),
+            )
+        }
+        None => (None, None),
     };
     write_private(&files.input, &serde_json::to_vec(&input)?)
         .with_context(|| format!("write {}", files.input.display()))?;
@@ -175,12 +241,25 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
             "3".as_ref(),
         ])
         .current_dir(&config_root)
-        .stdin_null()
         .pass_fd3(lease.as_raw_fd());
+    match &reply_task {
+        Some((theirs, _)) => {
+            use std::os::fd::AsRawFd as _;
+            command.stdin_from(theirs.as_raw_fd());
+        }
+        None => {
+            command.stdin_null();
+        }
+    }
     let mut child = command
         .spawn(SHUTDOWN_GRACE)
         .await
         .context("start the chat turn process")?;
+    // Only the child keeps its end of the thread-control channel.
+    let reply_task = reply_task.map(|(theirs, task)| {
+        drop(theirs);
+        task
+    });
     let pid = child.identity.pid;
     tracing::info!(thread = %thread_id, pid, "Chat turn runs in a child process");
     let stdout = child.stdout.take().context("chat turn stdout")?;
@@ -223,6 +302,31 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
                         persisted = true;
                         break;
                     }
+                    Ok(ChildLine::ToolCall { id, tool, input }) => {
+                        let Some(tx) = reply_tx.clone() else {
+                            tracing::warn!(thread = %thread_id, "Skipped a thread-control call of a turn without thread controls");
+                            continue;
+                        };
+                        let scope = controls.clone().flatten();
+                        let ended = finished || interrupted_at.is_some();
+                        let manager = Arc::clone(&workers);
+                        tokio::spawn(async move {
+                            let output = match scope {
+                                _ if ended => ToolOutput::failure(
+                                    "turn_ended",
+                                    "This turn has ended; its thread controls are closed",
+                                    None,
+                                ),
+                                Some(scope) => scope.call(&manager, &tool, &input).await,
+                                None => ToolOutput::failure(
+                                    "orchestrator_unavailable",
+                                    "The engine service could not load this thread's controls",
+                                    None,
+                                ),
+                            };
+                            let _ = tx.send(ToolReply { id, output });
+                        });
+                    }
                     Err(err) => {
                         tracing::warn!(thread = %thread_id, %err, "Skipped an unknown chat turn line");
                     }
@@ -243,6 +347,9 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         }
     }
     bridge.finish(&injected);
+    // Closes the thread-control channel once calls already running answer.
+    drop(reply_tx);
+    drop(reply_task);
 
     if persisted {
         // The child keeps running while it drains its background commands;
@@ -291,13 +398,34 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
             &thread_id,
             &config_root,
             client,
-            input.route.is_some(),
+            input.route,
+            input.profile.as_deref(),
             unsaved,
             lease,
             &err,
         );
     }
     Err(err)
+}
+
+/// Writes the service's thread-control replies to the child's stdin, one
+/// line each, until every sender is gone; then closes it.
+#[cfg(unix)]
+async fn write_replies(
+    mut stream: tokio::net::UnixStream,
+    mut replies: tokio::sync::mpsc::UnboundedReceiver<ToolReply>,
+) {
+    use tokio::io::AsyncWriteExt as _;
+    while let Some(reply) = replies.recv().await {
+        let Ok(mut line) = serde_json::to_vec(&reply) else {
+            continue;
+        };
+        line.push(b'\n');
+        if stream.write_all(&line).await.is_err() {
+            break;
+        }
+    }
+    let _ = stream.shutdown().await;
 }
 
 fn thread_file(thread_id: &str) -> PathBuf {
@@ -531,6 +659,29 @@ async fn run_child(
     cancel: CancellationToken,
     lease: Arc<ThreadRunLease>,
 ) {
+    let steer = SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone())));
+    if let Some(workers) = input.profile {
+        let controls: Arc<dyn RemoteThreadControls> = ServiceControls::start();
+        let mut registry = crate::tools::ToolRegistry::builtins();
+        for tool in OrchestratorTool::remote(&controls) {
+            registry.register_boxed(Arc::new(tool));
+        }
+        run_profile(ProfileTurn {
+            thread_id: args.thread_id.clone(),
+            config_root: input.config_root,
+            route: input.route,
+            text: input.text,
+            images: input.images,
+            events,
+            cancel,
+            registry,
+            workers,
+            steer,
+            run_lease: Some(lease),
+        })
+        .await;
+        return;
+    }
     run_ordinary(OrdinaryTurn {
         thread_id: args.thread_id.clone(),
         client: input.client,
@@ -541,10 +692,93 @@ async fn run_child(
         images: input.images,
         events,
         cancel,
-        steer: SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone()))),
+        steer,
         run_lease: Some(lease),
     })
     .await;
+}
+
+/// The child side of the thread-control channel: calls go out as
+/// [`ChildLine::ToolCall`] on stdout, replies come back on stdin. Once stdin
+/// ends (the service closed the channel), every call fails.
+#[cfg(unix)]
+struct ServiceControls {
+    next_id: std::sync::atomic::AtomicU64,
+    waiting: std::sync::Mutex<
+        Option<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<ToolOutput>>>,
+    >,
+}
+
+#[cfg(unix)]
+impl ServiceControls {
+    fn start() -> Arc<Self> {
+        let controls = Arc::new(Self {
+            next_id: std::sync::atomic::AtomicU64::new(1),
+            waiting: std::sync::Mutex::new(Some(std::collections::HashMap::new())),
+        });
+        let reader = Arc::clone(&controls);
+        // A plain thread: the read blocks until the service closes the
+        // channel, and must not hold up the runtime's shutdown.
+        std::thread::spawn(move || {
+            use std::io::BufRead as _;
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                let Ok(reply) = serde_json::from_str::<ToolReply>(&line) else {
+                    continue;
+                };
+                let sender = reader
+                    .lock()
+                    .as_mut()
+                    .and_then(|waiting| waiting.remove(&reply.id));
+                if let Some(sender) = sender {
+                    let _ = sender.send(reply.output);
+                }
+            }
+            // Dropping the senders fails the calls still waiting.
+            reader.lock().take();
+        });
+        controls
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        Option<std::collections::HashMap<u64, tokio::sync::oneshot::Sender<ToolOutput>>>,
+    > {
+        self.waiting
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(unix)]
+impl RemoteThreadControls for ServiceControls {
+    fn call(&self, tool: String, input: serde_json::Value) -> crate::tools::ToolFuture {
+        let closed = || {
+            ToolOutput::failure(
+                "turn_ended",
+                "The engine service closed this turn's thread controls",
+                None,
+            )
+        };
+        let id = self
+            .next_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let registered = self
+            .lock()
+            .as_mut()
+            .map(|waiting| waiting.insert(id, tx))
+            .is_some();
+        let written = registered && write_line(&ChildLine::ToolCall { id, tool, input }).is_ok();
+        Box::pin(async move {
+            if !written {
+                return closed();
+            }
+            rx.await.unwrap_or_else(|_| closed())
+        })
+    }
 }
 
 /// The line the child writes for `event`. The service ignores checkpoints

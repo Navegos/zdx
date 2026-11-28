@@ -1709,3 +1709,694 @@ async fn test_child_telegram_turn_matches_the_in_process_turn() {
     assert_eq!(child.log().matches(CHILD_LOG).count(), 1, "{}", child.log());
     child.process.kill().await.ok();
 }
+
+/// A submit to the orchestrator (persistent-profile) thread `thread`.
+fn orchestrator_submit(
+    service: &Service,
+    thread: &str,
+    text: &str,
+    follow: &str,
+    route: Option<Value>,
+) -> Value {
+    let mut submit = json!({
+        "op": "submit",
+        "root": service.root.path(),
+        "thread_id": thread,
+        "model": MOCK_MODEL,
+        "text": text,
+        "follow": follow,
+    });
+    if let Some(route) = route {
+        submit["route"] = route;
+    }
+    submit
+}
+
+fn is_orchestrator_request(body: &str) -> bool {
+    body.contains("ZDX Orchestrator")
+}
+
+/// How many of `thread`'s turns ran in a child process.
+fn child_turn_logs(service: &Service, thread: &str) -> usize {
+    service
+        .log()
+        .lines()
+        .filter(|line| line.contains(CHILD_LOG) && line.contains(thread))
+        .count()
+}
+
+/// `value` without what differs between two runs: timings, live tool
+/// activity, and each `(from, to)` text, such as a worker's id.
+fn stable(value: &Value, names: &[(&str, &str)]) -> Value {
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(key, _)| {
+                    !matches!(
+                        key.as_str(),
+                        "seconds_since_last_activity"
+                            | "turn_elapsed_seconds"
+                            | "current_tool"
+                            | "current_tool_input"
+                            | "context"
+                            | "steers"
+                    )
+                })
+                .map(|(key, value)| (key.clone(), stable(value, names)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(|item| stable(item, names)).collect()),
+        Value::String(text) => Value::String(
+            names
+                .iter()
+                .filter(|(from, _)| !from.is_empty())
+                .fold(text.clone(), |text, (from, to)| text.replace(from, to)),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Reads `conn` until the thread settles: the agent events and every
+/// `turn_ended` event.
+async fn until_settled(conn: &mut Conn) -> (Vec<Value>, Vec<Value>) {
+    tokio::time::timeout(Duration::from_mins(1), async {
+        let (mut agent, mut ended) = (Vec::new(), Vec::new());
+        while let Some(line) = conn.lines.next_line().await.unwrap() {
+            let value: Value = serde_json::from_str(&line).unwrap();
+            match value["event"]["type"].as_str() {
+                Some("agent") => agent.push(value["event"]["event"].clone()),
+                Some("turn_ended") => ended.push(value["event"].clone()),
+                Some("settled") => return (agent, ended),
+                _ => {}
+            }
+        }
+        panic!("the stream ended before the thread settled: {agent:?}");
+    })
+    .await
+    .expect("the thread settled")
+}
+
+/// Orchestrator turns that use all six thread controls on one worker, run
+/// first in the service and then in a child. Turn 1: `Create_Thread`,
+/// `Get_Thread_Status`, `Send_Thread_Message` twice (the second waits),
+/// `Remove_Thread_Prompt`, and `Cancel_Thread`, while the worker's first prompt
+/// runs. Turn 2, with the worker stopped: `Update_Thread`. The model gets the
+/// same tool results in both runners, the worker ends the same way, and the
+/// service reports the same touched worker.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_child_orchestrator_runs_the_six_thread_controls_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let orchestrator: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&orchestrator);
+        let worker_calls = Arc::new(AtomicUsize::new(0));
+        let worker_seen = Arc::clone(&worker_calls);
+        let worker_id: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let found = Arc::clone(&worker_id);
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                if !is_orchestrator_request(&body) {
+                    // The worker's first prompt runs while turn 1 uses the
+                    // controls (Cancel_Thread stops it).
+                    let response = sse_response(&text_sse("WORKER-ANSWER"));
+                    return if worker_seen.fetch_add(1, Ordering::SeqCst) == 0 {
+                        response.set_delay(Duration::from_secs(30))
+                    } else {
+                        response
+                    };
+                }
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(body.clone());
+                let step = bodies.len();
+                if step == 2 {
+                    let created = last_tool_result(&body);
+                    *found.lock().unwrap() =
+                        created["data"]["thread_id"].as_str().unwrap().to_string();
+                }
+                let worker = found.lock().unwrap().clone();
+                let call = |name: &str, input: Value| {
+                    sse_response(&tool_use_sse(
+                        &format!("toolu_{step}"),
+                        name,
+                        &input.to_string(),
+                    ))
+                };
+                if body.contains("toolu_rename") {
+                    return sse_response(&text_sse("RENAMED"));
+                }
+                let last: Value = serde_json::from_str(&body).unwrap();
+                let last = last["messages"].as_array().unwrap().last().unwrap().to_string();
+                if last.contains("rename it") {
+                    return sse_response(&tool_use_sse(
+                        "toolu_rename",
+                        "Update_Thread",
+                        &json!({"thread_id": worker, "title": "renamed"}).to_string(),
+                    ));
+                }
+                match step {
+                    1 => call(
+                        "Create_Thread",
+                        json!({"prompt": "WORKER-TASK", "root": root, "title": "first title", "model": MOCK_MODEL}),
+                    ),
+                    2 => call("Get_Thread_Status", json!({"thread_id": worker})),
+                    3 => call(
+                        "Send_Thread_Message",
+                        json!({"thread_id": worker, "message": "SECOND-PROMPT"}),
+                    ),
+                    4 => call(
+                        "Send_Thread_Message",
+                        json!({"thread_id": worker, "message": "THIRD-PROMPT"}),
+                    ),
+                    5 => {
+                        let queue = last_tool_result(&body)["data"]["worker"]["queue"].clone();
+                        let id = queue.as_array().unwrap().last().unwrap()["prompt_id"].clone();
+                        call(
+                            "Remove_Thread_Prompt",
+                            json!({"thread_id": worker, "prompt_id": id.to_string()}),
+                        )
+                    }
+                    6 => call("Cancel_Thread", json!({"thread_id": worker})),
+                    7 => sse_response(&text_sse("SIX-DONE")),
+                    _ => sse_response(&text_sse("UPDATE-ACK")),
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+        let mut conn = service
+            .open(&orchestrator_submit(
+                &service,
+                "orc-six",
+                "use the controls",
+                "settled",
+                None,
+            ))
+            .await;
+        conn.submitted().await;
+        let (first, ended) = until_settled(&mut conn).await;
+        assert!(
+            first
+                .iter()
+                .any(|event| event["type"] == "turn_finished" && event["final_text"] == "SIX-DONE"),
+            "{mode}: {first:?}"
+        );
+        let worker = worker_id.lock().unwrap().clone();
+        assert_eq!(
+            ended[0]["touched_workers"],
+            json!([worker]),
+            "{mode}: {ended:?}"
+        );
+
+        let mut rename = orchestrator_submit(&service, "orc-six", "rename it", "settled", None);
+        rename.as_object_mut().unwrap().remove("model");
+        let mut conn = service.open(&rename).await;
+        conn.submitted().await;
+        let (second, _) = until_settled(&mut conn).await;
+        assert!(
+            second
+                .iter()
+                .any(|event| event["type"] == "turn_finished" && event["final_text"] == "RENAMED"),
+            "{mode}: {second:?}"
+        );
+
+        let bodies = orchestrator.lock().unwrap().clone();
+        let root_text = project.path().canonicalize().unwrap().display().to_string();
+        let names = [(worker.as_str(), "W"), (root_text.as_str(), "ROOT")];
+        let mut results: Vec<Value> = bodies[1..7]
+            .iter()
+            .map(|body| stable(&last_tool_result(body), &names))
+            .collect();
+        let renamed = bodies
+            .iter()
+            .find(|body| body.contains("toolu_rename") && body.contains("tool_result"))
+            .expect("the rename result");
+        results.push(stable(&last_tool_result(renamed), &names));
+        for (index, result) in results.iter().enumerate() {
+            assert_eq!(result["ok"], true, "{mode}: call {}: {result}", index + 1);
+        }
+        let meta = &service.thread_events(&worker)[0];
+        assert_eq!(meta["title"], "renamed", "{mode}: {meta}");
+        assert_eq!(meta["parent_thread_id"], "orc-six", "{mode}: {meta}");
+        let turns = ended.len() + 1;
+        assert_eq!(
+            child_turn_logs(&service, "orc-six"),
+            if mode == "child" { turns } else { 0 },
+            "{mode}: {}",
+            service.log()
+        );
+        // The creation snapshot's status depends on how soon the worker
+        // starts; the rest is compared whole.
+        results[0]["data"]["worker"]["status"] = Value::Null;
+        results[0]["data"]["worker"]["idle"] = Value::Null;
+        runs.push(results);
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "tool results: in process vs child");
+}
+
+/// The last message of a provider request, as JSON text.
+fn last_message(body: &str) -> String {
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["messages"]
+        .as_array()
+        .and_then(|messages| messages.last())
+        .map(Value::to_string)
+        .unwrap_or_default()
+}
+
+/// A Telegram orchestrator topic, end to end, first in the service and
+/// then with every turn in a child: the turn creates two workers, their
+/// results come back as `[worker update]` input (joined to a running turn
+/// or as turns of their own, as timing gives), and every turn that follows
+/// is routed to the topic and held for the renderer (the bot) until it
+/// releases it. In child mode every turn of the thread runs in a child.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_child_orchestrator_worker_updates_reach_the_topic_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let route = json!({"chat": -100_777, "topic": 9});
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let orchestrator: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&orchestrator);
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                let last = last_message(&body);
+                if !is_orchestrator_request(&body) {
+                    return if last.contains("TASK-TWO") {
+                        sse_response(&text_sse("TWO-DONE")).set_delay(Duration::from_secs(3))
+                    } else {
+                        sse_response(&text_sse("ONE-DONE"))
+                    };
+                }
+                seen.lock().unwrap().push(body.clone());
+                let create = |id: &str, task: &str| {
+                    sse_response(&tool_use_sse(
+                        id,
+                        "Create_Thread",
+                        &json!({"prompt": task, "root": root, "model": MOCK_MODEL}).to_string(),
+                    ))
+                };
+                if last.contains("toolu_c2") {
+                    sse_response(&text_sse("STARTED-TWO"))
+                } else if last.contains("toolu_c1") {
+                    create("toolu_c2", "TASK-TWO")
+                } else if last.contains("start two workers") {
+                    create("toolu_c1", "TASK-ONE")
+                } else {
+                    sse_response(&text_sse("UPDATE-SEEN"))
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+        let thread = "orc-topic";
+        let mut renderer = service
+            .open(&json!({"op": "subscribe", "renderer": true}))
+            .await;
+        let subscribed = renderer.next().await;
+        let holder = subscribed["holder"]
+            .as_str()
+            .expect("a holder token")
+            .to_string();
+        let mut first = orchestrator_submit(
+            &service,
+            thread,
+            "start two workers",
+            "none",
+            Some(route.clone()),
+        );
+        first["follow"] = json!("none");
+        assert_eq!(service.call(first).await["reply"], "submitted");
+
+        let mut started = Vec::new();
+        let mut held = 0;
+        tokio::time::timeout(Duration::from_mins(1), async {
+            loop {
+                let event = renderer.next().await;
+                let event = &event["event"];
+                if event["thread_id"] != thread {
+                    continue;
+                }
+                match event["type"].as_str() {
+                    Some("turn_started") => started.push(event.clone()),
+                    Some("turn_ended") if event["held"] == true => {
+                        held += 1;
+                        let released = service
+                            .call(json!({
+                                "op": "release",
+                                "thread_id": thread,
+                                "turn_id": event["turn_id"],
+                                "holder": holder,
+                            }))
+                            .await;
+                        assert_ne!(released["reply"], "error", "{mode}: {released}");
+                    }
+                    Some("settled") => break,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("the topic settled");
+
+        let bodies = orchestrator.lock().unwrap().clone();
+        let all = bodies.join("\n");
+        assert!(
+            all.contains("ONE-DONE"),
+            "{mode}: the first result came back"
+        );
+        assert!(
+            all.contains("TWO-DONE"),
+            "{mode}: the second result came back"
+        );
+        for turn in &started {
+            assert_eq!(turn["route"], route, "{mode}: {turn}");
+        }
+        assert_eq!(
+            held,
+            started.len(),
+            "{mode}: every turn was held for the topic"
+        );
+        let workers = service
+            .call(json!({"op": "workers", "owner_thread_id": thread}))
+            .await;
+        assert_eq!(
+            workers["workers"].as_array().map(Vec::len),
+            Some(2),
+            "{mode}: {workers}"
+        );
+        assert_eq!(
+            child_turn_logs(&service, thread),
+            if mode == "child" { started.len() } else { 0 },
+            "{mode}: {}",
+            service.log()
+        );
+        let saved = service.thread_events(thread);
+        assert_eq!(count_text(&saved, "start two workers"), 1, "{mode}");
+        assert_eq!(notices(&saved, "turn_failed"), 0, "{mode}: {saved:?}");
+        runs.push((
+            all.contains("ONE-DONE"),
+            all.contains("TWO-DONE"),
+            started.iter().all(|turn| turn["route"] == route),
+        ));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "in process vs child");
+}
+
+/// The child dies (SIGKILL) after the service ran its `Create_Thread` call.
+/// The turn fails once and is not run again: the worker exists once, the
+/// message and the failure are saved once, and the worker's result later
+/// runs as its own update turn.
+#[tokio::test]
+async fn test_child_orchestrator_crash_after_a_thread_control_is_not_replayed() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let orchestrator: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&orchestrator);
+    let project = TempDir::new().unwrap();
+    let root = project.path().canonicalize().unwrap();
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let body = String::from_utf8_lossy(&req.body).to_string();
+            if !is_orchestrator_request(&body) {
+                return sse_response(&text_sse("WORKER-RESULT")).set_delay(Duration::from_secs(2));
+            }
+            seen.lock().unwrap().push(body.clone());
+            let last = last_message(&body);
+            if last.contains("toolu_once") {
+                sse_response(&text_sse("NEVER-SEEN")).set_delay(Duration::from_secs(30))
+            } else if last.contains("start one") {
+                sse_response(&tool_use_sse(
+                    "toolu_once",
+                    "Create_Thread",
+                    &json!({"prompt": "TASK", "root": root, "model": MOCK_MODEL}).to_string(),
+                ))
+            } else {
+                sse_response(&text_sse("UPDATE-SEEN"))
+            }
+        })
+        .mount(&mock)
+        .await;
+    let mut service = Service::start("child", &mock).await;
+    let thread = "orc-crash";
+    let mut conn = service
+        .open(&orchestrator_submit(
+            &service,
+            thread,
+            "start one",
+            "settled",
+            None,
+        ))
+        .await;
+    conn.submitted().await;
+    let requests = Arc::clone(&orchestrator);
+    wait_until(|| requests.lock().unwrap().len() == 2).await;
+    let pid = child_turn_pid(thread).expect("the child turn");
+    // SAFETY: test-only signal to the child process found above.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+
+    let (events, ended) = until_settled(&mut conn).await;
+    let finished: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["type"] == "turn_finished")
+        .collect();
+    assert_eq!(finished[0]["status"]["status"], "failed", "{events:?}");
+    assert_eq!(ended.len(), finished.len(), "{ended:?}");
+    let bodies = orchestrator.lock().unwrap().clone();
+    let reran = bodies
+        .iter()
+        .filter(|body| last_message(body).contains("start one"))
+        .count();
+    assert_eq!(reran, 1, "the failed turn ran again");
+    assert!(
+        bodies.iter().any(|body| body.contains("WORKER-RESULT")),
+        "the worker's result ran as an update"
+    );
+    let workers = service
+        .call(json!({"op": "workers", "owner_thread_id": thread}))
+        .await;
+    assert_eq!(
+        workers["workers"].as_array().map(Vec::len),
+        Some(1),
+        "{workers}"
+    );
+    let saved = service.thread_events(thread);
+    assert_eq!(count_text(&saved, "start one"), 1, "{saved:?}");
+    assert_eq!(notices(&saved, "turn_failed"), 1, "{saved:?}");
+    service.process.kill().await.ok();
+}
+
+/// A worker's result that arrives while its orchestrator's turn still runs
+/// joins that turn at its next safe point (`update_delivery = "steer"`),
+/// first in the service and then in a child: the turn reports it as
+/// `user_message_injected` from `worker_update`, the next model request
+/// carries it, and no update turn follows.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // one flow checked end to end, both runners
+async fn test_child_orchestrator_takes_a_worker_update_mid_turn_like_in_process() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mut runs = Vec::new();
+    for mode in ["in_process", "child"] {
+        let mock = MockServer::start().await;
+        let orchestrator: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&orchestrator);
+        let project = TempDir::new().unwrap();
+        let root = project.path().canonicalize().unwrap();
+        Mock::given(method("POST"))
+            .and(path("/v1/messages"))
+            .respond_with(move |req: &Request| {
+                let body = String::from_utf8_lossy(&req.body).to_string();
+                if !is_orchestrator_request(&body) {
+                    return sse_response(&text_sse("QUICK-RESULT"));
+                }
+                let mut bodies = seen.lock().unwrap();
+                bodies.push(body.clone());
+                if body.contains("QUICK-RESULT") {
+                    sse_response(&text_sse("DONE-WITH-UPDATE"))
+                } else if body.contains("toolu_make") {
+                    // Look again until the worker's result has joined the
+                    // turn (at the safe point after each look).
+                    let worker = bodies[1].clone();
+                    let worker = last_tool_result(&worker)["data"]["thread_id"].clone();
+                    sse_response(&tool_use_sse(
+                        &format!("toolu_look_{}", bodies.len()),
+                        "Get_Thread_Status",
+                        &json!({"thread_id": worker}).to_string(),
+                    ))
+                    .set_delay(Duration::from_millis(500))
+                } else {
+                    sse_response(&tool_use_sse(
+                        "toolu_make",
+                        "Create_Thread",
+                        &json!({"prompt": "QUICK-TASK", "root": root, "model": MOCK_MODEL})
+                            .to_string(),
+                    ))
+                }
+            })
+            .mount(&mock)
+            .await;
+        let mut service = Service::start(mode, &mock).await;
+        let thread = "orc-steer";
+        let mut conn = service
+            .open(&orchestrator_submit(
+                &service, thread, "make one", "settled", None,
+            ))
+            .await;
+        conn.submitted().await;
+        let (events, ended) = until_settled(&mut conn).await;
+        let injected: Vec<&Value> = events
+            .iter()
+            .filter(|event| event["type"] == "user_message_injected")
+            .collect();
+        assert_eq!(injected.len(), 1, "{mode}: {events:?}");
+        assert_eq!(
+            injected[0]["source"], "worker_update",
+            "{mode}: {injected:?}"
+        );
+        assert_eq!(ended.len(), 1, "{mode}: no update turn: {ended:?}");
+        let bodies = orchestrator.lock().unwrap().clone();
+        let last = bodies.last().unwrap();
+        assert!(last.contains("QUICK-RESULT"), "{mode}: {last}");
+        let saved = service.thread_events(thread);
+        assert_eq!(count_text(&saved, "QUICK-RESULT"), 1, "{mode}: {saved:?}");
+        assert_eq!(
+            child_turn_logs(&service, thread),
+            usize::from(mode == "child"),
+            "{mode}"
+        );
+        let looks = |names: Vec<String>| -> Vec<String> {
+            names
+                .into_iter()
+                .filter(|name| !name.starts_with("tool_") && name != "usage_update")
+                .collect()
+        };
+        runs.push((
+            looks(types(&events)),
+            saved.iter().filter(|e| e["type"] == "message").count() > 0,
+        ));
+        service.process.kill().await.ok();
+    }
+    assert_eq!(runs[0], runs[1], "in process vs child");
+}
+
+/// Installs `script` as the child turn program of `service` (see
+/// [`install_program`]); `{out}` names a file the script writes.
+fn fake_child(program: &std::path::Path, script: &str, out: &std::path::Path) {
+    install_program(
+        program,
+        &script.replace("{out}", &out.display().to_string()),
+    );
+}
+
+/// The thread-control channel closes with the turn. A fake child asks for
+/// `Create_Thread` once the turn is cancelled: the service refuses it as
+/// `turn_ended` and runs nothing. Another fake child asks after its turn
+/// is saved: its stdin is already closed. No worker is created either way.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // two fake children, one flow each
+async fn test_thread_controls_end_with_the_child_turn() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(answer_with(None, "UNUSED"))
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+    let root = service.root.path().canonicalize().unwrap();
+    let call = json!({"tool_call": {"id": 1, "tool": "Create_Thread", "input": {"prompt": "LATE", "root": root}}})
+        .to_string();
+
+    // After cancel.
+    let out = bin.path().join("after-cancel.txt");
+    fake_child(
+        &program,
+        &format!(
+            "#!/bin/sh\ntrap 'printf \"%s\\n\" \"$CALL\"; IFS= read -r reply; printf \"%s\\n\" \"$reply\" > \"{{out}}\"; exit 0' INT\nCALL='{call}'\nsleep 60 &\nwait\n"
+        ),
+        &out,
+    );
+    let mut conn = service
+        .open(&orchestrator_submit(
+            &service, "orc-late", "go", "turn", None,
+        ))
+        .await;
+    conn.submitted().await;
+    wait_until(|| child_turn_running("orc-late")).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let cancel = service
+        .call(json!({"op": "cancel", "thread_id": "orc-late"}))
+        .await;
+    assert_ne!(cancel["reply"], "error", "{cancel}");
+    conn.agent_events().await;
+    wait_until(|| out.exists()).await;
+    let reply: Value = serde_json::from_str(fs::read_to_string(&out).unwrap().trim()).unwrap();
+    assert_eq!(reply["id"], 1, "{reply}");
+    assert_eq!(reply["output"]["ok"], false, "{reply}");
+    assert_eq!(reply["output"]["error"]["code"], "turn_ended", "{reply}");
+
+    // After the turn is saved.
+    let out = bin.path().join("after-save.txt");
+    let finished = json!({"event": {"type": "turn_finished", "status": {"status": "completed"}, "final_text": "FAKE", "messages": [], "prior_message_count": 0}})
+        .to_string();
+    fake_child(
+        &program,
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' '{finished}' '\"persisted\"'\nsleep 1\nprintf '%s\\n' '{call}'\nif IFS= read -r reply; then printf 'GOT %s\\n' \"$reply\" > \"{{out}}\"; else echo EOF > \"{{out}}\"; fi\n"
+        ),
+        &out,
+    );
+    let (_, events) = follow_turn(
+        &service,
+        &orchestrator_submit(&service, "orc-done", "go", "turn", None),
+    )
+    .await;
+    assert_eq!(events.last().unwrap()["final_text"], "FAKE", "{events:?}");
+    wait_until(|| out.exists()).await;
+    assert_eq!(fs::read_to_string(&out).unwrap().trim(), "EOF");
+
+    for owner in ["orc-late", "orc-done"] {
+        let workers = service
+            .call(json!({"op": "workers", "owner_thread_id": owner}))
+            .await;
+        assert_eq!(
+            workers["workers"].as_array().map(Vec::len),
+            Some(0),
+            "{owner}: {workers}"
+        );
+    }
+    service.process.kill().await.ok();
+}
