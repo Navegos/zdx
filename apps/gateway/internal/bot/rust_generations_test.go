@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -172,6 +173,10 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 		o, _ := onces.LoadOrStore(key, &sync.Once{})
 		o.(*sync.Once).Do(func() { close(gate(blocked, key)) })
 	}
+	// reviewed counts the review turns each worker result got (k + tag);
+	// reviews are their replies, in order.
+	reviewed := map[string]int{}
+	var reviews []string
 	crashed := make(chan struct{})
 	var crashOnce sync.Once
 	var r *realRust
@@ -232,16 +237,31 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 				io.WriteString(w, sse("STARTED"+s))
 			}
 		case strings.Contains(text, "[worker update]"):
+			// One review turn per result, or one for results batched
+			// behind a running review (as the engine service batches
+			// them): REVIEW-<results joined by +><tag>.
 			for _, s := range []string{"-A", "-B"} {
+				var ks []string
 				for k := 1; k <= 3; k++ {
 					if strings.Contains(text, fmt.Sprintf("Final message:\nW%d%s\n", k, s)) {
-						if k == 1 && !wait("review1"+s) {
-							return
-						}
-						io.WriteString(w, sse(fmt.Sprintf("REVIEW-%d%s", k, s)))
-						return
+						ks = append(ks, strconv.Itoa(k))
 					}
 				}
+				if len(ks) == 0 {
+					continue
+				}
+				if ks[0] == "1" && !wait("review1"+s) {
+					return
+				}
+				reply := "REVIEW-" + strings.Join(ks, "+") + s
+				mu.Lock()
+				for _, k := range ks {
+					reviewed[k+s]++
+				}
+				reviews = append(reviews, reply)
+				mu.Unlock()
+				io.WriteString(w, sse(reply))
+				return
 			}
 			io.WriteString(w, sse("REVIEW-?"))
 		case strings.Contains(text, "CRASH-ME"):
@@ -319,13 +339,30 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 		inst.use(to)
 		close(gate(release, "task2"+tag))
 		close(gate(release, "review1"+tag))
-		r.waitFor("the last review", 60*time.Second, func() bool { return len(r.sendsOf("REVIEW-3"+tag)) == 1 })
+		r.waitFor("every result reviewed", 60*time.Second, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return reviewed["1"+tag] > 0 && reviewed["2"+tag] > 0 && reviewed["3"+tag] > 0
+		})
 		settle("settled after " + tag)
-		for k := 1; k <= 3; k++ {
-			if n := len(r.sendsOf(fmt.Sprintf("REVIEW-%d%s", k, tag))); n != 1 {
-				t.Fatalf("%s: review %d sent %d times", tag, k, n)
+		mu.Lock()
+		var mine []string
+		for _, rv := range reviews {
+			if strings.HasSuffix(rv, tag) {
+				mine = append(mine, rv)
 			}
 		}
+		counts := []int{reviewed["1"+tag], reviewed["2"+tag], reviewed["3"+tag]}
+		mu.Unlock()
+		if counts[0] != 1 || counts[1] != 1 || counts[2] != 1 {
+			t.Fatalf("%s: each result is reviewed once: %v (%v)", tag, counts, mine)
+		}
+		for _, rv := range mine {
+			if n := len(r.sendsOf(rv)); n != 1 {
+				t.Fatalf("%s: review %s sent %d times", tag, rv, n)
+			}
+		}
+		t.Logf("%s reviews: %v", tag, mine)
 		notices := 0
 		for _, c := range r.tg.of("sendMessage") {
 			if s, _ := c.body["text"].(string); strings.HasPrefix(s, "✅ Worker 🛠 ") && strings.Contains(s, ">work"+tag+"<") {
@@ -338,7 +375,7 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 		if got := len(inst.calls(to)); got != calls {
 			t.Fatalf("%s: generation %s ran %v while %s served", tag, to, inst.calls(to)[calls:], from)
 		}
-		// The three prompts, the turn, and its three reviews, on from.
+		// The three prompts, the turn, and its reviews, on from.
 		if n := inst.count(from, " exec ", "--worker-exec"); n < 3 {
 			t.Fatalf("%s: the worker prompts ran on %s: %d", tag, from, n)
 		}

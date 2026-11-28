@@ -274,6 +274,7 @@ async fn feedback(op: CoordinatorOp) -> Result<Value> {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one match over the coordinator operations
 async fn run(op: CoordinatorOp) -> Result<Value> {
     match op {
         op @ (CoordinatorOp::FeedbackPrepare(_) | CoordinatorOp::FeedbackMark { .. }) => {
