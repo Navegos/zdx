@@ -38,7 +38,7 @@ import (
 // (workers.go).
 var Capabilities = []string{
 	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread", "rerun",
-	"catalog", "update_thread", "reopen_thread", "thread_views",
+	"catalog", "update_thread", "reopen_thread", "thread_views", "thread_context",
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 	"touched_workers", "worker_mirror_route",
 	"prepare_image", "transcribe_audio", "prepare_photo",
@@ -80,7 +80,13 @@ var longOps = map[string]time.Duration{"transcribe_audio": TranscribeTimeout, "g
 const CanonicalTimeout = 2 * time.Minute
 
 // threadViews are the views of the thread_views capability.
-var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
+var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true, "thread_context": true}
+
+// liveWorkerViews are the thread views built with this server's live
+// workers (their status, queue, error, and the list rollups), passed to the
+// runner with the request, as the engine service builds them from its own
+// worker manager.
+var liveWorkerViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_workers": true}
 
 // ThreadOpTimeout bounds one runner-answered catalog or update_thread.
 const ThreadOpTimeout = 30 * time.Second
@@ -133,6 +139,33 @@ type Server struct {
 	// prepared is set by Prepare: the workers' mirror topics its check
 	// read.
 	prepared map[string]*workerMirror
+	// updateDelivery is the root config's `[workers] update_delivery`
+	// (steer or queue), read when the server starts, as the engine service
+	// reads it.
+	updateDelivery string
+}
+
+// readUpdateDelivery is the root config's `[workers] update_delivery`, as
+// the runner reads it (`coordinator_service_config`).
+func (s *Server) readUpdateDelivery(ctx context.Context) (string, error) {
+	line, _ := json.Marshal(map[string]any{"op": "coordinator_service_config", "root": s.Root})
+	reply, err := s.runThreadOp(ctx, line, nil, false)
+	if err != nil {
+		return "", err
+	}
+	var answer struct {
+		Reply          string `json:"reply"`
+		Message        string `json:"message"`
+		UpdateDelivery string `json:"update_delivery"`
+	}
+	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "service_config" {
+		return "", fmt.Errorf("its answer cannot be read: %s %s", answer.Message, reply)
+	}
+	switch answer.UpdateDelivery {
+	case "steer", "queue":
+		return answer.UpdateDelivery, nil
+	}
+	return "", fmt.Errorf("update_delivery %q is unknown", answer.UpdateDelivery)
 }
 
 // Prepare pins the runner and checks that it can serve this coordinator,
@@ -172,6 +205,12 @@ func (s *Server) Prepare(ctx context.Context) error {
 		s.Runner = given
 		return fmt.Errorf("the runner %s cannot answer this coordinator's operations: %w", resolved, err)
 	}
+	delivery, err := s.readUpdateDelivery(ctx)
+	if err != nil {
+		s.Runner = given
+		return fmt.Errorf("the runner %s cannot read the service settings: %w", resolved, err)
+	}
+	s.updateDelivery = delivery
 	s.prepared = mirrors
 	if resolved != given {
 		log.Printf("zdx-go coordinator: runner %s pinned as %s", given, resolved)
@@ -184,7 +223,7 @@ func (s *Server) Prepare(ctx context.Context) error {
 // reset_thread, and the write of a record_delivery.
 func relayedOps() []string {
 	ops := []string{"reset_thread", "record_delivery", "coordinator_feedback_prepare", "coordinator_feedback_mark",
-		"coordinator_open_ordinary_thread", "coordinator_last_user_message"}
+		"coordinator_open_ordinary_thread", "coordinator_last_user_message", "coordinator_service_config"}
 	for op := range runnerOps {
 		ops = append(ops, op)
 	}
@@ -279,9 +318,16 @@ type queued struct {
 type running struct {
 	turnID  uint64
 	inputID uint64
-	cancel  context.CancelFunc
-	// cancelled: a cancel stopped the turn; its unread steers are dropped.
+	// batch are the inputs of a batched worker_update turn after the
+	// first (inputID): worker results that waited together.
+	batch  []uint64
+	cancel context.CancelFunc
+	// cancelled: a cancel stopped the turn; its unread user steers are
+	// dropped, its unread worker results queued again.
 	cancelled bool
+	// dropSteers: a cancel that cleared the queue; every unread steer,
+	// worker results included, is dropped (Rust drop_steers).
+	dropSteers bool
 	// steerOpen: the turn takes steers (until it is cancelled or its
 	// runner reported its outcome).
 	steerOpen     bool
@@ -825,6 +871,12 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in, kind: "user"}
 	reply := map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "in_turn": false}
+	// The thread's route and root are the newest submit's, steered or not
+	// (Rust records them before admission).
+	if req.Route != nil {
+		th.route = req.Route
+	}
+	th.root = t.Root
 	// A steer joins the running turn at its next safe point; a closing or
 	// absent turn means the normal queue. Admitted, the connection closes
 	// after the reply: the running turn has its own follower.
@@ -856,10 +908,6 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 			reply["holder"] = token
 		}
 	}
-	if req.Route != nil {
-		th.route = req.Route
-	}
-	th.root = t.Root
 	th.ordinary = !t.Profile
 	ahead := len(th.queue)
 	if th.running != nil || th.held != nil {
@@ -919,15 +967,44 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		}
 		q := th.queue[0]
 		th.queue = th.queue[1:]
+		var batch []*queued
+		if q.kind == "worker_update" {
+			// A worker result answers in the thread's route as it is now
+			// (a routed submit may have moved it), as Rust routes it at
+			// drain.
+			q = s.withRoute(q, th.route)
+			// Worker results waiting directly behind it run as one turn
+			// (Rust's drain); a user input ends the batch. The batch is
+			// kept before the thread shows it running, so a cancel always
+			// finds what runs.
+			for len(th.queue) > 0 && th.queue[0].kind == "worker_update" {
+				batch = append(batch, th.queue[0])
+				th.queue = th.queue[1:]
+			}
+			if len(batch) > 0 {
+				var ok bool
+				if q, ok = s.batchInputs(threadID, q, batch); !ok {
+					th.queue = append(append([]*queued{}, batch...), th.queue...)
+					batch = nil
+				}
+			}
+		}
 		s.nextID++
 		turnID := s.nextID
 		turnCtx, cancel := context.WithCancel(ctx)
 		th.running = &running{turnID: turnID, inputID: q.id, cancel: cancel, steerOpen: true}
+		for _, b := range batch {
+			th.running.batch = append(th.running.batch, b.id)
+		}
 		run := th.running
 		if q.follow != nil {
 			q.follow.turn = turnID
 		}
 		s.mu.Unlock()
+		inputs := []map[string]any{{"input_id": q.id}}
+		for _, id := range run.batch {
+			inputs = append(inputs, map[string]any{"input_id": id})
+		}
 
 		// The thread stays this coordinator's from the accepted input until
 		// the queue is empty, delivery holds included (th.lease).
@@ -968,7 +1045,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			kind = "user"
 		}
 		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_started", "thread_id": threadID, "turn_id": turnID,
-			"kind": kind, "inputs": []map[string]any{{"input_id": q.id}}, "route": route, "followed": q.follow != nil})
+			"kind": kind, "inputs": inputs, "route": route, "followed": q.follow != nil})
 		sawFinished := false
 		var last finished
 		q.turn.Emit = func(ev json.RawMessage) {
@@ -1074,6 +1151,77 @@ func (s *Server) emitSettled(threadID string) {
 	for _, sub := range done {
 		sub.close()
 	}
+}
+
+// withRoute is q with its turn and kept input routed to route, the kept
+// input saved when that changed it (s.mu held).
+func (s *Server) withRoute(q *queued, route *Route) *queued {
+	if sameRoute(q.turn.Route, route) {
+		return q
+	}
+	routed := *q
+	routed.turn.Route, routed.input.Route = route, route
+	routed.input.UpdatedAt = now()
+	if err := save(s.Home, routed.input); err != nil {
+		log.Printf("zdx-go coordinator: input %s: keep its new route: %v; it answers in its old one", q.input.ID, err)
+		return q
+	}
+	return &routed
+}
+
+func sameRoute(a, b *Route) bool {
+	switch {
+	case a == nil || b == nil:
+		return a == b
+	case a.Chat != b.Chat:
+		return false
+	case a.Topic == nil || b.Topic == nil:
+		return a.Topic == b.Topic
+	}
+	return *a.Topic == *b.Topic
+}
+
+// batchInputs makes head and the worker results behind it one input (s.mu
+// held): their texts in arrival order, joined by blank lines (Rust's
+// batch), kept as one input before the ones it replaces are removed. The
+// batch runs only once every one of them is gone, so none is left to
+// reconcile as never run; a stop between the two writes leaves the batch
+// and the rest, never run again on their own. When the batch cannot be
+// kept, or a replaced input cannot be removed, head runs alone and the
+// rest wait again (false).
+func (s *Server) batchInputs(threadID string, head *queued, rest []*queued) (*queued, bool) {
+	texts := []string{head.turn.Text}
+	for _, b := range rest {
+		texts = append(texts, b.turn.Text)
+	}
+	t := head.turn
+	t.Text = strings.Join(texts, "\n\n")
+	t, in, err := Accept(t)
+	if err != nil {
+		log.Printf("zdx-go coordinator: thread %s: keep the batch of %d worker results: %v; the first runs alone", threadID, len(rest)+1, err)
+		return head, false
+	}
+	all := append([]*queued{head}, rest...)
+	for i, b := range all {
+		if err := remove(s.Home, b.input.ID); err != nil {
+			log.Printf("zdx-go coordinator: thread %s: remove input %s for the batch: %v; the first runs alone", threadID, b.input.ID, err)
+			// Undo: the inputs already removed are kept again, then the
+			// batch goes.
+			for _, back := range all[:i] {
+				if err := save(s.Home, back.input); err != nil {
+					log.Printf("zdx-go coordinator: thread %s: keep input %s again: %v", threadID, back.input.ID, err)
+				}
+			}
+			if err := remove(s.Home, in.ID); err != nil {
+				log.Printf("zdx-go coordinator: thread %s: remove the unused batch input %s: %v; reconcile or discard it", threadID, in.ID, err)
+			}
+			return head, false
+		}
+	}
+	log.Printf("zdx-go coordinator: thread %s: batched %d pending worker updates into one turn", threadID, len(rest)+1)
+	batched := *head
+	batched.turn, batched.input = t, in
+	return &batched, true
 }
 
 func outcomeMessage(out Outcome) string {
@@ -1195,14 +1343,36 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 	var droppedFollowers []*subscriber
 	if th != nil {
 		if r := th.running; r != nil {
-			holds := req.InputID == nil || *req.InputID == r.inputID
+			holds := req.InputID == nil || *req.InputID == r.inputID || slices.Contains(r.batch, *req.InputID)
 			for _, st := range r.steers {
 				holds = holds || *req.InputID == st.q.id
 			}
 			if holds && (req.TurnID == nil || *req.TurnID == r.turnID) {
-				// No more steers join a cancelled turn; its unread ones are
-				// dropped when it ends.
+				// No more steers join a cancelled turn; when it ends, its
+				// unread user steers are dropped and its unread worker
+				// results queued again, unless the cancel clears the queue.
 				r.cancelled, r.steerOpen = true, false
+				r.dropSteers = r.dropSteers || req.ClearQueue
+				// Steers whose lines never reached a steer file (the
+				// runner has none yet) were never read: a cancel that
+				// clears the queue drops them now, as Rust drains its
+				// inbox. The others wait for the turn's end.
+				if req.ClearQueue && r.steerPath == "" {
+					kept := r.steers[:0]
+					for _, st := range r.steers {
+						if err := remove(st.q.turn.Home, st.q.input.ID); err != nil {
+							// Still the turn's: settled at its end.
+							log.Printf("zdx-go coordinator: thread %s: drop steer %d: %v", req.ThreadID, st.q.id, err)
+							kept = append(kept, st)
+							continue
+						}
+						dropped = append(dropped, st.q.id)
+					}
+					r.steers = kept
+					if len(kept) == 0 {
+						r.pendingSteers = nil
+					}
+				}
 				r.cancel()
 				cancelledTurn = true
 			}
@@ -1452,6 +1622,22 @@ func (s *Server) staleInputs(threadID string) []Input {
 // answer, and any metadata write (under the thread file's lock), are
 // Rust's. The reply line is relayed as the runner printed it.
 func (s *Server) threadOp(ctx context.Context, conn net.Conn, line []byte) {
+	var head struct {
+		Op string `json:"op"`
+	}
+	_ = json.Unmarshal(line, &head)
+	if liveWorkerViews[head.Op] {
+		var req map[string]json.RawMessage
+		if err := json.Unmarshal(line, &req); err != nil {
+			write(conn, errorReply("invalid", "decode %s: %v", head.Op, err))
+			return
+		}
+		s.mu.Lock()
+		workers, _ := json.Marshal(s.listWorkers(nil))
+		s.mu.Unlock()
+		req["workers"] = workers
+		line, _ = json.Marshal(req)
+	}
 	reply, err := s.runThreadOp(ctx, line, nil, false)
 	if err != nil {
 		write(conn, errorReply("internal", "%v", err))

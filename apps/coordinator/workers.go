@@ -35,8 +35,8 @@ func servedControl(tool string) bool {
 // worker is one worker thread this coordinator runs: an ordinary thread
 // whose prompts run, one at a time, as `zdx --thread <id> exec` of the
 // runner binary, created by an orchestrator thread's Create_Thread. Its
-// results go back to that thread as `[worker update]` input (queued, never
-// steered). Like the Rust service's WorkerManager, it lives in memory: a
+// results go back to that thread as `[worker update]` input, steered into
+// its running turn or queued (update_delivery). Like the Rust service's WorkerManager, it lives in memory: a
 // coordinator that stops stops its workers.
 type worker struct {
 	id, owner, root string
@@ -942,10 +942,13 @@ func (s *Server) settleWorkerSteers(w *worker, res execResult, cancelled bool) [
 	return out
 }
 
-// queueWorkerUpdate queues a finished prompt's `[worker update]` (Rust's
-// text, from its completed event) on the orchestrator thread that queued
-// it, as its own turn: routed to the owner's route and held for the
-// renderer, never steered into a running turn (update_delivery = "queue").
+// queueWorkerUpdate delivers a finished prompt's `[worker update]` (Rust's
+// text, from its completed event) to the orchestrator thread that queued
+// it, as the engine service's queue_worker_update does: with
+// update_delivery = "steer", into that thread's running turn when it still
+// takes steers (source worker_update); otherwise queued, routed to the
+// owner's route and held for the renderer, and batched with the results
+// waiting beside it.
 func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawMessage) {
 	defer func() {
 		s.mu.Lock()
@@ -996,6 +999,11 @@ func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawM
 	}
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in, kind: "worker_update"}
+	if s.updateDelivery == "steer" && s.admitSteer(th, q) {
+		s.mu.Unlock()
+		log.Printf("zdx-go coordinator: thread %s: worker %s's update %d steered into the running turn", owner, w.id, q.id)
+		return
+	}
 	th.queue = append(th.queue, q)
 	start := th.running == nil && th.held == nil
 	s.mu.Unlock()

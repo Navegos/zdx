@@ -87,6 +87,14 @@ impl EngineViews {
         Self::new(root, LiveWorkers::Unknown)
     }
 
+    /// Views with the live workers a Go coordinator holds, passed with the
+    /// request (`zdx engine thread-op`), as the service's own manager would
+    /// list them.
+    #[must_use]
+    pub fn provided(root: PathBuf, workers: Vec<WorkerSnapshot>) -> Self {
+        Self::new(root, LiveWorkers::Provided(workers))
+    }
+
     /// Views that read live workers through `client`.
     #[must_use]
     pub fn with_client(root: PathBuf, client: EngineClient) -> Self {
@@ -117,6 +125,8 @@ impl EngineViews {
 pub enum LiveWorkers {
     Client(EngineClient),
     Manager(Arc<WorkerManager>),
+    /// A coordinator's workers, most recently touched first.
+    Provided(Vec<WorkerSnapshot>),
     Unknown,
 }
 
@@ -128,6 +138,13 @@ impl LiveWorkers {
                 Some(owner) => manager.list_for_owner(owner),
                 None => manager.list_all(),
             },
+            Self::Provided(workers) => workers
+                .iter()
+                .filter(|worker| {
+                    owner_thread_id.is_none_or(|owner| worker.owner_thread_id == owner)
+                })
+                .cloned()
+                .collect(),
             Self::Unknown => Vec::new(),
         }
     }

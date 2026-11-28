@@ -107,6 +107,10 @@ enum CoordinatorOp {
     /// when it starts, `recover_mirrors`).
     #[serde(rename = "coordinator_worker_mirrors")]
     WorkerMirrors,
+    /// The settings of `root`'s config the engine service reads when it
+    /// starts and a coordinator applies itself: `[workers] update_delivery`.
+    #[serde(rename = "coordinator_service_config")]
+    ServiceConfig { root: PathBuf },
     /// Checks, saves, and composes Mini App feedback, up to the queue step
     /// ([`super::feedback::prepare_feedback`]); the coordinator queues it.
     #[serde(rename = "coordinator_feedback_prepare")]
@@ -346,6 +350,16 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             Planned::new(workers, cancelling, mirrors, next_prompt_id),
         )),
         CoordinatorOp::WorkerMirrors => worker_mirrors().await,
+        CoordinatorOp::ServiceConfig { root } => {
+            let config = crate::config::Config::load_layered(
+                &crate::config::paths::config_layer_paths_for(&root),
+            )
+            .context("load config")?;
+            Ok(json!({
+                "reply": "service_config",
+                "update_delivery": config.workers.update_delivery,
+            }))
+        }
         CoordinatorOp::WorkerUpdate { event, config_root } => {
             let config = crate::config::Config::load_layered(
                 &crate::config::paths::config_layer_paths_for(&config_root),

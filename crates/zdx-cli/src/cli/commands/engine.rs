@@ -118,8 +118,9 @@ pub async fn chat_turn(
 /// thread's) while it holds the thread for the delivery. `interrupted` writes
 /// the record with its pending items `unknown`. Catalogs and views read as in the service, keeping the thread
 /// index (a derived cache) in sync, so a thread written since is seen; they
-/// write no thread. Views are built for `views_root` from files on disk
-/// with no live workers, and the service's in-process view state (the usage
+/// write no thread. Views are built for `views_root` from files on disk,
+/// with the live workers the request carries (`workers`: the coordinator's,
+/// as `WorkerSnapshot`s; none without it), and the service's in-process view state (the usage
 /// cache, the image-read permits, the artifact version hashes) starts empty
 /// on each call: the coordinator holds the usage cache and the image-read
 /// limit. An update makes a thread a persistent
@@ -148,6 +149,27 @@ pub async fn thread_op(
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
+    // A coordinator's live workers for the thread views, never part of the
+    // engine-service request itself (a coordinator's own requests, such as
+    // a thread control, carry their `workers` as their own field).
+    let mut live_workers = None;
+    if let Ok(mut request) = serde_json::from_str::<serde_json::Value>(&line)
+        && matches!(
+            request["op"].as_str(),
+            Some("threads_list" | "thread_view" | "thread_workers")
+        )
+        && let Some(workers) = request.as_object_mut().and_then(|r| r.remove("workers"))
+    {
+        live_workers = Some(
+            serde_json::from_value::<Vec<zdx_engine::core::workers::WorkerSnapshot>>(workers)
+                .context("read the coordinator's workers")?,
+        );
+        line = request.to_string();
+    }
+    let views = || match live_workers.clone() {
+        Some(workers) => EngineViews::provided(views_root.to_path_buf(), workers),
+        None => EngineViews::local(views_root.to_path_buf()),
+    };
     if serde_json::from_str::<serde_json::Value>(&line)
         .is_ok_and(|request| request["op"] == "coordinator_runner_ops")
     {
@@ -226,6 +248,7 @@ pub async fn thread_op(
             | ViewRequest::ThreadView { .. }
             | ViewRequest::ThreadTrajectory { .. }
             | ViewRequest::ThreadWorkers { .. }
+            | ViewRequest::ThreadContext { .. }
             | ViewRequest::ThreadRoot { .. }
             | ViewRequest::ArtifactsList { .. }
             | ViewRequest::ArtifactResolve { .. }
@@ -235,10 +258,7 @@ pub async fn thread_op(
             | ViewRequest::ActiveAgents
             | ViewRequest::Workspaces
             | ViewRequest::UsageReport { .. }),
-        )) => match EngineViews::local(views_root.to_path_buf())
-            .view(request)
-            .await
-        {
+        )) => match views().view(request).await {
             Ok(output) => Reply::View(output),
             Err(err) => Reply::Error {
                 message: err.message,
@@ -318,6 +338,7 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "thread_view",
     "thread_trajectory",
     "thread_workers",
+    "thread_context",
     "thread_root",
     "artifacts_list",
     "artifact_resolve",
@@ -338,6 +359,7 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "coordinator_feedback_mark",
     "coordinator_open_ordinary_thread",
     "coordinator_last_user_message",
+    "coordinator_service_config",
 ];
 
 /// A coordinator's `record_delivery`, under the thread's run lease when it
