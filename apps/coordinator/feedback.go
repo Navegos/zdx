@@ -5,7 +5,6 @@ package coordinator
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -141,6 +140,19 @@ func (s *Server) feedbackSubmit(ctx context.Context, conn net.Conn, line []byte)
 			return
 		}
 	}
+	s.mu.Lock()
+	th := s.threads[p.ThreadID]
+	if th == nil {
+		th = &threadState{}
+		s.threads[p.ThreadID] = th
+	}
+	th.feedback++
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		th.feedback--
+		s.mu.Unlock()
+	}()
 	if err := s.markFeedback(ctx, p, true); err != nil {
 		s.unmarkFeedback(p)
 		write(conn, errorReply("internal", "%v", err))
@@ -198,8 +210,7 @@ func (s *Server) unmarkFeedback(p feedbackPrepared) {
 
 // enqueue queues an unfollowed submit (follow none, delivery queue, no
 // rerun), as submit does: the turn of a routed one is held for the
-// renderer subscribed as it starts. Unlike submit, it refuses a thread
-// another run holds, as the engine service refuses any submit then.
+// renderer subscribed as it starts.
 func (s *Server) enqueue(ctx context.Context, req submitRequest) map[string]any {
 	if why := req.refusal(); why != "" {
 		return errorReply("invalid", "%s", why)
@@ -207,7 +218,7 @@ func (s *Server) enqueue(ctx context.Context, req submitRequest) map[string]any 
 	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Images: req.Images, Client: "service", Route: req.Route,
 		Profile: !req.Ordinary, Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
 	if t.Profile {
-		if refusal := s.openProfileThread(t, nil); refusal != nil {
+		if refusal := s.openProfileThread(t, nil, nil); refusal != nil {
 			return refusal
 		}
 	}
@@ -221,23 +232,17 @@ func (s *Server) enqueue(ctx context.Context, req submitRequest) map[string]any 
 		s.mu.Unlock()
 		return errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued)
 	}
-	// The engine service takes the run lease when it accepts the input, so
-	// a thread another run holds (a chat TUI, `zdx exec`) is a `conflict`
-	// and nothing is queued. A thread with work here holds it already.
-	if th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining {
-		lease, err := lockLease(s.Home, t.ThreadID)
-		if err != nil {
-			s.mu.Unlock()
-			if errors.Is(err, errBusy) {
-				return errorReply("conflict", "thread %s is busy: another run holds this thread's run lease", t.ThreadID)
-			}
-			return errorReply("internal", "%v", err)
-		}
-		lease.Close()
+	// The run lease is taken when the input is accepted, as in submit: a
+	// thread another run holds (a chat TUI, `zdx exec`) is a `conflict`
+	// and nothing is queued.
+	if refusal := s.acceptLease(th, t.ThreadID); refusal != nil {
+		s.mu.Unlock()
+		return refusal
 	}
 	s.mu.Unlock()
 	t, in, err := Accept(t)
 	if err != nil {
+		s.releaseIdleLease(th)
 		return errorReply("invalid", "%v", err)
 	}
 	s.mu.Lock()

@@ -336,6 +336,8 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "record_delivery",
     "coordinator_feedback_prepare",
     "coordinator_feedback_mark",
+    "coordinator_open_ordinary_thread",
+    "coordinator_last_user_message",
 ];
 
 /// A coordinator's `record_delivery`, under the thread's run lease when it

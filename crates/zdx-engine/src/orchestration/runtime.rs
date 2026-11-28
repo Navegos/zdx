@@ -1843,7 +1843,14 @@ fn settle_steers(entry: &mut ThreadEntry, running: &Running) -> Vec<u64> {
 /// Opens (or creates) an ordinary agent thread and returns its id. A new
 /// thread is written with its root (and `model`), so it groups by project and
 /// no submit of another kind can claim the id.
-fn open_ordinary_thread(
+/// Opens an ordinary thread for a submit, creating it (with `model`) when
+/// it does not exist.
+///
+/// # Errors
+/// `conflict` for a persistent-profile thread or a lease another run
+/// holds while it is created; `invalid` for a model on an existing thread
+/// or an undefined mode.
+pub fn open_ordinary_thread(
     thread_id: Option<&str>,
     root: &Path,
     model: Option<&str>,
