@@ -974,8 +974,6 @@ pub struct Reconciled {
     pub wrote_failure: bool,
     pub last_user: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub final_text: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
@@ -986,9 +984,6 @@ pub enum ReconciledState {
     /// the runner stopped before it recorded the message, so no model
     /// request or tool ran.
     NotRecorded,
-    /// The message is saved and an assistant answer is its turn's last
-    /// event.
-    Answered,
     /// The message is saved and the turn ended failed (its `turn_failed`
     /// notice), or this call saved that failure.
     Failed,
@@ -998,7 +993,10 @@ pub enum ReconciledState {
     /// message follows it: nothing is written.
     Superseded,
     /// The thread does not say (a cut last line, an unreadable line, turn
-    /// events without the message, another message where it should be).
+    /// events without the message, another message where it should be, or
+    /// an assistant message as the turn's last line: a completed turn has
+    /// no end line, and a tool round cut while it was written looks the
+    /// same, so it is no evidence the turn finished).
     Unknown,
 }
 
@@ -1055,7 +1053,6 @@ fn classify(bytes: &[u8], since: usize, text: &str) -> Reconciled {
         state,
         wrote_failure: false,
         last_user,
-        final_text: None,
         reason: reason.map(str::to_string),
     };
     let unknown = |reason: &str| result(ReconciledState::Unknown, false, Some(reason));
@@ -1111,11 +1108,16 @@ fn classify(bytes: &[u8], since: usize, text: &str) -> Reconciled {
     let last_user = end == turn.len();
     let outcome = turn[1..end].last().copied();
     match outcome {
-        Some(ThreadEvent::Message { role, text, .. }) if role == "assistant" => {
-            let mut found = result(ReconciledState::Answered, last_user, None);
-            found.final_text = Some(text.clone());
-            found
-        }
+        // Not evidence the turn finished: a completed turn writes no end
+        // line, and a runner killed between the text and the tool calls of
+        // one round leaves the same last line.
+        Some(ThreadEvent::Message { role, .. }) if role == "assistant" => result(
+            ReconciledState::Unknown,
+            last_user,
+            Some(
+                "the turn's last line is an assistant message, which does not show the turn finished (a tool round cut while it was written looks the same)",
+            ),
+        ),
         Some(ThreadEvent::Notice { kind, .. }) if *kind == zdx_types::NoticeKind::TurnFailed => {
             result(ReconciledState::Failed, last_user, None)
         }
@@ -1487,7 +1489,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one table of stop points
     fn classify_finds_the_turns_outcome() {
-        use ReconciledState::{Answered, Failed, Interrupted, NotRecorded, Superseded, Unknown};
+        use ReconciledState::{Failed, Interrupted, NotRecorded, Superseded, Unknown};
         let meta = serde_json::json!({"type": "meta", "schema_version": 1, "ts": "t"});
         let usage = serde_json::json!({"type": "usage", "input_tokens": 1, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "ts": "t"});
         let tool_use = serde_json::json!({"type": "tool_use", "id": "a", "name": "Bash", "input": {}, "ts": "t"});
@@ -1523,18 +1525,34 @@ mod tests {
                 Some(NO_OUTCOME)
             );
         }
-        let answered = state(
-            &[
+        // An assistant message last is no evidence of a final answer: the
+        // same lines are left by a round cut between its text and its tool
+        // calls. A round whose tool calls were written has no outcome.
+        for last in [
+            vec![
                 message("user", "NEW"),
                 usage.clone(),
                 message("assistant", "NEW-ANSWER"),
             ],
+            vec![
+                message("user", "NEW"),
+                message("assistant", "NEW-ANSWER"),
+                message("user", "LATER"),
+            ],
+        ] {
+            let found = state(&last, "NEW");
+            assert_eq!(found.state, Unknown, "{last:?}");
+            assert!(found.reason.unwrap().contains("assistant message"));
+        }
+        let with_call = state(
+            &[
+                message("user", "NEW"),
+                message("assistant", "LOOKING"),
+                tool_use.clone(),
+            ],
             "NEW",
         );
-        assert_eq!(
-            (answered.state, answered.final_text.as_deref()),
-            (Answered, Some("NEW-ANSWER"))
-        );
+        assert_eq!(with_call.reason.as_deref(), Some(NO_OUTCOME));
         let done = state(&[message("user", "NEW"), failed.clone()], "NEW");
         assert_eq!((done.state, done.reason), (Failed, None));
         assert_eq!(

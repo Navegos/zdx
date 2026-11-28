@@ -399,7 +399,7 @@ func TestGoWriteToAGoneReaderWroteNothing(t *testing.T) {
 // reconciled is a fake runner's reconcile answer.
 func reconciled(state string, wrote, lastUser bool, protocol int) string {
 	line, _ := json.Marshal(map[string]any{"reconciled": map[string]any{
-		"protocol": protocol, "state": state, "wrote_failure": wrote, "last_user": lastUser, "final_text": "SAVED-ANSWER", "reason": "synthetic",
+		"protocol": protocol, "state": state, "wrote_failure": wrote, "last_user": lastUser, "reason": "synthetic",
 	}})
 	return "printf '%s\\n' '" + string(line) + "'"
 }
@@ -416,13 +416,13 @@ func TestARunnerThatStoppedAfterTheGoIsReconciled(t *testing.T) {
 		reason    string
 	}{
 		"nothing saved":     {reconciled("not_recorded", false, true, 2), NotStarted, "nothing of the turn ran"},
-		"answer saved":      {reconciled("answered", false, true, 2), Saved, ""},
+		"answer last":       {reconciled("unknown", false, true, 2), Ambiguous, "does not say"},
 		"message saved":     {reconciled("failed", true, true, 2), Recorded, "its failure was saved"},
 		"failure saved":     {reconciled("failed", false, true, 2), Recorded, "ended failed"},
 		"later message":     {reconciled("superseded", false, false, 2), Recorded, "a later message follows"},
 		"thread unclear":    {reconciled("unknown", false, false, 2), Ambiguous, "does not say"},
-		"other protocol":    {reconciled("answered", false, true, 1), Ambiguous, "child protocol 1"},
-		"unknown state":     {reconciled("from_the_future", false, true, 2), Ambiguous, "unknown state"},
+		"other protocol":    {reconciled("failed", false, true, 1), Ambiguous, "child protocol 1"},
+		"unknown state":     {reconciled("answered", false, true, 2), Ambiguous, "unknown state"},
 		"unreadable answer": {"echo nonsense", Ambiguous, "cannot be read"},
 		"cannot reconcile":  {"exit 2", Ambiguous, "cannot reconcile"},
 	}
@@ -450,16 +450,9 @@ func TestARunnerThatStoppedAfterTheGoIsReconciled(t *testing.T) {
 			if !strings.Contains(f.read("rinput.json"), `"text":"hello"`) {
 				t.Fatalf("reconcile input %s", f.read("rinput.json"))
 			}
-			inputs, _ := Inputs(f.home)
-			if c.result == Saved {
-				if len(inputs) != 0 || out.FinalText != "SAVED-ANSWER" || out.Status != "answered" {
-					t.Fatalf("a saved answer keeps no input: %+v %+v", inputs, out)
-				}
-			} else {
-				in := f.kept(c.result)
-				if in.SinceLines == nil || *in.SinceLines != 3 {
-					t.Fatalf("since %v", in.SinceLines)
-				}
+			in := f.kept(c.result)
+			if in.SinceLines == nil || *in.SinceLines != 3 {
+				t.Fatalf("since %v", in.SinceLines)
 			}
 			f.clean()
 		})
@@ -510,10 +503,10 @@ func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T)
 		reconcile string
 		result    string
 	}{
-		"a later message":  {reconciled("failed", false, false, 2), Recorded},
-		"already answered": {reconciled("answered", false, true, 2), Saved},
-		"thread unclear":   {reconciled("unknown", false, false, 2), Ambiguous},
-		"cannot check":     {"exit 2", Recorded},
+		"a later message": {reconciled("failed", false, false, 2), Recorded},
+		"answer last":     {reconciled("unknown", false, true, 2), Ambiguous},
+		"thread unclear":  {reconciled("unknown", false, false, 2), Ambiguous},
+		"cannot check":    {"exit 2", Recorded},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newFixture(t)
@@ -525,9 +518,7 @@ func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T)
 			if f.exists("args") {
 				t.Fatal("the rerun ran")
 			}
-			if c.result != Saved {
-				f.kept(c.result)
-			}
+			f.kept(c.result)
 		})
 	}
 }
@@ -553,13 +544,13 @@ func TestReconcileAndDiscard(t *testing.T) {
 	if err := save(f.home, late); err != nil {
 		t.Fatal(err)
 	}
-	runner := f.runnerWith("exit 0\n", reconciled("answered", false, true, 2))
+	runner := f.runnerWith("exit 0\n", reconciled("unknown", false, true, 2))
 	out, err = Reconcile(context.Background(), Turn{Home: f.home, Runner: runner}, "bbbb")
-	if err != nil || out.Result != Saved {
+	if err != nil || out.Result != Ambiguous {
 		t.Fatalf("%+v %v", out, err)
 	}
-	if _, err := LoadInput(f.home, "bbbb"); err == nil {
-		t.Fatal("a reconciled answer keeps its input")
+	if in, err := LoadInput(f.home, "bbbb"); err != nil || in.State != StateAmbiguous {
+		t.Fatalf("%+v %v", in, err)
 	}
 	failedLine := `{"event":{"type":"turn_finished","status":{"status":"failed","message":"synthetic provider error"},"final_text":"","messages":[],"prior_message_count":0}}`
 	out = run1(t, f.turn(f.runner(helloAndGo+"printf '%s\\n' '"+failedLine+"' '\"persisted\"'\n")))

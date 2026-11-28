@@ -12,8 +12,9 @@
 // reconcile-turn`, Reconcile): a message it never saved leaves the input
 // not_started (sent again as a new message); a saved message whose turn has
 // no answer gets its failure saved and leaves the input recorded (answered
-// again only by an explicit rerun, which sends no new message); a saved
-// answer removes the input; anything else stays ambiguous.
+// again only by an explicit rerun, which sends no new message); anything
+// else stays ambiguous, a saved answer the runner did not report included:
+// the thread has no line that shows a turn finished.
 //
 // Not in this slice: persistent-profile turns and their thread controls,
 // steering, images, routes and delivery holds, queues, and any fallback
@@ -338,8 +339,6 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		switch {
 		case err != nil:
 			return keep(t, in, StateRecorded, "the rerun did not start: could not check the thread: "+err.Error())
-		case rec.State == recAnswered:
-			return settle(t, in, rec, nil, true)
 		case !rec.LastUser || (rec.State != recFailed && rec.State != recInterrupted):
 			out := settle(t, in, rec, nil, true)
 			out.Reason = "the rerun did not start: " + out.Reason

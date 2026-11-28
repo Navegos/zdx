@@ -25,14 +25,12 @@ type Reconciled struct {
 	State        string `json:"state"`
 	WroteFailure bool   `json:"wrote_failure"`
 	LastUser     bool   `json:"last_user"`
-	FinalText    string `json:"final_text"`
 	Reason       string `json:"reason"`
 }
 
 // Reconciled states.
 const (
 	recNotRecorded = "not_recorded"
-	recAnswered    = "answered"
 	recFailed      = "failed"
 	recInterrupted = "interrupted"
 	recSuperseded  = "superseded"
@@ -117,7 +115,7 @@ func reconcileLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Rec
 		return Reconciled{}, fmt.Errorf("the runner reconciled with child protocol %d, this coordinator %d", rec.Protocol, Protocol)
 	}
 	switch rec.State {
-	case recNotRecorded, recAnswered, recFailed, recInterrupted, recSuperseded, recUnknown:
+	case recNotRecorded, recFailed, recInterrupted, recSuperseded, recUnknown:
 	default:
 		return Reconciled{}, fmt.Errorf("the runner reconciled to an unknown state %q", rec.State)
 	}
@@ -136,11 +134,6 @@ func settle(t Turn, in Input, rec Reconciled, err error, messageSaved bool) Outc
 			return keep(t, in, StateAmbiguous, "the saved message is no longer where it was in the thread")
 		}
 		return keep(t, in, StateNotStarted, "the runner stopped before it saved the message; nothing of the turn ran")
-	case recAnswered:
-		return saved(t, in, &finished{Status: struct {
-			Status  string `json:"status"`
-			Message string `json:"message"`
-		}{Status: "answered"}, FinalText: rec.FinalText})
 	case recFailed, recInterrupted, recSuperseded:
 		reason := "the message is saved and its turn ended " + rec.State + " without an answer; part of it may have run"
 		if rec.WroteFailure {
@@ -158,7 +151,9 @@ func settle(t Turn, in Input, rec Reconciled, err error, messageSaved bool) Outc
 // without a saved outcome (pending or ambiguous), with runner (or the one
 // it was taken with), under the thread's run lease. It never runs a turn;
 // it may save the turn's failure after its saved message. Calling it
-// again changes nothing more.
+// again changes nothing more. The thread alone never shows a turn
+// answered (a completed turn writes no end line), so a turn whose last line
+// is an answer stays ambiguous: check the thread, then Discard.
 func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 	in, err := LoadInput(t.Home, id)
 	if err != nil {

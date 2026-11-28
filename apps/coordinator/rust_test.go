@@ -309,26 +309,41 @@ func TestRealReconcileOfARunnerThatStoppedBeforeTheMessage(t *testing.T) {
 
 // The answer is saved but the coordinator never learns it: the runner is
 // killed as it reports turn_finished, or the coordinator stops before it
-// removes the input (a pending input left behind). Reconciliation finds
-// the saved answer: the input is removed, nothing runs again, and the
-// thread holds one message and one answer.
-func TestRealReconcileFindsASavedAnswer(t *testing.T) {
+// removes the input (a pending input left behind). The thread's last line
+// is the answer, which does not show the turn finished (a tool round cut
+// mid-write looks the same): the input stays ambiguous, nothing runs
+// again, the thread is unchanged, a retry is refused, and Discard drops
+// it.
+func TestRealReconcileKeepsAnUnreportedAnswerAmbiguous(t *testing.T) {
 	runner := realRunner(t)
+	check := func(t *testing.T, h *realHome, out Outcome, before string) {
+		t.Helper()
+		if out.Result != Ambiguous || !strings.Contains(out.Reason, "assistant message") {
+			t.Fatalf("%+v", out)
+		}
+		if h.threadBytes() != before || h.count() != 1 {
+			t.Fatalf("reconciling changed the thread or ran a request (%d)", h.count())
+		}
+		if got := strings.Join(h.saved(), "|"); got != "user:hello|assistant:ANSWER-1" {
+			t.Fatalf("saved %q", got)
+		}
+		if _, err := Retry(context.Background(), h.turn(runner, ""), out.Input, true); err == nil {
+			t.Fatal("an ambiguous input was sent again")
+		}
+		if err := Discard(h.home, out.Input); err != nil {
+			t.Fatal(err)
+		}
+		if h.threadBytes() != before {
+			t.Fatal("discard changed the thread")
+		}
+		h.clean()
+	}
 	t.Run("runner killed at turn_finished", func(t *testing.T) {
 		h := newRealHome(t, nil)
 		killer := h.script("case \" $* \" in *\" chat-turn \"*) ;; *) exec '" + runner + "' \"$@\";; esac\n" +
 			"exec /usr/bin/python3 -c '\nimport os, signal, subprocess, sys\np = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, pass_fds=(3,))\nfor line in p.stdout:\n    if b\"turn_finished\" in line:\n        os.kill(p.pid, signal.SIGKILL)\n        os._exit(0)\n    sys.stdout.buffer.write(line); sys.stdout.flush()\n' '" + runner + "' \"$@\"\n")
 		out := run1(t, h.turn(killer, "hello"))
-		if out.Result != Saved || out.Status != "answered" || out.FinalText != "ANSWER-1" {
-			t.Fatalf("%+v", out)
-		}
-		if inputs, _ := Inputs(h.home); len(inputs) != 0 {
-			t.Fatalf("kept %+v", inputs)
-		}
-		if got := strings.Join(h.saved(), "|"); got != "user:hello|assistant:ANSWER-1" || h.count() != 1 {
-			t.Fatalf("saved %q, requests %d", got, h.count())
-		}
-		h.clean()
+		check(t, h, out, h.threadBytes())
 	})
 	t.Run("coordinator stopped before cleanup", func(t *testing.T) {
 		h := newRealHome(t, nil)
@@ -344,15 +359,10 @@ func TestRealReconcileFindsASavedAnswer(t *testing.T) {
 		}
 		before := h.threadBytes()
 		out, err := Reconcile(context.Background(), Turn{Home: h.home, Env: h.env}, "cafe")
-		if err != nil || out.Result != Saved || out.FinalText != "ANSWER-1" {
-			t.Fatalf("%+v %v", out, err)
+		if err != nil {
+			t.Fatal(err)
 		}
-		if _, err := LoadInput(h.home, "cafe"); err == nil {
-			t.Fatal("the input is still kept")
-		}
-		if h.threadBytes() != before || h.count() != 1 {
-			t.Fatal("reconciling a saved answer changed the thread or ran a request")
-		}
+		check(t, h, out, before)
 	})
 }
 
