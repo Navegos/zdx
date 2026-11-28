@@ -4,12 +4,14 @@ package coordinator
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -20,9 +22,14 @@ import (
 
 // Capabilities this server reports in `status`. A client checks a
 // capability before it uses an operation, so everything it does not list
-// (catalogs, views, update_thread, holds, workers, …) is never sent; an
-// operation sent anyway gets an `invalid` error that names it.
-var Capabilities = []string{"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread"}
+// (views, reopen, generate, holds, workers, …) is never sent; an operation
+// sent anyway gets an `invalid` error that names it. `catalog` and
+// `update_thread` are answered by the runner (`zdx engine thread-op`), with
+// the engine service's own functions.
+var Capabilities = []string{"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread", "catalog", "update_thread"}
+
+// ThreadOpTimeout bounds one runner-answered catalog or update_thread.
+const ThreadOpTimeout = 30 * time.Second
 
 // MaxQueued bounds the inputs one thread waits with behind its running
 // turn; a submit past it is refused with `busy`.
@@ -47,6 +54,9 @@ type Server struct {
 	nextID  uint64
 	threads map[string]*threadState
 	subs    map[*subscriber]struct{}
+	// draining are runners whose turn is saved and who still wait for
+	// their background commands; they hold no lease.
+	draining map[chan struct{}]func()
 }
 
 type threadState struct {
@@ -147,6 +157,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	if s.threads == nil {
 		s.threads = map[string]*threadState{}
 		s.subs = map[*subscriber]struct{}{}
+		s.draining = map[chan struct{}]func(){}
 	}
 	s.mu.Unlock()
 	go func() {
@@ -197,10 +208,38 @@ func (s *Server) drain() {
 		}
 		s.mu.Unlock()
 		if !busy {
-			return
+			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	// Runners still waiting for background commands stop with the server,
+	// as the Rust service's children stop with it.
+	s.mu.Lock()
+	var waits []chan struct{}
+	for done, stop := range s.draining {
+		stop()
+		waits = append(waits, done)
+	}
+	s.mu.Unlock()
+	for _, done := range waits {
+		<-done
+	}
+}
+
+// detach tracks a saved turn's runner that waits for its background
+// commands, until it exits.
+func (s *Server) detach(stop func(), done <-chan struct{}) {
+	key := make(chan struct{})
+	s.mu.Lock()
+	s.draining[key] = stop
+	s.mu.Unlock()
+	go func() {
+		<-done
+		s.mu.Lock()
+		delete(s.draining, key)
+		s.mu.Unlock()
+		close(key)
+	}()
 }
 
 func (s *Server) handle(ctx context.Context, conn net.Conn) {
@@ -229,8 +268,10 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.subscribe(ctx, conn, r, line)
 	case "cancel":
 		s.cancelOp(conn, line)
+	case "catalog", "update_thread":
+		s.threadOp(ctx, conn, line)
 	default:
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, and cancel)", head.Op))
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, catalog, and update_thread)", head.Op))
 	}
 }
 
@@ -437,6 +478,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			finished = finished || head.Type == "turn_finished"
 			s.emit(threadID, q.id, turnID, map[string]any{"type": "agent", "thread_id": threadID, "turn_id": turnID, "event": ev})
 		}
+		q.turn.Detach = s.detach
 		out := RunAccepted(turnCtx, q.turn, q.input)
 		cancelled := turnCtx.Err() != nil
 		cancel()
@@ -608,4 +650,37 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 		dropped = []uint64{}
 	}
 	write(conn, map[string]any{"reply": "cancelled", "thread_id": req.ThreadID, "cancelled_turn": cancelledTurn, "dropped_inputs": dropped})
+}
+
+// threadOp has the runner answer a catalog or update_thread request line
+// (`zdx engine thread-op`): the engine service's own functions, so the
+// answer, and any metadata write (under the thread file's lock), are
+// Rust's. The reply line is relayed as the runner printed it.
+func (s *Server) threadOp(ctx context.Context, conn net.Conn, line []byte) {
+	ctx, cancel := context.WithTimeout(ctx, ThreadOpTimeout)
+	defer cancel()
+	if err := runnable(s.Runner); err != nil {
+		write(conn, errorReply("internal", "%v", err))
+		return
+	}
+	cmd := exec.CommandContext(ctx, s.Runner, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol))
+	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})
+	cmd.Stdin = bytes.NewReader(append(append([]byte(nil), line...), '\n'))
+	var stdout bytes.Buffer
+	stderr := &tail{}
+	cmd.Stdout, cmd.Stderr = &stdout, stderr
+	if err := cmd.Run(); err != nil {
+		write(conn, errorReply("internal", "the runner cannot answer this: %v: %s", err, stderr.lines(3)))
+		return
+	}
+	reply := bytes.TrimSpace(stdout.Bytes())
+	var head struct {
+		Reply string `json:"reply"`
+	}
+	if json.Unmarshal(reply, &head) != nil || head.Reply == "" || bytes.ContainsRune(reply, '\n') {
+		write(conn, errorReply("internal", "the runner's answer cannot be read"))
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, _ = conn.Write(append(reply, '\n'))
 }

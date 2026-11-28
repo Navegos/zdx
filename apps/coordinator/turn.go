@@ -89,6 +89,11 @@ type Turn struct {
 	// Emit gets each agent event of the turn, in order, as the runner wrote
 	// it (one `event` object).
 	Emit func(json.RawMessage)
+	// Detach, when set, lets a saved turn's runner wait for its background
+	// commands after the attempt returns (the lease is free by then):
+	// Detach gets stop (ends its process group) and done (closed once it
+	// exited and its turn files are removed). Unset, the attempt waits.
+	Detach func(stop func(), done <-chan struct{})
 }
 
 // Outcome is how a turn ended for the coordinator.
@@ -377,7 +382,12 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
-	defer files.remove()
+	detached := false
+	defer func() {
+		if !detached {
+			files.remove()
+		}
+	}()
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
@@ -500,10 +510,24 @@ relay:
 		// The runner closed its copy of the lease before "persisted"; it
 		// may still wait for its background commands.
 		lease.Close()
-		for range lines {
+		reap := func() {
+			for range lines {
+			}
+			<-readDone
+			_ = cmd.Wait()
 		}
-		<-readDone
-		_ = cmd.Wait()
+		if t.Detach == nil {
+			reap()
+			return saved(t, in, done)
+		}
+		detached = true
+		exited := make(chan struct{})
+		go func() {
+			reap()
+			files.remove()
+			close(exited)
+		}()
+		t.Detach(func() { kill(cmd) }, exited)
 		return saved(t, in, done)
 	}
 	stop()

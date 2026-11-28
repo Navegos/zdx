@@ -262,8 +262,8 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
 	}
 	for line, why := range map[string]string{
-		`{"op":"catalog","kind":"picker"}`:                                             `does not serve "catalog"`,
-		`{"op":"update_thread","thread_id":"thread-1"}`:                                `does not serve "update_thread"`,
+		`{"op":"generate","kind":"title","text":"x"}`:                                  `does not serve "generate"`,
+		`{"op":"release","thread_id":"thread-1","turn_id":1}`:                          `does not serve "release"`,
 		`{"op":"thread_view","thread_id":"thread-1"}`:                                  `does not serve "thread_view"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:                              `does not serve "record_delivery"`,
 		`{"op":"subscribe","renderer":true}`:                                           "only a plain subscription",
@@ -335,3 +335,69 @@ func TestServerDoesNotShareAHome(t *testing.T) {
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
+
+// catalog and update_thread are the runner's answers, relayed as it
+// printed them; a runner that cannot answer gets an internal error, never a
+// made-up reply.
+func TestServerRelaysTheRunnersThreadOps(t *testing.T) {
+	f := newFixture(t)
+	runner := f.script(`case " $* " in *" thread-op "*) ;; *) exit 9;; esac
+IFS= read -r line
+printf '%s' "$line" > "$DIR/op"
+printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
+`)
+	served(t, f, runner, nil)
+	reply := raw(t, f.home, `{"op":"catalog","kind":"picker","root":"/r"}`)
+	if body, _ := reply["body"].(map[string]any); reply["reply"] != "catalog" || body["from"] != "runner" {
+		t.Fatalf("%v", reply)
+	}
+	if f.read("op") != `{"op":"catalog","kind":"picker","root":"/r"}` {
+		t.Fatalf("the runner got %q", f.read("op"))
+	}
+	f.script("echo 'unrecognized subcommand' >&2\nexit 2\n")
+	reply = raw(t, f.home, `{"op":"update_thread","thread_id":"thread-1","title":"x"}`)
+	if reply["reply"] != "error" || reply["code"] != "internal" || !strings.Contains(reply["message"].(string), "unrecognized subcommand") {
+		t.Fatalf("%v", reply)
+	}
+	f.script("echo not-json\n")
+	if reply = raw(t, f.home, `{"op":"catalog","kind":"picker"}`); reply["reply"] != "error" || !strings.Contains(reply["message"].(string), "cannot be read") {
+		t.Fatalf("%v", reply)
+	}
+}
+
+// A saved turn whose runner still waits for its background commands does
+// not hold the thread: the next turn starts while it waits (it closed its
+// lease before "persisted"). Stopping the server stops it.
+func TestServerDoesNotWaitForABackgroundDrain(t *testing.T) {
+	f := newFixture(t)
+	runner := f.runner(helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
+exec 3>&-
+echo "saved $$" >> "$DIR/log"
+if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain ended" >> "$DIR/log"; fi
+`)
+	s, c := served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	for _, text := range []string{"one", "two"} {
+		if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	collect(t, sub, 2)
+	if elapsed := time.Since(start); elapsed > 15*time.Second {
+		t.Fatalf("the second turn waited for the first runner's drain (%v)", elapsed)
+	}
+	if strings.Count(f.read("log"), "saved") != 2 || strings.Contains(f.read("log"), "drain ended") {
+		t.Fatalf("log %q", f.read("log"))
+	}
+	s.mu.Lock()
+	draining := len(s.draining)
+	s.mu.Unlock()
+	if draining != 1 {
+		t.Fatalf("%d runners draining", draining)
+	}
+}
