@@ -129,7 +129,9 @@ i=0; while [ $i -lt 5 ] && [ ! -e "$DIR/hold" -o -e "$DIR/release" ]; do sleep 0
 while [ -e "$DIR/hold" ] && [ ! -e "$DIR/release" ]; do sleep 0.05; done
 printf '%s\n' "{\"event\":{\"type\":\"assistant_delta\",\"text\":\"$text\"}}"
 echo "end $text" >> "$DIR/log"
-printf '%s\n' "{\"event\":{\"type\":\"turn_finished\",\"status\":{\"status\":\"completed\"},\"final_text\":\"$text\",\"messages\":[],\"prior_message_count\":0}}" '"persisted"'
+printf '%s\n' "{\"event\":{\"type\":\"turn_finished\",\"status\":{\"status\":\"completed\"},\"final_text\":\"$text\",\"messages\":[],\"prior_message_count\":0}}"
+exec 3>&-
+printf '%s\n' '"persisted"'
 `
 
 // The chat client's round trip: two messages submitted back to back run as
@@ -272,7 +274,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"thread_context", "monitor_views", "feedback_submit", "artifact_views"} {
+	for _, capability := range []string{"thread_context", "feedback_submit"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -283,7 +285,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	for line, why := range map[string]string{
 		`{"op":"feedback_submit","thread_id":"thread-1"}`:           `does not serve "feedback_submit"`,
 		`{"op":"release","thread_id":"thread-1","turn_id":1}`:       "`holder` token",
-		`{"op":"monitor_snapshot"}`:                                 `does not serve "monitor_snapshot"`,
+		`{"op":"thread_context","thread_id":"thread-1"}`:            `does not serve "thread_context"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
 		`{"op":"subscribe","renderer":true,"thread_id":"thread-1"}`: "applies only to observers",
 		`not json`:                               "not a JSON object",

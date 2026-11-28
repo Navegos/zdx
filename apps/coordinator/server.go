@@ -43,6 +43,7 @@ var Capabilities = []string{
 	"touched_workers", "worker_mirror_route",
 	"prepare_image", "transcribe_audio", "prepare_photo",
 	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root", "generate",
+	"artifact_views", "monitor_views",
 }
 
 // runnerOps are the operations the runner answers as they are: catalogs
@@ -70,7 +71,13 @@ const HelperTimeout = 5 * time.Minute
 
 // longOps are the runner-answered operations bounded by their own timeout
 // instead of ThreadOpTimeout.
-var longOps = map[string]time.Duration{"transcribe_audio": TranscribeTimeout, "generate": HelperTimeout}
+var longOps = map[string]time.Duration{"transcribe_audio": TranscribeTimeout, "generate": HelperTimeout,
+	"artifact_canonical": CanonicalTimeout}
+
+// CanonicalTimeout bounds an artifact_canonical, its wait for an image read
+// slot included, as the bot's client does (shared protocol
+// CanonicalTimeout: Rust's normalization waits up to a minute for a slot).
+const CanonicalTimeout = 2 * time.Minute
 
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
@@ -118,6 +125,9 @@ type Server struct {
 	// startup runs the reconciliation of inputs stopped coordinators left
 	// (startup.go).
 	startup sync.WaitGroup
+	// views: what the artifact and monitor views keep in process
+	// (views.go).
+	views viewState
 	// prepared is set by Prepare: the workers' mirror topics its check
 	// read.
 	prepared map[string]*workerMirror
@@ -168,15 +178,17 @@ func (s *Server) Prepare(ctx context.Context) error {
 }
 
 // relayedOps are the engine-service operations this server has the
-// runner answer: runnerOps, the thread views, the delete of a
+// runner answer: runnerOps, the thread, artifact, and monitor views, the delete of a
 // reset_thread, and the write of a record_delivery.
 func relayedOps() []string {
 	ops := []string{"reset_thread", "record_delivery"}
 	for op := range runnerOps {
 		ops = append(ops, op)
 	}
-	for op := range threadViews {
-		ops = append(ops, op)
+	for _, views := range []map[string]bool{threadViews, artifactViews, monitorViews} {
+		for op := range views {
+			ops = append(ops, op)
+		}
 	}
 	slices.Sort(ops)
 	return ops
@@ -486,6 +498,16 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	case "update_thread":
 		s.updateThread(ctx, conn, line)
 	default:
+		if artifactViews[head.Op] || monitorViews[head.Op] {
+			opCtx := ctx
+			if limit, ok := longOps[head.Op]; ok {
+				var cancel context.CancelFunc
+				opCtx, cancel = context.WithTimeout(context.WithValue(ctx, longOp{}, true), limit)
+				defer cancel()
+			}
+			s.viewOp(opCtx, conn, head.Op, line)
+			return
+		}
 		if threadViews[head.Op] || runnerOps[head.Op] {
 			opCtx := ctx
 			if limit, ok := longOps[head.Op]; ok {
@@ -498,7 +520,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			s.threadOp(opCtx, conn, line)
 			return
 		}
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, reset_thread, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, the media operations, set_chat_model, topic_start, btw_seed, thread_root, and the thread views)", head.Op))
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, reset_thread, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, the media operations, set_chat_model, topic_start, btw_seed, generate, thread_root, and the thread, artifact, and monitor views)", head.Op))
 	}
 }
 
