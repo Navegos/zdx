@@ -130,10 +130,51 @@ enum Effect {
     CloseSteer { thread_id: String },
 }
 
+/// The worker exec contract between a Go coordinator and this build: the
+/// coordinator runs its workers' prompts as `zdx exec --worker-exec N` of
+/// this binary and reads their `worker_activity` lines, and asks this
+/// build to decide on those workers (`thread-op --worker-exec N`, a profile
+/// turn's child input `worker_exec`). Every process it starts for workers
+/// checks the number before it does anything, so a runner that cannot run
+/// the coordinator's workers refuses at once: a build from before the
+/// contract rejects the unknown argument or field, a build with another
+/// number refuses here. Bump it with any change a coordinator's workers
+/// depend on: the exec arguments or lines, or the worker operations'
+/// requests and answers.
+pub const WORKER_EXEC: u32 = 1;
+
+/// Refuses a worker exec contract that is not this build's
+/// ([`WORKER_EXEC`]), and none where one is required.
+///
+/// # Errors
+/// When `version` is not this build's.
+pub fn check_worker_exec(version: Option<u32>) -> Result<()> {
+    match version {
+        Some(WORKER_EXEC) => Ok(()),
+        Some(other) => bail!(
+            "this build runs a Go coordinator's workers with worker exec {WORKER_EXEC}, the coordinator {other}"
+        ),
+        None => bail!(
+            "this request decides on a Go coordinator's workers: pass --worker-exec {WORKER_EXEC}"
+        ),
+    }
+}
+
 /// The answer to a coordinator's request line, or `None` when the line is
 /// not one (the caller then reads it as an engine-service request).
-pub async fn answer(line: &str) -> Option<Value> {
+/// `worker_exec` is the thread-op's `--worker-exec`: the requests that
+/// decide on workers need this build's.
+pub async fn answer(line: &str, worker_exec: Option<u32>) -> Option<Value> {
     let op = serde_json::from_str::<CoordinatorOp>(line).ok()?;
+    let checked = match op {
+        CoordinatorOp::ThreadControl { .. } | CoordinatorOp::WorkerControl { .. } => {
+            check_worker_exec(worker_exec)
+        }
+        _ => Ok(()),
+    };
+    if let Err(err) = checked {
+        return Some(json!({"reply": "error", "message": format!("{err:#}"), "code": null}));
+    }
     Some(match run(op).await {
         Ok(reply) => reply,
         Err(err) => json!({
@@ -757,5 +798,34 @@ impl PlannedWorkers {
         };
         planned.enqueue(&owner, worker_thread_id, message, None);
         Ok(planned.managed(worker_thread_id).cloned().expect("managed"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The requests that decide on a coordinator's workers run only with
+    /// this build's worker exec contract: none or another number is an
+    /// error answer before anything runs (the thread is never loaded).
+    #[tokio::test]
+    async fn worker_decisions_need_this_builds_worker_exec() {
+        let control = json!({"op": "coordinator_thread_control", "owner_thread_id": "no-such-thread",
+            "config_root": "/nonexistent", "tool": "Create_Thread", "input": {}, "next_prompt_id": 1})
+        .to_string();
+        let cancel = json!({"op": "coordinator_worker_control", "action": "cancel",
+            "worker_thread_id": "w", "next_prompt_id": 1})
+        .to_string();
+        for line in [&control, &cancel] {
+            for version in [None, Some(WORKER_EXEC + 1)] {
+                let reply = answer(line, version).await.expect("a coordinator op");
+                assert_eq!(reply["reply"], "error", "{reply}");
+                assert!(
+                    reply["message"].as_str().unwrap().contains("worker exec"),
+                    "{reply}"
+                );
+            }
+        }
+        assert!(check_worker_exec(Some(WORKER_EXEC)).is_ok());
     }
 }

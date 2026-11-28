@@ -18,6 +18,7 @@ import (
 const threadOpCase = `case " $* " in *" thread-op "*)
 IFS= read -r line
 printf '%s\n' "$line" >> "$DIR/ops"
+printf '%s\n' "$*" >> "$DIR/opargs"
 case "$line" in
 *coordinator_open_profile_thread*) echo '{"reply":"thread_opened","thread_id":"orc-1"}';;
 *coordinator_thread_control*) echo '{"reply":"thread_control","output":{"ok":true,"data":{"ran":true}},"created":null}';;
@@ -95,6 +96,9 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 	if profile, ok := input["profile"].([]any); !ok || len(profile) != 0 {
 		t.Fatalf("the turn carries its (no) workers: %v", input["profile"])
 	}
+	if input["worker_exec"] != float64(WorkerExec) {
+		t.Fatalf("a profile turn names the worker exec contract: %v", input["worker_exec"])
+	}
 	ops := strings.Split(strings.TrimSpace(f.read("ops")), "\n")
 	if len(ops) != 2 || !strings.Contains(ops[0], "coordinator_open_profile_thread") {
 		t.Fatalf("the thread is opened, then one call runs: %q", ops)
@@ -103,6 +107,12 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 	_ = json.Unmarshal([]byte(ops[1]), &call)
 	if call["op"] != "coordinator_thread_control" || call["owner_thread_id"] != "orc-1" || call["tool"] != "Get_Thread_Status" {
 		t.Fatalf("the call acts for the turn's thread: %v", call)
+	}
+	// The thread control goes with --worker-exec; opening the thread does
+	// not decide on workers.
+	opargs := strings.Split(strings.TrimSpace(f.read("opargs")), "\n")
+	if len(opargs) != 2 || strings.Contains(opargs[0], "--worker-exec") || !strings.Contains(opargs[1], "--worker-exec 1") {
+		t.Fatalf("thread-op arguments: %q", opargs)
 	}
 	replies := strings.Split(strings.TrimSpace(f.read("replies")), "\n")
 	if len(replies) != 2 || !strings.Contains(replies[0], `"id":1`) || !strings.Contains(replies[0], `"ran":true`) ||

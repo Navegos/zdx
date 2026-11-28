@@ -994,12 +994,28 @@ func (s *Server) threadOp(ctx context.Context, conn net.Conn, line []byte) {
 // record_delivery); interrupted writes a record with its pending items
 // unknown.
 func (s *Server) runThreadOp(ctx context.Context, line []byte, lease *os.File, interrupted bool) ([]byte, error) {
+	return s.runThreadOpWith(ctx, line, lease, interrupted, nil)
+}
+
+// runWorkerOp is runThreadOp for a request that decides on this
+// coordinator's workers: the runner gets `--worker-exec`, and one that
+// cannot run them refuses before it reads the request (a build from
+// before the flag rejects it).
+func (s *Server) runWorkerOp(ctx context.Context, line []byte) ([]byte, error) {
+	reply, err := s.runThreadOpWith(ctx, line, nil, false, []string{"--worker-exec", strconv.Itoa(WorkerExec)})
+	if err != nil {
+		return nil, fmt.Errorf("the runner %s did not answer a worker request of worker exec %d: %w", s.Runner, WorkerExec, err)
+	}
+	return reply, nil
+}
+
+func (s *Server) runThreadOpWith(ctx context.Context, line []byte, lease *os.File, interrupted bool, extra []string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, ThreadOpTimeout)
 	defer cancel()
 	if err := runnable(s.Runner); err != nil {
 		return nil, err
 	}
-	args := []string{"--root", s.Root, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol)}
+	args := append([]string{"--root", s.Root, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol)}, extra...)
 	if lease != nil {
 		args = append(args, "--run-lease-fd", "3")
 	}
@@ -1017,7 +1033,7 @@ func (s *Server) runThreadOp(ctx context.Context, line []byte, lease *os.File, i
 	stderr := &tail{}
 	cmd.Stdout, cmd.Stderr = &stdout, stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("the runner cannot answer this: %v: %s", err, stderr.lines(3))
+		return nil, fmt.Errorf("the runner cannot answer this: %v: %s", err, stderr.lines(8))
 	}
 	reply := bytes.TrimSpace(stdout.Bytes())
 	var head struct {

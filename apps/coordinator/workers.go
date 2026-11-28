@@ -410,7 +410,7 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 	s.mu.Unlock()
 	line, _ := json.Marshal(map[string]any{"op": "coordinator_thread_control", "owner_thread_id": threadID, "config_root": configRoot,
 		"tool": tool, "input": input, "workers": workers, "cancelling": cancelling, "steer_files": steerFiles, "mirrors": mirrors, "next_prompt_id": next})
-	reply, err := s.runThreadOp(context.Background(), line, nil, false)
+	reply, err := s.runWorkerOp(context.Background(), line)
 	if err != nil {
 		// The call may have written (a worker thread, a title): never run
 		// again; the tool says it failed.
@@ -572,7 +572,7 @@ func (s *Server) workerControl(action, workerID, prompt string) map[string]any {
 	s.mu.Unlock()
 	line, _ := json.Marshal(map[string]any{"op": "coordinator_worker_control", "action": action, "worker_thread_id": workerID,
 		"prompt": prompt, "workers": workers, "cancelling": cancelling, "mirrors": mirrors, "next_prompt_id": next})
-	reply, err := s.runThreadOp(context.Background(), line, nil, false)
+	reply, err := s.runWorkerOp(context.Background(), line)
 	if err != nil {
 		return errorReply("internal", "%v", err)
 	}
@@ -768,7 +768,7 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 	}
 	// The parent is the thread that queued this prompt, as in Rust (its
 	// owner may be another thread by now).
-	args = append(args, "--activity-kind", "worker", "--activity-parent-thread-id", p.Requester, "--worker-activity")
+	args = append(args, "--activity-kind", "worker", "--activity-parent-thread-id", p.Requester, "--worker-exec", strconv.Itoa(WorkerExec))
 	cmd := exec.Command(s.Runner, args...)
 	cmd.Dir = w.root
 	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})

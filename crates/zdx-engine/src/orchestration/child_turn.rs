@@ -160,6 +160,12 @@ struct ChildInput {
     /// coordinator serves only some); absent: every one of the profile's.
     #[serde(default)]
     thread_controls: Option<Vec<String>>,
+    /// A Go coordinator's profile turn: the worker exec contract it runs
+    /// its workers with (`coordinator_ops::WORKER_EXEC`). Another number
+    /// refuses the turn before anything runs, as a build from before the
+    /// field does (an unknown field); absent for the engine service.
+    #[serde(default)]
+    worker_exec: Option<u32>,
 }
 
 /// [`ChildInput`] as the service writes it.
@@ -208,6 +214,7 @@ impl From<LegacyChildInput> for ChildInput {
             client: input.client,
             profile: input.profile,
             thread_controls: None,
+            worker_exec: None,
         }
     }
 }
@@ -552,6 +559,7 @@ async fn run_in_child_unix(
         client,
         profile: (!ordinary).then_some(worker_snapshots),
         thread_controls: None,
+        worker_exec: None,
     };
 
     let mut injected: HashSet<String> = HashSet::new();
@@ -1016,7 +1024,11 @@ fn check_input(protocol: u32, bytes: &[u8]) -> Result<ChildInput> {
         protocol == CHILD_PROTOCOL,
         "this build speaks child protocol {CHILD_PROTOCOL}, the service {protocol}"
     );
-    serde_json::from_slice(bytes).context("parse the chat turn input")
+    let input: ChildInput = serde_json::from_slice(bytes).context("parse the chat turn input")?;
+    if input.worker_exec.is_some() {
+        super::coordinator_ops::check_worker_exec(input.worker_exec)?;
+    }
+    Ok(input)
 }
 
 /// Whether the service wrote the go as the first line of stdin; `false`
@@ -1516,6 +1528,20 @@ mod tests {
         assert!(check_input(2, unknown.as_bytes()).is_err());
         let missing = good.replace(r#""images":[],"#, "");
         assert!(check_input(2, missing.as_bytes()).is_err());
+        // A Go coordinator's profile turn names the worker exec contract
+        // it runs its workers with: only this build's runs.
+        let with = |n: u32| {
+            good.replace(
+                r#""profile":null"#,
+                &format!(r#""profile":[],"worker_exec":{n}"#),
+            )
+        };
+        let ours = super::super::coordinator_ops::WORKER_EXEC;
+        assert!(check_input(2, with(ours).as_bytes()).is_ok());
+        let other = check_input(2, with(ours + 1).as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(other.contains("worker exec"), "{other}");
     }
 
     /// The inputs of pilot services from before the check: the first one had

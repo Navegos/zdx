@@ -124,6 +124,7 @@ pub async fn thread_op(
     protocol: u32,
     run_lease_fd: Option<i32>,
     interrupted: bool,
+    worker_exec: Option<u32>,
 ) -> Result<()> {
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
@@ -134,11 +135,16 @@ pub async fn thread_op(
         protocol == CHILD_PROTOCOL,
         "this build speaks child protocol {CHILD_PROTOCOL}, the coordinator {protocol}"
     );
+    if worker_exec.is_some() {
+        zdx_engine::orchestration::coordinator_ops::check_worker_exec(worker_exec)?;
+    }
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
-    if let Some(reply) = zdx_engine::orchestration::coordinator_ops::answer(&line).await {
+    if let Some(reply) =
+        zdx_engine::orchestration::coordinator_ops::answer(&line, worker_exec).await
+    {
         println!("{}", serde_json::to_string(&reply)?);
         return Ok(());
     }

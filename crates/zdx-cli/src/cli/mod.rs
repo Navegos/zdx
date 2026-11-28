@@ -183,10 +183,12 @@ enum Commands {
         #[arg(long = "steer-file", hide = true, value_name = "PATH")]
         steer_file: Option<PathBuf>,
 
-        /// Internal: also write each tool call's worker activity as a
-        /// `{"type":"worker_activity",...}` line (a Go coordinator's worker).
-        #[arg(long = "worker-activity", hide = true)]
-        worker_activity: bool,
+        /// Internal: run as a Go coordinator's worker with this worker exec
+        /// contract (`coordinator_ops::WORKER_EXEC`): refuse any other
+        /// before running anything, and write each tool call's activity as
+        /// a `{"type":"worker_activity",...}` line.
+        #[arg(long = "worker-exec", hide = true, value_name = "N")]
+        worker_exec: Option<u32>,
     },
 
     /// Generate images with Gemini, `OpenAI`, or `OpenAI` Codex image models
@@ -528,6 +530,11 @@ enum EngineCommands {
         /// `unknown` (its deliverer went away mid-delivery)
         #[arg(long)]
         interrupted: bool,
+        /// The worker exec contract the coordinator runs its workers with
+        /// (`coordinator_ops::WORKER_EXEC`); required by the requests that
+        /// decide on workers, and refused when it is not this build's
+        #[arg(long, value_name = "N")]
+        worker_exec: Option<u32>,
     },
     /// Reconciles a chat turn whose runner stopped without a saved
     /// outcome (internal: a coordinator's recovery, SPEC §18 Go
@@ -1703,7 +1710,7 @@ struct ExecCommandInput {
     activity_parent_thread_id: Option<String>,
     activity_subagent_name: Option<String>,
     steer_file: Option<PathBuf>,
-    worker_activity: bool,
+    worker_exec: Option<u32>,
 }
 
 struct ImagineCommandInput {
@@ -1748,6 +1755,9 @@ fn resolve_exec_prompt(
 }
 
 async fn run_exec_command(context: &DispatchContext<'_>, input: ExecCommandInput) -> Result<()> {
+    if let Some(version) = input.worker_exec {
+        zdx_engine::orchestration::coordinator_ops::check_worker_exec(Some(version))?;
+    }
     let thread_opts: ThreadPersistenceOptions = context.thread_args.into();
     let root_path = resolve_root(context.root, context.worktree_id)?;
     let root_string = root_path.to_string_lossy().to_string();
@@ -1782,7 +1792,7 @@ async fn run_exec_command(context: &DispatchContext<'_>, input: ExecCommandInput
         activity_parent_thread_id: input.activity_parent_thread_id.as_deref(),
         activity_subagent_name: input.activity_subagent_name.as_deref(),
         steer_file: input.steer_file,
-        worker_activity: input.worker_activity,
+        worker_activity: input.worker_exec.is_some(),
     })
     .await
 }
@@ -1849,7 +1859,7 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
             activity_parent_thread_id,
             activity_subagent_name,
             steer_file,
-            worker_activity,
+            worker_exec,
         } => {
             run_exec_command(
                 context,
@@ -1870,7 +1880,7 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
                     activity_parent_thread_id,
                     activity_subagent_name,
                     steer_file,
-                    worker_activity,
+                    worker_exec,
                 },
             )
             .await
@@ -2228,6 +2238,7 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
     }
 }
 
+#[allow(clippy::too_many_lines)] // one match over the engine subcommands
 async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>) -> Result<()> {
     let root_path = resolve_root(context.root, context.worktree_id)?;
     match command {
@@ -2243,7 +2254,17 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             protocol,
             run_lease_fd,
             interrupted,
-        } => commands::engine::thread_op(&root_path, protocol, run_lease_fd, interrupted).await,
+            worker_exec,
+        } => {
+            commands::engine::thread_op(
+                &root_path,
+                protocol,
+                run_lease_fd,
+                interrupted,
+                worker_exec,
+            )
+            .await
+        }
         EngineCommands::ReconcileTurn {
             thread,
             input,

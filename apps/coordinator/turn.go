@@ -41,6 +41,15 @@ import (
 // Protocol is the child protocol this coordinator speaks.
 const Protocol = 2
 
+// WorkerExec is the worker exec contract this coordinator runs its
+// workers with (Rust coordinator_ops::WORKER_EXEC): their prompts as `zdx
+// exec --worker-exec N` of the runner, read for `worker_activity` lines,
+// and the runner's decisions on them (`thread-op --worker-exec N`, a
+// profile turn's child input `worker_exec`). Every process started for
+// workers checks it before it does anything, so a runner that cannot run
+// them refuses there, whatever binary the path holds by then.
+const WorkerExec = 1
+
 // goLine starts the turn: the first line the runner reads on its stdin.
 var goLine = []byte("\"go\"\n")
 
@@ -287,6 +296,10 @@ type childInput struct {
 	// ordinary one).
 	Profile        *[]json.RawMessage `json:"profile"`
 	ThreadControls []string           `json:"thread_controls,omitempty"`
+	// WorkerExec is set for a persistent-profile turn: a runner that
+	// cannot run this coordinator's workers refuses the turn before it
+	// runs anything (a build from before the field: an unknown field).
+	WorkerExec int `json:"worker_exec,omitempty"`
 }
 
 // profileInput is t's childInput profile and thread controls.
@@ -444,7 +457,11 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	}
 
 	profile, controls := t.profileInput()
-	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client, Profile: profile, ThreadControls: controls})
+	workerExec := 0
+	if t.Profile {
+		workerExec = WorkerExec
+	}
+	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client, Profile: profile, ThreadControls: controls, WorkerExec: workerExec})
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
