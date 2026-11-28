@@ -20,10 +20,13 @@ func TestMain(m *testing.M) { os.Exit(sandbox.Main(m.Run)) }
 const finishedLine = `{"event":{"type":"turn_finished","status":{"status":"completed"},"final_text":"FAKE","messages":[],"prior_message_count":0}}`
 
 // helloAndGo is a fake runner's check: its hello, then the go on stdin
-// (recorded in $DIR/go).
+// (recorded in $DIR/go) and the line that follows it (stdinHeldLine, in
+// $DIR/held).
 const helloAndGo = `printf '%s\n' '{"hello":{"protocol":2}}'
 IFS= read -r go
 printf '%s' "$go" > "$DIR/go"
+IFS= read -r held
+printf '%s' "$held" > "$DIR/held"
 `
 
 type fixture struct {
@@ -220,6 +223,9 @@ cp "$input" "$DIR/input.json"
 	}
 	if got := f.read("go"); got != `"go"` {
 		t.Fatalf("go line %q", got)
+	}
+	if got := f.read("held"); got != `"stdin_held"` {
+		t.Fatalf("the line after the go %q", got)
 	}
 	want := []string{"--root", f.root, "engine", "chat-turn", "--thread", "thread-1", "--input"}
 	args := strings.Split(strings.TrimSpace(f.read("args")), "\n")

@@ -44,6 +44,11 @@
 //!   written, fails the turn once and never runs it again. Builds from
 //!   before the check reject `--protocol` as an unknown argument, so they
 //!   never start a turn.
+//! - **Coordinator gone.** Before the turn is saved, the end of stdin means
+//!   the service is gone, and the child stops without saving. A coordinator
+//!   without a supervisor writes [`STDIN_HELD_LINE`] after the go and keeps
+//!   stdin open until the child exits; then the end of stdin also stops a
+//!   child that waits for background commands after the turn is saved.
 //!
 //! Every turn of the service runs here ([`eligible`]): ordinary turns of the
 //! chat TUI, editors (ACP), the bot's Telegram topics, and `zdx engine send
@@ -86,11 +91,21 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// service writes on the child's stdin: a service and a child with
 /// different numbers never run a turn together. 1: the check (text, chat,
 /// editor, Telegram, image, and rerun turns). 2: persistent-profile turns
-/// with thread controls over stdin.
+/// with thread controls over stdin. [`STDIN_HELD_LINE`] needs no bump: a
+/// child that does not know it skips it and behaves as without it.
 pub const CHILD_PROTOCOL: u32 = 2;
 
 /// The line the service writes on the child's stdin to start the turn.
 pub const GO_LINE: &[u8] = b"\"go\"\n";
+
+/// A line a coordinator without a supervisor (the Go coordinator) may
+/// write after [`GO_LINE`]: it keeps the child's stdin open until the child
+/// exits, so the end of stdin, even after the turn is saved, means the
+/// coordinator is gone. The child then stops, as a service's children stop
+/// with it: moved commands stop with it, `background: true` ones keep
+/// running. The engine service never writes it: it closes the channel when
+/// the turn ends, and its supervisor stops the child when it dies.
+pub const STDIN_HELD_LINE: &str = "\"stdin_held\"";
 
 /// One line of a child turn's stdout.
 #[derive(Debug, Serialize, Deserialize)]
@@ -900,9 +915,8 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
                 std::thread::spawn(|| {
                     use std::io::BufRead as _;
                     for line in std::io::stdin().lock().lines() {
-                        if line.is_err() {
-                            break;
-                        }
+                        let Ok(line) = line else { break };
+                        note_stdin_line(&line);
                     }
                     service_gone();
                 });
@@ -949,21 +963,47 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
 }
 
 /// Set once the child's turn is on disk: stdin closing after that is the
-/// service's normal end of the channel.
+/// service's normal end of the channel, unless the service holds it
+/// ([`STDIN_HELD`]).
 static TURN_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Set once the service wrote [`STDIN_HELD_LINE`].
+static STDIN_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Notes [`STDIN_HELD_LINE`] among the lines read from stdin after the go.
+fn note_stdin_line(line: &str) -> bool {
+    let held = line.trim() == STDIN_HELD_LINE;
+    if held {
+        STDIN_HELD.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    held
+}
 
 /// A checked child's stdin closed (protocol 2: the service holds its end
 /// for the whole turn). Before the turn is saved, that means the service
 /// is gone: stop now, without saving, as a service's supervisor stops its
-/// children when it dies, so the thread's run lease is free again.
+/// children when it dies, so the thread's run lease is free again. After
+/// it, only a service that holds stdin until the child exits
+/// ([`STDIN_HELD_LINE`]) is gone: stop waiting for background commands.
+/// Exiting closes the supervision leases of the moved commands, so they
+/// stop; `background: true` commands are not this process's and keep
+/// running.
 fn service_gone() {
-    if !TURN_SAVED.load(std::sync::atomic::Ordering::SeqCst) {
-        use std::io::Write as _;
-        // Never `eprintln!`: with the service gone, stderr is a broken pipe,
-        // and a failed print would panic this thread instead of stopping.
+    use std::io::Write as _;
+    use std::sync::atomic::Ordering;
+    // Never `eprintln!`: with the service gone, stderr is a broken pipe, and
+    // a failed print would panic this thread instead of stopping.
+    if !TURN_SAVED.load(Ordering::SeqCst) {
         let _ = writeln!(
             std::io::stderr(),
             "zdx engine chat-turn: the service closed the turn's channel before the turn was saved; stopping"
+        );
+        std::process::exit(3);
+    }
+    if STDIN_HELD.load(Ordering::SeqCst) {
+        let _ = writeln!(
+            std::io::stderr(),
+            "zdx engine chat-turn: the coordinator is gone; stopping the wait for background commands"
         );
         std::process::exit(3);
     }
@@ -1253,6 +1293,9 @@ impl ServiceControls {
             use std::io::BufRead as _;
             for line in std::io::stdin().lock().lines() {
                 let Ok(line) = line else { break };
+                if note_stdin_line(&line) {
+                    continue;
+                }
                 let Ok(reply) = serde_json::from_str::<ToolReply>(&line) else {
                     continue;
                 };
@@ -1458,6 +1501,7 @@ mod tests {
             r#"{"tool_call":{"id":1,"tool":"Get_Thread_Status","input":{}}}"#
         );
         assert_eq!(GO_LINE, b"\"go\"\n");
+        assert_eq!(STDIN_HELD_LINE, r#""stdin_held""#);
     }
 
     /// A child refuses what it cannot run exactly: another protocol, a field

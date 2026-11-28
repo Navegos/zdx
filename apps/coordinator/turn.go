@@ -44,6 +44,14 @@ const Protocol = 2
 // goLine starts the turn: the first line the runner reads on its stdin.
 var goLine = []byte("\"go\"\n")
 
+// stdinHeldLine follows the go (child_turn.rs STDIN_HELD_LINE): this
+// coordinator keeps the runner's stdin open until the runner exits, so its
+// end, even after the turn is saved, tells the runner the coordinator is
+// gone. The runner then stops waiting for its background commands, as the
+// Rust service's children stop with it. A runner that does not know the
+// line skips it.
+var stdinHeldLine = []byte("\"stdin_held\"\n")
+
 // Defaults of the Rust service (child_turn.rs).
 const (
 	DefaultHelloTimeout = 30 * time.Second
@@ -438,6 +446,9 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
+	// detached: a saved turn's runner waits for its background commands
+	// after the attempt returns; its turn files and stdin are closed once
+	// it exits.
 	detached := false
 	defer func() {
 		if !detached {
@@ -452,7 +463,11 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	if err != nil {
 		return keep(t, in, untouched, err.Error())
 	}
-	defer stdinW.Close()
+	defer func() {
+		if !detached {
+			stdinW.Close()
+		}
+	}()
 	cmd := exec.Command(t.Runner,
 		"--root", t.Root, "engine", "chat-turn",
 		"--thread", t.ThreadID,
@@ -518,6 +533,8 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		stop()
 		return keep(t, in, StateAmbiguous, "the runner may have started without the compatibility check: "+withStderr(reason, stderr))
 	}
+	// A failed write means the runner is gone; the relay sees it end.
+	_, _ = stdinW.Write(stdinHeldLine)
 
 	var (
 		persisted bool
@@ -592,11 +609,11 @@ relay:
 	}
 	// A call already running answers first; its effect stays either way.
 	calls.Wait()
-	stdinW.Close()
 	if persisted {
 		// The runner closed its copy of the lease before "persisted"; it
-		// may still wait for its background commands. A caller's lease
-		// stays held (its delivery hold).
+		// may still wait for its background commands, with its stdin held
+		// open until it exits (stdinHeldLine). A caller's lease stays held
+		// (its delivery hold).
 		if t.Lease == nil {
 			lease.Close()
 		}
@@ -614,12 +631,14 @@ relay:
 		exited := make(chan struct{})
 		go func() {
 			reap()
+			stdinW.Close()
 			files.remove()
 			close(exited)
 		}()
 		t.Detach(func() { kill(cmd) }, exited)
 		return saved(t, in, done)
 	}
+	stdinW.Close()
 	stop()
 	if done != nil {
 		// Protocol 2: turn_finished comes only once the turn is on disk.
