@@ -143,8 +143,11 @@ func TestServerStoppedDuringItsStartupReconcileKeepsTheInputPending(t *testing.T
 	}
 	runner := f.runnerWith(echoRunner, "touch \"$DIR/reconciling\"\nsleep 30\n"+reconciled("failed", true, true, 2))
 	_, _, stop := startServer(t, f, runner, []string{"PATH=/usr/bin:/bin"})
-	for i := 0; i < 200 && !f.exists("reconciling"); i++ {
+	for i := 0; i < 1000 && !f.exists("reconciling"); i++ {
 		time.Sleep(20 * time.Millisecond)
+	}
+	if !f.exists("reconciling") {
+		t.Fatal("the startup reconcile never started")
 	}
 	start := time.Now()
 	stop()

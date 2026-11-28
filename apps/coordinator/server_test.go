@@ -33,6 +33,10 @@ func served(t *testing.T, f *fixture, runner string, env []string) (*Server, *ch
 func startServer(t *testing.T, f *fixture, runner string, env []string) (*Server, *chat.Client, func()) {
 	t.Helper()
 	s := &Server{Home: f.home, Runner: runner, Root: f.root, Env: env, HelloTimeout: 5 * time.Second, CancelGrace: 3 * time.Second}
+	// As `serve` does: the runner is pinned and checked first.
+	if err := s.Prepare(context.Background()); err != nil {
+		t.Fatal(err)
+	}
 	ln, stop, err := s.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -306,10 +310,15 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 }
 
 // A runner that never starts the turn ends it failed on the stream, with
-// the message kept (not started) and named.
+// the message kept (not started) and named: here the server's pinned
+// runner file is gone (a generation deleted while the server ran).
 func TestServerReportsATurnThatDidNotStart(t *testing.T) {
 	f := newFixture(t)
-	_, c := served(t, f, filepath.Join(f.dir, "absent"), nil)
+	runner := f.runner(echoRunner)
+	_, c := served(t, f, runner, nil)
+	if err := os.Remove(runner); err != nil {
+		t.Fatal(err)
+	}
 	ctx := context.Background()
 	sub, err := c.Subscribe(ctx, "thread-1")
 	if err != nil {
@@ -357,7 +366,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // made-up reply.
 func TestServerRelaysTheRunnersThreadOps(t *testing.T) {
 	f := newFixture(t)
-	runner := f.script(`case " $* " in *" thread-op "*) ;; *) exit 9;; esac
+	runner := f.script(mirrorsCase + `case " $* " in *" thread-op "*) ;; *) exit 9;; esac
 printf '%s\n' "$@" > "$DIR/args"
 IFS= read -r line
 printf '%s' "$line" > "$DIR/op"

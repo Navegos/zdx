@@ -88,6 +88,49 @@ type Server struct {
 	// startup runs the reconciliation of inputs stopped coordinators left
 	// (startup.go).
 	startup sync.WaitGroup
+	// prepared is set by Prepare: the workers' mirror topics its check
+	// read.
+	prepared map[string]*workerMirror
+}
+
+// Prepare pins the runner and checks that it can serve this coordinator,
+// before anything is served or written (Serve calls it when the caller
+// did not). The runner path is resolved once, through every symlink, and
+// that file is the runner for the life of this server: an install that
+// later points the path (a `current` link of versioned generations) at
+// another build changes nothing here; a server started after it gets that
+// build. The check is a worker request (child protocol and worker exec
+// contract) the runner must answer; a runner that is missing, is not
+// executable, or does not answer is an error, and nothing is started,
+// reconciled, or written.
+func (s *Server) Prepare(ctx context.Context) error {
+	if s.Root == "" {
+		if wd, err := os.Getwd(); err == nil {
+			s.Root = wd
+		}
+	}
+	given := s.Runner
+	resolved, err := filepath.EvalSymlinks(given)
+	if err != nil {
+		return fmt.Errorf("the runner %s cannot be resolved: %w", given, err)
+	}
+	if resolved, err = filepath.Abs(resolved); err != nil {
+		return err
+	}
+	if err := runnable(resolved); err != nil {
+		return err
+	}
+	s.Runner = resolved
+	mirrors, err := s.readMirrors(ctx)
+	if err != nil {
+		s.Runner = given
+		return fmt.Errorf("the runner %s cannot serve this coordinator (child protocol %d, worker exec %d): %w", resolved, Protocol, WorkerExec, err)
+	}
+	s.prepared = mirrors
+	if resolved != given {
+		log.Printf("zdx-go coordinator: runner %s pinned as %s", given, resolved)
+	}
+	return nil
 }
 
 type threadState struct {
@@ -213,9 +256,9 @@ func (s *Server) Listen() (net.Listener, func(), error) {
 // Serve answers connections until ctx ends; then it cancels the running
 // turns (each runner saves its turn interrupted) and waits for them.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	if s.Root == "" {
-		if wd, err := os.Getwd(); err == nil {
-			s.Root = wd
+	if s.prepared == nil {
+		if err := s.Prepare(ctx); err != nil {
+			return err
 		}
 	}
 	s.mu.Lock()
@@ -224,11 +267,13 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.subs = map[*subscriber]struct{}{}
 		s.draining = map[chan struct{}]func(){}
 		s.changed = make(chan struct{})
-		s.workers = workerState{byID: map[string]*worker{}, mirrors: map[string]*workerMirror{}, updating: map[string]int{}}
+		s.workers = workerState{byID: map[string]*worker{}, mirrors: s.prepared, updating: map[string]int{}}
 	}
 	s.ctx = ctx
 	s.mu.Unlock()
-	s.recoverMirrors(ctx)
+	if n := len(s.prepared); n > 0 {
+		log.Printf("zdx-go coordinator: %d worker mirror topics", n)
+	}
 	s.reconcileAtStart(ctx)
 	go func() {
 		<-ctx.Done()
@@ -770,7 +815,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			s.mu.Unlock()
 		}
 		q.turn.Started = func(pid int) {
-			log.Printf("zdx-go coordinator: turn %d of thread %s runs in a Rust runner (pid %d)", turnID, threadID, pid)
+			log.Printf("zdx-go coordinator: turn %d of thread %s runs in a Rust runner (pid %d, %s)", turnID, threadID, pid, q.turn.Runner)
 		}
 		out := RunAccepted(turnCtx, q.turn, q.input)
 		cancelled := turnCtx.Err() != nil

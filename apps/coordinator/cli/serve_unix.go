@@ -27,13 +27,19 @@ func serve(ctx context.Context, zdxHome, root, runner string, stderr io.Writer) 
 		return 2
 	}
 	s := &coordinator.Server{Home: zdxHome, Runner: runner, Root: root}
+	// Before the socket and the PID file: a runner that cannot serve
+	// this coordinator leaves the home exactly as it was.
+	if err := s.Prepare(ctx); err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
 	ln, stop, err := s.Listen()
 	if err != nil {
 		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
 		return 1
 	}
 	defer stop()
-	fmt.Fprintf(stderr, "zdx-go coordinator: serving %s (runner %s)\n", ln.Addr(), runner)
+	fmt.Fprintf(stderr, "zdx-go coordinator: serving %s (runner %s)\n", ln.Addr(), s.Runner)
 	if err := s.Serve(ctx, ln); err != nil {
 		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
 		return 1

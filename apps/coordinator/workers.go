@@ -615,30 +615,31 @@ func (s *Server) workerControl(action, workerID, prompt string) map[string]any {
 	return out
 }
 
-// recoverMirrors reads the workers' legacy mirror topics, as the engine
-// service does when it starts; a failure leaves none (logged).
-func (s *Server) recoverMirrors(ctx context.Context) {
-	reply, err := s.runThreadOp(ctx, []byte(`{"op":"coordinator_worker_mirrors"}`), nil, false)
+// readMirrors reads the workers' legacy mirror topics, as the engine
+// service does when it starts. It is a worker request (`--worker-exec`):
+// Prepare's check that the runner can serve this coordinator.
+func (s *Server) readMirrors(ctx context.Context) (map[string]*workerMirror, error) {
+	reply, err := s.runWorkerOp(ctx, []byte(`{"op":"coordinator_worker_mirrors"}`))
+	if err != nil {
+		return nil, err
+	}
 	var answer struct {
 		Reply   string `json:"reply"`
+		Message string `json:"message"`
 		Mirrors []struct {
 			Worker string          `json:"worker_thread_id"`
 			URL    *string         `json:"mirror_url"`
 			Mirror json.RawMessage `json:"mirror"`
 		} `json:"mirrors"`
 	}
-	if err != nil || json.Unmarshal(reply, &answer) != nil || answer.Reply != "worker_mirrors" {
-		log.Printf("zdx-go coordinator: the worker mirror topics could not be read; none is fed (%v %s)", err, reply)
-		return
+	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "worker_mirrors" {
+		return nil, fmt.Errorf("its answer to the worker mirror topics cannot be read: %s %s", answer.Message, reply)
 	}
-	s.mu.Lock()
+	out := map[string]*workerMirror{}
 	for _, m := range answer.Mirrors {
-		s.workers.mirrors[m.Worker] = &workerMirror{mirror: m.Mirror, url: m.URL}
+		out[m.Worker] = &workerMirror{mirror: m.Mirror, url: m.URL}
 	}
-	s.mu.Unlock()
-	if len(answer.Mirrors) > 0 {
-		log.Printf("zdx-go coordinator: %d worker mirror topics", len(answer.Mirrors))
-	}
+	return out, nil
 }
 
 // runWorker runs w's prompts in order until its queue is empty.
@@ -797,7 +798,7 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 	}
 	w.stop = func() { kill(cmd) }
 	s.mu.Unlock()
-	log.Printf("zdx-go coordinator: worker %s of thread %s runs (pid %d)", w.id, p.Requester, cmd.Process.Pid)
+	log.Printf("zdx-go coordinator: worker %s of thread %s runs (pid %d, %s)", w.id, p.Requester, cmd.Process.Pid, s.Runner)
 	res := execResult{injected: map[string]bool{}}
 	var turn *struct {
 		Status struct {
