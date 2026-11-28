@@ -48,6 +48,10 @@ enum CoordinatorOp {
         /// Workers whose running turn is being cancelled.
         #[serde(default)]
         cancelling: Vec<String>,
+        /// The steer file of each worker whose running turn takes steers
+        /// (its steer file open, the turn not being cancelled).
+        #[serde(default)]
+        steer_files: std::collections::HashMap<String, PathBuf>,
         /// The first prompt (and steer) id this call may use.
         next_prompt_id: u64,
     },
@@ -73,6 +77,17 @@ enum Effect {
     },
     /// Stop the worker's running turn (a cancel); it ends `cancelled`.
     Stop { thread_id: String },
+    /// A steer was appended to the running turn's steer file: settle it
+    /// when the turn ends, as `crate::core::workers` settles its own.
+    SteerPending {
+        thread_id: String,
+        steer_id: u64,
+        text: String,
+        requester_thread_id: String,
+    },
+    /// Appending to the running turn's steer file failed (it may hold a
+    /// partial line): write nothing more to it, so later steers queue.
+    CloseSteer { thread_id: String },
 }
 
 /// The answer to a coordinator's request line, or `None` when the line is
@@ -118,6 +133,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             input,
             workers,
             cancelling,
+            steer_files,
             next_prompt_id,
         } => {
             let scope = super::runtime::ThreadControlScope::load(&owner_thread_id, &config_root)?;
@@ -125,6 +141,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
                 state: Mutex::new(Planned {
                     workers,
                     cancelling,
+                    steer_files,
                     next_id: next_prompt_id,
                     changed: Vec::new(),
                     effects: Vec::new(),
@@ -173,6 +190,7 @@ struct PlannedWorkers {
 struct Planned {
     workers: Vec<WorkerSnapshot>,
     cancelling: Vec<String>,
+    steer_files: std::collections::HashMap<String, PathBuf>,
     next_id: u64,
     changed: Vec<String>,
     effects: Vec<Effect>,
@@ -418,14 +436,41 @@ impl WorkerControl for PlannedWorkers {
                 snapshot,
             ));
         };
-        // A coordinator's workers take no steers into a running turn, as an
-        // external worker runner takes none: the message is queued.
+        // The engine service's rules for a local worker
+        // (`WorkerManager::steer`): a running turn whose steer file is open
+        // takes the steer at its next safe point; otherwise it is queued.
         let reason = if worker.status != WorkerStatus::Running {
             SteerQueueReason::NotRunning
         } else if planned.cancelling.iter().any(|id| id == worker_thread_id) {
             SteerQueueReason::Cancelling
+        } else if let Some(path) = planned.steer_files.get(worker_thread_id).cloned() {
+            if let Err(err) = crate::core::steer::append_steer_line(&path, steer_id, message) {
+                planned.effects.push(Effect::CloseSteer {
+                    thread_id: worker_thread_id.to_string(),
+                });
+                return Err(anyhow::Error::new(err)
+                    .context("Failed to write the steer for the running turn"));
+            }
+            planned.effects.push(Effect::SteerPending {
+                thread_id: worker_thread_id.to_string(),
+                steer_id,
+                text: message.to_string(),
+                requester_thread_id: owner_thread_id.to_string(),
+            });
+            let worker = planned.worker(worker_thread_id).expect("managed");
+            worker.owner_thread_id = owner_thread_id.to_string();
+            record_receipt(
+                worker,
+                SteerReceipt {
+                    steer_id,
+                    state: SteerState::Pending,
+                    prompt_id: None,
+                    reason: None,
+                },
+            );
+            return Ok((SteerOutcome::InTurn { steer_id }, worker.clone()));
         } else {
-            SteerQueueReason::UnsupportedRunner
+            SteerQueueReason::SteerClosed
         };
         let prompt_id = planned.enqueue(owner_thread_id, worker_thread_id, message, Some(steer_id));
         let worker = planned.worker(worker_thread_id).expect("managed");
