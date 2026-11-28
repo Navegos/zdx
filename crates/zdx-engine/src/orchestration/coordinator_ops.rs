@@ -1,7 +1,10 @@
 //! The operations a Go coordinator (`zdx-go coordinator serve`) asks the
 //! Rust runner for, through `zdx engine thread-op`, for persistent-profile
-//! (orchestrator) threads: open one, run one of its thread controls against
-//! the coordinator's workers, and write a worker's `[worker update]` text.
+//! (orchestrator) threads: open one, run one of its thread controls (or a
+//! worker control of the bot: cancel, a mirror topic's message) against the
+//! coordinator's workers, with the worker events the engine service's
+//! `WorkerManager` would emit for it, write a worker's `[worker update]`
+//! text, and list the workers' legacy mirror topics.
 //! The coordinator owns the workers (their queue and processes); Rust keeps
 //! every thread write and the tools' own rules (SPEC §18 Go coordinator).
 
@@ -15,7 +18,7 @@ use serde_json::{Value, json};
 use crate::config::ThinkingLevel;
 use crate::core::workers::{
     CompletionEvent, QueuedPrompt, SteerOutcome, SteerQueueReason, SteerReceipt, SteerState,
-    WorkerSnapshot, WorkerStatus,
+    WorkerEvent, WorkerMirror, WorkerSnapshot, WorkerStatus,
 };
 use crate::tools::orchestrator::WorkerControl;
 
@@ -52,6 +55,10 @@ enum CoordinatorOp {
         /// (its steer file open, the turn not being cancelled).
         #[serde(default)]
         steer_files: std::collections::HashMap<String, PathBuf>,
+        /// The legacy mirror topic of each worker that has one, managed or
+        /// not (a thread re-attached here gets its own).
+        #[serde(default)]
+        mirrors: std::collections::HashMap<String, WorkerMirror>,
         /// The first prompt (and steer) id this call may use.
         next_prompt_id: u64,
     },
@@ -61,6 +68,39 @@ enum CoordinatorOp {
         event: CompletionEvent,
         config_root: PathBuf,
     },
+    /// A worker control of the bot (the engine socket's `cancel_worker` and
+    /// `enqueue_from_topic`), with the coordinator's workers as for
+    /// [`Self::ThreadControl`].
+    #[serde(rename = "coordinator_worker_control")]
+    WorkerControl {
+        action: WorkerAction,
+        worker_thread_id: String,
+        #[serde(default)]
+        prompt: String,
+        #[serde(default)]
+        workers: Vec<WorkerSnapshot>,
+        #[serde(default)]
+        cancelling: Vec<String>,
+        #[serde(default)]
+        mirrors: std::collections::HashMap<String, WorkerMirror>,
+        next_prompt_id: u64,
+    },
+    /// The legacy mirror topics of workers (the engine service reads them
+    /// when it starts, `recover_mirrors`).
+    #[serde(rename = "coordinator_worker_mirrors")]
+    WorkerMirrors,
+}
+
+/// A worker control of [`CoordinatorOp::WorkerControl`].
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WorkerAction {
+    /// `WorkerManager::cancel`.
+    Cancel,
+    /// `WorkerManager::enqueue_from_topic`: a message typed in the worker's
+    /// mirror topic. A managed worker keeps its owner; an unmanaged thread is
+    /// re-attached owning itself.
+    EnqueueFromTopic,
 }
 
 /// What the coordinator must do after a thread control, besides taking
@@ -134,6 +174,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             workers,
             cancelling,
             steer_files,
+            mirrors,
             next_prompt_id,
         } => {
             let scope = super::runtime::ThreadControlScope::load(&owner_thread_id, &config_root)?;
@@ -142,27 +183,36 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
                     workers,
                     cancelling,
                     steer_files,
+                    mirrors,
                     next_id: next_prompt_id,
                     changed: Vec::new(),
                     effects: Vec::new(),
+                    events: Vec::new(),
+                    touched: Vec::new(),
                 }),
             });
             let control: Arc<dyn WorkerControl> = Arc::<PlannedWorkers>::clone(&planned);
             let output = scope.call_control(control, &tool, &input).await;
             let planned = planned.lock();
-            let changed: Vec<&WorkerSnapshot> = planned
-                .workers
-                .iter()
-                .filter(|worker| planned.changed.contains(&worker.thread_id))
-                .collect();
-            Ok(json!({
-                "reply": "thread_control",
-                "output": output,
-                "workers": changed,
-                "effects": planned.effects,
-                "next_prompt_id": planned.next_id,
-            }))
+            let mut reply = planned.answer("thread_control");
+            reply["output"] = json!(output);
+            Ok(reply)
         }
+        CoordinatorOp::WorkerControl {
+            action,
+            worker_thread_id,
+            prompt,
+            workers,
+            cancelling,
+            mirrors,
+            next_prompt_id,
+        } => Ok(worker_control(
+            &action,
+            &worker_thread_id,
+            &prompt,
+            Planned::new(workers, cancelling, mirrors, next_prompt_id),
+        )),
+        CoordinatorOp::WorkerMirrors => worker_mirrors().await,
         CoordinatorOp::WorkerUpdate { event, config_root } => {
             let config = crate::config::Config::load_layered(
                 &crate::config::paths::config_layer_paths_for(&config_root),
@@ -179,6 +229,54 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
     }
 }
 
+/// A bot worker control against the coordinator's workers; a refusal is
+/// the answer's `error` (the effects and events still apply).
+fn worker_control(
+    action: &WorkerAction,
+    worker_thread_id: &str,
+    prompt: &str,
+    planned: Planned,
+) -> Value {
+    let planned = PlannedWorkers {
+        state: Mutex::new(planned),
+    };
+    let worker = match action {
+        WorkerAction::Cancel => planned.cancel(worker_thread_id),
+        WorkerAction::EnqueueFromTopic => planned.enqueue_from_topic(worker_thread_id, prompt),
+    };
+    let planned = planned.lock();
+    let mut reply = planned.answer("worker_control");
+    match worker {
+        Ok(worker) => reply["worker"] = json!(worker),
+        Err(err) => {
+            reply["error"] = json!({
+                "message": format!("{err:#}"),
+                "code": super::thread_ops::error_code(&err),
+            });
+        }
+    }
+    reply
+}
+
+/// The workers' legacy mirror topics, with their links.
+async fn worker_mirrors() -> Result<Value> {
+    let pairs = tokio::task::spawn_blocking(crate::core::thread_persistence::list_worker_topics)
+        .await
+        .context("list the worker mirror topics")??;
+    let mirrors: Vec<Value> = pairs
+        .into_iter()
+        .filter_map(|(topic_thread_id, worker_thread_id)| {
+            let mirror = WorkerMirror::from_topic_thread(&topic_thread_id)?;
+            Some(json!({
+                "worker_thread_id": worker_thread_id,
+                "mirror_url": mirror.url(),
+                "mirror": mirror,
+            }))
+        })
+        .collect();
+    Ok(json!({"reply": "worker_mirrors", "mirrors": mirrors}))
+}
+
 /// A coordinator's workers, as it described them, changed by one thread
 /// control call the way the engine service's `WorkerManager` changes its
 /// own (`crate::core::workers`): the coordinator then applies the changed
@@ -191,12 +289,70 @@ struct Planned {
     workers: Vec<WorkerSnapshot>,
     cancelling: Vec<String>,
     steer_files: std::collections::HashMap<String, PathBuf>,
+    mirrors: std::collections::HashMap<String, WorkerMirror>,
     next_id: u64,
     changed: Vec<String>,
     effects: Vec<Effect>,
+    /// Workers the call touched (Rust `touched_at`: created, re-attached,
+    /// or steered), newest last.
+    touched: Vec<String>,
+    /// The worker events of the call, in the order the engine service's
+    /// `WorkerManager` emits them: `created`, `prompted`, `queue_changed`
+    /// (the coordinator emits `activity` and `completed` itself).
+    events: Vec<WorkerEvent>,
 }
 
 impl Planned {
+    fn new(
+        workers: Vec<WorkerSnapshot>,
+        cancelling: Vec<String>,
+        mirrors: std::collections::HashMap<String, WorkerMirror>,
+        next_id: u64,
+    ) -> Self {
+        Self {
+            workers,
+            cancelling,
+            steer_files: std::collections::HashMap::new(),
+            mirrors,
+            next_id,
+            changed: Vec::new(),
+            effects: Vec::new(),
+            events: Vec::new(),
+            touched: Vec::new(),
+        }
+    }
+
+    /// The answer to the call: the changed workers, effects, events, and the
+    /// next prompt id.
+    fn answer(&self, reply: &str) -> Value {
+        let changed: Vec<&WorkerSnapshot> = self
+            .workers
+            .iter()
+            .filter(|worker| self.changed.contains(&worker.thread_id))
+            .collect();
+        json!({
+            "reply": reply,
+            "workers": changed,
+            "effects": self.effects,
+            "events": self.events,
+            "touched": self.touched,
+            "next_prompt_id": self.next_id,
+        })
+    }
+
+    fn prompted(&mut self, worker_thread_id: &str, prompt: &str) {
+        self.events.push(WorkerEvent::Prompted {
+            worker_thread_id: worker_thread_id.to_string(),
+            prompt: prompt.to_string(),
+        });
+    }
+
+    fn queue_changed(&mut self, worker_thread_id: &str) {
+        self.events.push(WorkerEvent::QueueChanged {
+            worker_thread_id: worker_thread_id.to_string(),
+        });
+    }
+
     fn next_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -235,8 +391,11 @@ impl Planned {
         let mut worker = queued_worker(thread_id, owner, root.clone());
         worker.queue.push(prompt);
         worker.queue_depth = 1;
+        worker.mirror = self.mirrors.get(thread_id).cloned();
+        worker.mirror_url = worker.mirror.as_ref().and_then(WorkerMirror::url);
         self.workers.push(worker);
         self.changed.push(thread_id.to_string());
+        self.touched.push(thread_id.to_string());
         self.effects.push(Effect::Spawn {
             thread_id: thread_id.to_string(),
             root,
@@ -374,6 +533,10 @@ impl WorkerControl for PlannedWorkers {
             )
         });
         let mut planned = self.lock();
+        planned.events.push(WorkerEvent::Created {
+            owner_thread_id: owner_thread_id.to_string(),
+            worker_thread_id: thread_id.clone(),
+        });
         let id = planned.next_id();
         let first = QueuedPrompt {
             id,
@@ -406,6 +569,7 @@ impl WorkerControl for PlannedWorkers {
     ) -> Result<WorkerSnapshot> {
         ensure!(!message.trim().is_empty(), "Worker message cannot be empty");
         let mut planned = self.lock();
+        planned.prompted(worker_thread_id, message);
         if planned.managed(worker_thread_id).is_none() {
             return planned.attach(owner_thread_id, worker_thread_id, message, None);
         }
@@ -421,6 +585,7 @@ impl WorkerControl for PlannedWorkers {
     ) -> Result<(SteerOutcome, WorkerSnapshot)> {
         ensure!(!message.trim().is_empty(), "Worker message cannot be empty");
         let mut planned = self.lock();
+        planned.prompted(worker_thread_id, message);
         let steer_id = planned.next_id();
         let Some(worker) = planned.managed(worker_thread_id) else {
             let snapshot =
@@ -437,9 +602,16 @@ impl WorkerControl for PlannedWorkers {
             ));
         };
         // The engine service's rules for a local worker
-        // (`WorkerManager::steer`): a running turn whose steer file is open
+        // (`WorkerManager::steer`): the caller owns the worker from now on,
+        // whatever happens next; a running turn whose steer file is open
         // takes the steer at its next safe point; otherwise it is queued.
-        let reason = if worker.status != WorkerStatus::Running {
+        let running = worker.status == WorkerStatus::Running;
+        planned
+            .worker(worker_thread_id)
+            .expect("managed")
+            .owner_thread_id = owner_thread_id.to_string();
+        planned.touched.push(worker_thread_id.to_string());
+        let reason = if !running {
             SteerQueueReason::NotRunning
         } else if planned.cancelling.iter().any(|id| id == worker_thread_id) {
             SteerQueueReason::Cancelling
@@ -531,7 +703,9 @@ impl WorkerControl for PlannedWorkers {
                 },
             );
         }
-        Ok((prompt, worker.clone()))
+        let snapshot = worker.clone();
+        planned.queue_changed(worker_thread_id);
+        Ok((prompt, snapshot))
     }
 
     fn cancel(&self, worker_thread_id: &str) -> Result<WorkerSnapshot> {
@@ -564,6 +738,24 @@ impl WorkerControl for PlannedWorkers {
                 thread_id: worker_thread_id.to_string(),
             });
         }
+        planned.queue_changed(worker_thread_id);
         Ok(snapshot)
+    }
+}
+
+impl PlannedWorkers {
+    /// `WorkerManager::enqueue_from_topic`: no `prompted` event (the
+    /// user's message is already in the topic).
+    fn enqueue_from_topic(&self, worker_thread_id: &str, message: &str) -> Result<WorkerSnapshot> {
+        ensure!(!message.trim().is_empty(), "Worker message cannot be empty");
+        let mut planned = self.lock();
+        let Some(owner) = planned
+            .managed(worker_thread_id)
+            .map(|worker| worker.owner_thread_id.clone())
+        else {
+            return planned.attach(worker_thread_id, worker_thread_id, message, None);
+        };
+        planned.enqueue(&owner, worker_thread_id, message, None);
+        Ok(planned.managed(worker_thread_id).cloned().expect("managed"))
     }
 }
