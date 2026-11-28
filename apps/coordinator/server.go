@@ -31,7 +31,7 @@ import (
 // with the engine service's own functions; holds and their tokens
 // (`hold_tokens`) are this server's (holds.go).
 var Capabilities = []string{
-	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread",
+	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread", "rerun",
 	"catalog", "update_thread", "reopen_thread", "thread_views",
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 }
@@ -104,6 +104,15 @@ type running struct {
 	turnID  uint64
 	inputID uint64
 	cancel  context.CancelFunc
+	// cancelled: a cancel stopped the turn; its unread steers are dropped.
+	cancelled bool
+	// steerOpen: the turn takes steers (until it is cancelled or its
+	// runner reported its outcome).
+	steerOpen     bool
+	steerPath     string
+	steerSeq      uint64
+	pendingSteers [][]byte
+	steers        []*steer
 }
 
 // subscriber gets the events of one thread (thread != ""), one turn
@@ -418,8 +427,8 @@ func (r submitRequest) refusal() string {
 		return "only chat, editor (acp), and Telegram-routed turns are served here"
 	case r.Chat && r.ACP:
 		return "a submit is chat or acp, not both"
-	case r.Rerun:
-		return "reruns are not served here"
+	case r.Rerun && (r.Text != "" || len(r.Images) > 0):
+		return "`rerun` runs the persisted history; send no text or images"
 	case len(r.Images) > 0:
 		return "images are not served here"
 	case len(r.Selection) > 0 && string(r.Selection) != "null" && string(r.Selection) != "[]":
@@ -466,17 +475,49 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued))
 		return
 	}
+	idle := th.running == nil && th.held == nil && len(th.queue) == 0
 	s.mu.Unlock()
-	// Kept before the reply: an accepted input survives this process.
-	t, in, err := Accept(t)
-	if err != nil {
-		write(conn, errorReply("invalid", "%v", err))
-		return
+	var in Input
+	var err error
+	if req.Rerun {
+		// A rerun answers the thread's kept failed message (retry.go); it
+		// keeps no new input.
+		if !idle {
+			write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
+			return
+		}
+		t, in, err = s.retryTarget(t)
+		if err != nil {
+			write(conn, coordinatorError(err))
+			return
+		}
+	} else {
+		// Kept before the reply: an accepted input survives this process.
+		t, in, err = Accept(t)
+		if err != nil {
+			write(conn, errorReply("invalid", "%v", err))
+			return
+		}
 	}
 	s.mu.Lock()
+	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0) {
+		s.mu.Unlock()
+		write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
+		return
+	}
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in}
 	reply := map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "in_turn": false}
+	// A steer joins the running turn at its next safe point; a closing or
+	// absent turn means the normal queue. Admitted, the connection closes
+	// after the reply: the running turn has its own follower.
+	if req.Delivery == "steer" && !req.Rerun && s.admitSteer(th, q) {
+		s.mu.Unlock()
+		log.Printf("zdx-go coordinator: thread %s: steer %d accepted for the running turn", t.ThreadID, q.id)
+		reply["queued_ahead"], reply["in_turn"] = 0, true
+		write(conn, reply)
+		return
+	}
 	if req.Follow == "turn" {
 		q.follow = &subscriber{input: q.id, out: make(chan []byte, 256), done: make(chan struct{})}
 		s.subs[q.follow] = struct{}{}
@@ -507,8 +548,6 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	th.queue = append(th.queue, q)
 	start := th.running == nil && th.held == nil
 	s.mu.Unlock()
-	// This coordinator never steers: a steer is queued (in_turn false), as
-	// the Rust service queues one it cannot add to a running turn.
 	if !write(conn, reply) && q.follow != nil {
 		s.unsubscribe(q.follow)
 	}
@@ -535,7 +574,8 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		s.nextID++
 		turnID := s.nextID
 		turnCtx, cancel := context.WithCancel(ctx)
-		th.running = &running{turnID: turnID, inputID: q.id, cancel: cancel}
+		th.running = &running{turnID: turnID, inputID: q.id, cancel: cancel, steerOpen: true}
+		run := th.running
 		if q.follow != nil {
 			q.follow.turn = turnID
 		}
@@ -567,10 +607,31 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			_ = json.Unmarshal(ev, &head)
 			if head.Type == "turn_finished" {
 				sawFinished, last = true, head
+				s.mu.Lock()
+				run.steerOpen = false
+				s.mu.Unlock()
+			}
+			if head.Type == "user_message_injected" {
+				var injected struct {
+					ID string `json:"id"`
+				}
+				_ = json.Unmarshal(ev, &injected)
+				s.mu.Lock()
+				for _, st := range run.steers {
+					if strconv.FormatUint(st.q.id, 10) == injected.ID {
+						st.injected = true
+					}
+				}
+				s.mu.Unlock()
 			}
 			s.emit(threadID, q.id, turnID, map[string]any{"type": "agent", "thread_id": threadID, "turn_id": turnID, "event": ev})
 		}
 		q.turn.Detach = s.detach
+		q.turn.Files = func(path string) {
+			s.mu.Lock()
+			run.steerFile(path)
+			s.mu.Unlock()
+		}
 		q.turn.Started = func(pid int) {
 			log.Printf("zdx-go coordinator: turn %d of thread %s runs in a Rust runner (pid %d)", turnID, threadID, pid)
 		}
@@ -590,9 +651,14 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		}
 		h := s.newHold(q, turnID, last)
 		s.mu.Lock()
+		run.steerOpen = false
+		dropped := s.settleSteers(th, run, out, sawFinished)
 		th.running = nil
 		th.held = h
 		s.mu.Unlock()
+		if len(dropped) > 0 {
+			s.emit(threadID, 0, 0, map[string]any{"type": "inputs_dropped", "thread_id": threadID, "input_ids": dropped})
+		}
 		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": h != nil, "touched_workers": []any{}})
 		if h != nil {
 			s.waitForRelease(threadID, h)
@@ -725,8 +791,14 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 	var droppedFollowers []*subscriber
 	if th != nil {
 		if r := th.running; r != nil {
-			match := (req.InputID == nil || *req.InputID == r.inputID) && (req.TurnID == nil || *req.TurnID == r.turnID)
-			if match {
+			holds := req.InputID == nil || *req.InputID == r.inputID
+			for _, st := range r.steers {
+				holds = holds || *req.InputID == st.q.id
+			}
+			if holds && (req.TurnID == nil || *req.TurnID == r.turnID) {
+				// No more steers join a cancelled turn; its unread ones are
+				// dropped when it ends.
+				r.cancelled, r.steerOpen = true, false
 				r.cancel()
 				cancelledTurn = true
 			}

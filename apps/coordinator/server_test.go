@@ -268,13 +268,10 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "rerun", "thread_context", "monitor_views", "touched_workers"} {
+	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "thread_context", "monitor_views", "touched_workers"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
-	}
-	if _, err := c.Submit(context.Background(), chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); !errors.As(err, &unsupported) {
-		t.Fatalf("a rerun: %v", err)
 	}
 	submit := func(extra string) string {
 		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
@@ -289,7 +286,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		`not json`:                               "not a JSON object",
 		submit(`,"route":{"chat":-1,"topic":2}`): "without a route",
 		submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`): "images",
-		submit(`,"rerun":true`):                                                        "reruns",
+		submit(`,"rerun":true`):                                                        "send no text",
 		submit(`,"model":"anthropic:x"`):                                               "model",
 		submit(`,"follow":"settled"`):                                                  "follow settled",
 		strings.Replace(submit(""), `"ordinary":true`, `"ordinary":false`, 1):          "persistent-profile",
@@ -428,5 +425,57 @@ if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain end
 	s.mu.Unlock()
 	if draining != 1 {
 		t.Fatalf("%d runners draining", draining)
+	}
+}
+
+// A rerun (Try again) runs the thread's kept input, never anything else: a
+// message the runner never got is sent again as a new message, and a
+// thread with an input whose outcome is unknown, or with nothing kept,
+// refuses it and starts no runner.
+func TestServerRerunRunsOnlyTheKeptInput(t *testing.T) {
+	f := newFixture(t)
+	runner := f.runner(`printf '%s\n' '{"refused":{"reason":"not today"}}'` + "\n")
+	_, c := served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err == nil || !strings.Contains(err.Error(), "nothing to retry") {
+		t.Fatalf("nothing kept: %v", err)
+	}
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+	in := f.kept(StateNotStarted)
+
+	f.runner(helloAndGo + `cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input.json"` + "\nprintf '%s\\n' '" + finishedLine + "' '\"persisted\"'\n")
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+	var input map[string]any
+	if err := json.Unmarshal([]byte(f.read("input.json")), &input); err != nil || input["text"] != "hello" || input["rerun"] != false {
+		t.Fatalf("a message never saved is sent as the new message it was: %v %v", input, err)
+	}
+	if _, err := LoadInput(f.home, in.ID); err == nil {
+		t.Fatal("the saved input is still kept")
+	}
+
+	ambiguous := Input{ID: "0000000000000000000000000000abcd", ThreadID: "thread-1", Root: f.root, Client: "chat", Text: "earlier",
+		State: StateAmbiguous, Reason: "the thread does not say", Runner: runner, CreatedAt: now(), UpdatedAt: now()}
+	if err := save(f.home, ambiguous); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Remove(filepath.Join(f.dir, "args"))
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err == nil || !strings.Contains(err.Error(), "outcome is unknown") {
+		t.Fatalf("an ambiguous thread refuses the rerun: %v", err)
+	}
+	if f.exists("args") {
+		t.Fatal("a refused rerun started a runner")
+	}
+	if kept, err := LoadInput(f.home, ambiguous.ID); err != nil || kept.State != StateAmbiguous {
+		t.Fatalf("the ambiguous input stays as it was: %+v %v", kept, err)
 	}
 }

@@ -104,6 +104,9 @@ type Turn struct {
 	Emit func(json.RawMessage)
 	// Started, when set, gets the runner's process id once it started.
 	Started func(pid int)
+	// Files, when set, gets the turn's steer file before the runner
+	// starts: lines appended to it are the turn's steers (SteerLine).
+	Files func(steer string)
 	// Detach, when set, lets a saved turn's runner wait for its background
 	// commands after the attempt returns (the lease is free by then):
 	// Detach gets stop (ends its process group) and done (closed once it
@@ -409,6 +412,9 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 			files.remove()
 		}
 	}()
+	if t.Files != nil {
+		t.Files(files.steer)
+	}
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
