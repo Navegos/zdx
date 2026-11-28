@@ -145,21 +145,37 @@ func (t *Turn) validate() error {
 // end but Saved keeps the input. Cancelling ctx before the runner got the
 // go runs nothing; after it, the runner is interrupted and saves the turn.
 func Run(ctx context.Context, t Turn) (Outcome, error) {
+	t, in, err := Accept(t)
+	if err != nil {
+		return Outcome{}, err
+	}
+	return RunAccepted(ctx, t, in), nil
+}
+
+// Accept validates t and keeps its input, pending with no runner started
+// (Reconcile marks such an input not_started). The returned Turn has its
+// defaults filled in.
+func Accept(t Turn) (Turn, Input, error) {
 	t.Rerun = false
 	if err := t.validate(); err != nil {
-		return Outcome{}, err
+		return t, Input{}, err
 	}
 	id, err := newID()
 	if err != nil {
-		return Outcome{}, err
+		return t, Input{}, err
 	}
 	stamp := now()
 	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Text: t.Text,
 		State: StatePending, Runner: t.Runner, CreatedAt: stamp, UpdatedAt: stamp}
 	if err := save(t.Home, in); err != nil {
-		return Outcome{}, fmt.Errorf("keep the input: %w", err)
+		return t, Input{}, fmt.Errorf("keep the input: %w", err)
 	}
-	return run(ctx, t, in), nil
+	return t, in, nil
+}
+
+// RunAccepted runs the turn of an input Accept kept.
+func RunAccepted(ctx context.Context, t Turn, in Input) Outcome {
+	return run(ctx, t, in)
 }
 
 // Retry sends a kept input again, with runner (or the one it was taken

@@ -9,6 +9,13 @@
 //	zdx-go coordinator reconcile INPUT [--runner PATH]
 //	zdx-go coordinator inputs
 //	zdx-go coordinator discard INPUT
+//	zdx-go coordinator serve [--runner PATH]
+//
+// `serve` answers the home's engine socket ($ZDX_HOME/run/engine.sock) for
+// ordinary chat and editor turns (status, submit, subscribe, cancel; package
+// coordinator Server) until SIGINT or SIGTERM. It refuses to start while an
+// engine service runs on the home, and writes run/engine.pid, so `zdx engine
+// serve` refuses while it runs.
 //
 // The ZDX home is $ZDX_HOME, else ~/.zdx. The runner is --runner, else
 // $ZDX_COORDINATOR_RUNNER (for a retry or reconcile, else the input's own):
@@ -91,6 +98,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 		return turn(ctx, rest[1:], *root, zdxHome, stdout, stderr, lookup)
 	case "reconcile":
 		return reconcile(ctx, rest[1:], zdxHome, stdout, stderr, lookup)
+	case "serve":
+		fs := flag.NewFlagSet("serve", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		runner := fs.String("runner", "", "absolute path of the pinned zdx runner (default $"+RunnerEnv+")")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return 2
+		}
+		if *runner == "" {
+			*runner, _ = lookup(RunnerEnv)
+		}
+		return serve(ctx, zdxHome, *runner, stderr)
 	case "discard":
 		if len(rest) != 2 {
 			fmt.Fprintln(stderr, "usage: zdx-go coordinator discard INPUT")

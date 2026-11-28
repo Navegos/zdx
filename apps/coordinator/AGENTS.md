@@ -1,14 +1,15 @@
 # apps/coordinator
 
-Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): one ordinary turn through a pinned Rust runner (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"). Nothing in `zdx` execs it, and it changes no running service. Not in scope: persistent-profile turns and thread controls, steering, images, reruns, routes and delivery holds, queues.
+Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary turns through a pinned Rust runner, one at a time or served on the engine socket (`serve`), (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"). Nothing in `zdx` execs it, and it changes no running service. Not in scope: persistent-profile turns and thread controls, steering, images, reruns, routes and delivery holds, queues.
 
 ## Files
 
 - `turn.go`: `Run`/`Retry` (an attempt: lease, line count, turn files, runner, check, relay, outcome; a rerun of a recorded input), the protocol 2 input file and stdout lines.
+- `server.go`: `Server` (`serve`): the engine socket for `apps/shared/chat` clients: `status`, `submit`, `subscribe`, `cancel`; per-thread FIFO (bounded by `MaxQueued`), event fan-out, refusals.
 - `reconcile.go`: `Reconcile` and the attempt's own recovery: `zdx engine reconcile-turn` under the held lease, and what each answer leaves the input as.
 - `inputs.go`: the durable input store, `$ZDX_HOME/state/coordinator/inputs/<id>.json` (`0600`, it holds the user's text).
 - `proc_unix.go` / `proc_other.go`: the run-lease `flock`, the runner's process group, signals.
-- `cli/`: `zdx-go coordinator [--root ROOT] turn|inputs` (exit codes in the package doc).
+- `cli/`: `zdx-go coordinator [--root ROOT] turn|reconcile|inputs|discard|serve` (exit codes in the package doc).
 
 ## Rules
 
@@ -16,6 +17,7 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): one ordina
 - Never run a turn whose message may already be saved, except as an explicit rerun (`--retry --rerun`) that `reconcile-turn` confirmed under the same lease. An answer the thread holds removes the input; anything the thread does not say stays `ambiguous`.
 - `since_lines` is saved before the runner starts, so a `pending` input without it never started one. Count lines as Rust's `line_count` does (`countLines`).
 - The runner is an explicit absolute path (`--runner`, `$ZDX_COORDINATOR_RUNNER`), never PATH and never this binary. The check runs on the started process; protocol bumps follow the Rust side (`CHILD_PROTOCOL` in `crates/zdx-engine/src/orchestration/child_turn.rs`, pinned by its `protocol_wire_shape` test).
+- `serve` must never share a home with an engine service: it refuses a live `run/engine.pid` or an answering socket, and holds `run/engine.pid` itself so `zdx engine serve` refuses. Report only capabilities it serves: clients gate every operation on them.
 - The lease is Rust's (`zdx_engine::core::thread_lease`): an exclusive non-blocking `flock` on `$ZDX_HOME/run/thread-runs/<id>.lock`, passed as descriptor 3. Turn files go under `run/go-turns/`, never `run/chat-turns/` (the Rust service clears that one when it starts).
 
 ## Checks

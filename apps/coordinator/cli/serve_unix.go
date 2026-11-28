@@ -1,0 +1,34 @@
+//go:build unix
+
+package cli
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"path/filepath"
+
+	"github.com/tallesborges/zdx/apps/coordinator"
+)
+
+// serve runs `zdx-go coordinator serve`: the engine socket of the home for
+// ordinary chat and editor turns, until a signal.
+func serve(ctx context.Context, zdxHome, runner string, stderr io.Writer) int {
+	if runner == "" || !filepath.IsAbs(runner) {
+		fmt.Fprintf(stderr, "zdx-go coordinator: serve needs an absolute runner: pass --runner or set $%s\n", RunnerEnv)
+		return 2
+	}
+	s := &coordinator.Server{Home: zdxHome, Runner: runner}
+	ln, stop, err := s.Listen()
+	if err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
+	defer stop()
+	fmt.Fprintf(stderr, "zdx-go coordinator: serving %s (runner %s)\n", ln.Addr(), runner)
+	if err := s.Serve(ctx, ln); err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
+	return 0
+}

@@ -1,0 +1,337 @@
+//go:build unix
+
+package coordinator
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/tallesborges/zdx/apps/shared/chat"
+	"github.com/tallesborges/zdx/apps/shared/protocol"
+	"github.com/tallesborges/zdx/apps/shared/socket"
+)
+
+// served starts a Server on f's home with runner; the chat client is the
+// one the chat TUI and the ACP agent use.
+func served(t *testing.T, f *fixture, runner string, env []string) (*Server, *chat.Client) {
+	t.Helper()
+	s := &Server{Home: f.home, Runner: runner, Env: env, HelloTimeout: 5 * time.Second, CancelGrace: 3 * time.Second}
+	ln, stop, err := s.Listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- s.Serve(ctx, ln) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("serve: %v", err)
+		}
+		stop()
+	})
+	return s, chat.New(f.home, f.root)
+}
+
+// raw sends one request line and returns the first reply line.
+func raw(t *testing.T, home, line string) map[string]any {
+	t.Helper()
+	conn, err := net.Dial("unix", protocol.SocketPath(home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.Write([]byte(line + "\n")); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 64<<10)
+	n, _ := conn.Read(buf)
+	var reply map[string]any
+	if err := json.Unmarshal([]byte(strings.SplitN(string(buf[:n]), "\n", 2)[0]), &reply); err != nil {
+		t.Fatalf("reply %q: %v", buf[:n], err)
+	}
+	return reply
+}
+
+// collect reads sub's events until n turn_ended events arrived.
+func collect(t *testing.T, sub *chat.Subscription, ended int) []chat.Event {
+	t.Helper()
+	var out []chat.Event
+	timeout := time.After(30 * time.Second)
+	for ended > 0 {
+		select {
+		case ev, ok := <-sub.Events:
+			if !ok {
+				t.Fatalf("the subscription closed: %v (%d events)", sub.Err(), len(out))
+			}
+			out = append(out, ev)
+			if ev.Type == chat.EventTurnEnded {
+				ended--
+			}
+		case <-timeout:
+			t.Fatalf("timed out; events so far: %+v", out)
+		}
+	}
+	return out
+}
+
+// shape is the events as type (and agent type) with their turn id.
+func shape(events []chat.Event) []string {
+	var out []string
+	for _, ev := range events {
+		s := ev.Type
+		if ev.Type == chat.EventAgent {
+			a, _ := ev.Agent()
+			s += ":" + a.Type
+			if a.Type == "assistant_delta" {
+				s += "=" + a.Text
+			}
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// echoRunner is a fake runner: it logs `start <text>` and `end <text>` to
+// $DIR/log around a pause, streams one delta with the message, and ends the
+// turn saved. A SIGINT ends it interrupted and saved.
+const echoRunner = helloAndGo + `input=$(sed -n '/^--input$/{n;p;}' "$DIR/args")
+text=$(sed 's/.*"text":"\([^"]*\)".*/\1/' "$input")
+echo "start $text" >> "$DIR/log"
+trap 'printf "%s\n" "{\"event\":{\"type\":\"turn_finished\",\"status\":{\"status\":\"interrupted\"},\"final_text\":\"\",\"messages\":[],\"prior_message_count\":0}}" "\"persisted\""; echo "interrupted $text" >> "$DIR/log"; exit 0' INT
+i=0; while [ $i -lt 5 ] && [ ! -e "$DIR/hold" -o -e "$DIR/release" ]; do sleep 0.05; i=$((i+1)); done
+while [ -e "$DIR/hold" ] && [ ! -e "$DIR/release" ]; do sleep 0.05; done
+printf '%s\n' "{\"event\":{\"type\":\"assistant_delta\",\"text\":\"$text\"}}"
+echo "end $text" >> "$DIR/log"
+printf '%s\n' "{\"event\":{\"type\":\"turn_finished\",\"status\":{\"status\":\"completed\"},\"final_text\":\"$text\",\"messages\":[],\"prior_message_count\":0}}" '"persisted"'
+`
+
+// The chat client's round trip: two messages submitted back to back run as
+// two turns of one thread, one after the other (the second waits behind the
+// first), and the subscription gets each turn's events in order.
+func TestServerRunsTwoTurnsInOrder(t *testing.T) {
+	f := newFixture(t)
+	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	if err := c.Require(ctx, "ordinary_submit", "chat_submit", "subscribe_thread"); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "one"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "two"})
+	if err != nil || second.QueuedAhead != 1 || second.InTurn || second.InputID <= first.InputID {
+		t.Fatalf("second submit %+v %v (first %+v)", second, err, first)
+	}
+	got := shape(collect(t, sub, 2))
+	want := []string{
+		"turn_started", "agent:assistant_delta=one", "agent:turn_finished", "turn_ended",
+		"turn_started", "agent:assistant_delta=two", "agent:turn_finished", "turn_ended",
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Fatalf("events\n got %v\nwant %v", got, want)
+	}
+	if log := f.read("log"); log != "start one\nend one\nstart two\nend two\n" {
+		t.Fatalf("the turns overlapped: %q", log)
+	}
+	if turn, err := c.RunningTurn(ctx, "thread-1"); err != nil || turn != 0 {
+		t.Fatalf("running turn %d %v", turn, err)
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+}
+
+// A follow=turn submit streams its own turn on its connection and closes.
+func TestServerFollowedSubmitStreamsItsTurn(t *testing.T) {
+	f := newFixture(t)
+	served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	conn, err := net.Dial("unix", protocol.SocketPath(f.home))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	req, _ := json.Marshal(map[string]any{"op": "submit", "thread_id": "thread-1", "root": f.root, "ordinary": true, "chat": true,
+		"text": "followed", "images": []any{}, "follow": "turn", "delivery": "queue"})
+	conn.Write(append(req, '\n'))
+	_ = conn.SetReadDeadline(time.Now().Add(20 * time.Second))
+	dec := json.NewDecoder(conn)
+	var kinds []string
+	for {
+		var line map[string]any
+		if err := dec.Decode(&line); err != nil {
+			break
+		}
+		kind, _ := line["reply"].(string)
+		if ev, ok := line["event"].(map[string]any); ok {
+			kind += ":" + ev["type"].(string)
+		}
+		kinds = append(kinds, kind)
+	}
+	want := "submitted event:turn_started event:agent event:agent event:turn_ended"
+	if strings.Join(kinds, " ") != want {
+		t.Fatalf("got %v", kinds)
+	}
+}
+
+// One thread waits with at most MaxQueued inputs; the next submit is
+// refused with busy and keeps nothing. Cancel with clear_queue interrupts
+// the running turn (its runner saves it) and drops the waiting inputs.
+func TestServerBoundsTheQueueAndCancels(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "running"}); err != nil {
+		t.Fatal(err)
+	}
+	for !strings.Contains(f.read("log"), "start running") {
+		time.Sleep(20 * time.Millisecond)
+	}
+	for i := 0; i < MaxQueued; i++ {
+		if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "waiting"}); err != nil {
+			t.Fatalf("submit %d: %v", i, err)
+		}
+	}
+	_, err = c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "too many"})
+	var se *protocol.ServiceError
+	if !errors.As(err, &se) || se.Code != "busy" {
+		t.Fatalf("a submit past the bound: %v", err)
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 1+MaxQueued {
+		t.Fatalf("kept %d inputs", len(inputs))
+	}
+	if err := c.Cancel(ctx, "thread-1", true); err != nil {
+		t.Fatal(err)
+	}
+	events := collect(t, sub, 1)
+	var dropped int
+	var status string
+	for _, ev := range events {
+		if ev.Type == chat.EventInputsDropped {
+			dropped += len(ev.InputIDs)
+		}
+		if a, _ := ev.Agent(); a.Type == "turn_finished" {
+			status = a.Status.Status
+		}
+	}
+	if dropped != MaxQueued || status != "interrupted" {
+		t.Fatalf("dropped %d, status %q: %v", dropped, status, shape(events))
+	}
+	if !strings.Contains(f.read("log"), "interrupted running") || strings.Count(f.read("log"), "start") != 1 {
+		t.Fatalf("log %q", f.read("log"))
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+}
+
+// What this slice does not serve is refused with a reason, and the chat
+// client sees the missing capabilities before it sends anything.
+func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
+	f := newFixture(t)
+	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	var unsupported *protocol.ErrUnsupported
+	if err := c.Require(context.Background(), chat.Required...); !errors.As(err, &unsupported) {
+		t.Fatalf("the chat TUI's full set: %v", err)
+	}
+	if _, err := c.Submit(context.Background(), chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); !errors.As(err, &unsupported) {
+		t.Fatalf("a rerun: %v", err)
+	}
+	submit := func(extra string) string {
+		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
+	}
+	for line, why := range map[string]string{
+		`{"op":"catalog","kind":"picker"}`:                                             `does not serve "catalog"`,
+		`{"op":"update_thread","thread_id":"thread-1"}`:                                `does not serve "update_thread"`,
+		`{"op":"thread_view","thread_id":"thread-1"}`:                                  `does not serve "thread_view"`,
+		`{"op":"record_delivery","thread_id":"thread-1"}`:                              `does not serve "record_delivery"`,
+		`{"op":"subscribe","renderer":true}`:                                           "only a plain subscription",
+		`not json`:                                                                     "not a JSON object",
+		submit(`,"route":{"chat":-1,"topic":2}`):                                       "routed",
+		submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`):                  "images",
+		submit(`,"rerun":true`):                                                        "reruns",
+		submit(`,"model":"anthropic:x"`):                                               "model",
+		submit(`,"follow":"settled"`):                                                  "follow settled",
+		strings.Replace(submit(""), `"ordinary":true`, `"ordinary":false`, 1):          "persistent-profile",
+		strings.Replace(submit(""), `"thread_id":"thread-1"`, `"thread_id":"../x"`, 1): "invalid thread id",
+	} {
+		reply := raw(t, f.home, line)
+		if reply["reply"] != "error" || !strings.Contains(reply["message"].(string), why) {
+			t.Errorf("%s: %v", line, reply)
+		}
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("a refused submit kept %+v", inputs)
+	}
+	if f.exists("args") {
+		t.Fatal("a refused submit started a runner")
+	}
+}
+
+// A runner that never starts the turn ends it failed on the stream, with
+// the message kept (not started) and named.
+func TestServerReportsATurnThatDidNotStart(t *testing.T) {
+	f := newFixture(t)
+	_, c := served(t, f, filepath.Join(f.dir, "absent"), nil)
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	events := collect(t, sub, 1)
+	a, _ := events[len(events)-2].Agent()
+	in := f.kept(StateNotStarted)
+	if a.Type != "turn_finished" || a.Status.Status != "failed" || !strings.Contains(a.Status.Message, in.ID) {
+		t.Fatalf("%v %+v %+v", shape(events), *a.Status, in)
+	}
+}
+
+// The server refuses to start on a home with an engine service, takes
+// run/engine.pid while it runs (so `zdx engine serve` refuses), and a
+// second server on the same home is refused.
+func TestServerDoesNotShareAHome(t *testing.T) {
+	f := newFixture(t)
+	run := filepath.Join(f.home, "run")
+	os.MkdirAll(run, 0o700)
+	os.WriteFile(filepath.Join(run, "engine.pid"), []byte(itoa(os.Getppid())), 0o600)
+	if _, _, err := (&Server{Home: f.home}).Listen(); err == nil || !strings.Contains(err.Error(), "engine service runs") {
+		t.Fatalf("a live engine.pid: %v", err)
+	}
+	os.Remove(filepath.Join(run, "engine.pid"))
+	served(t, f, f.runner(echoRunner), nil)
+	if pid, _ := os.ReadFile(filepath.Join(run, "engine.pid")); string(pid) != itoa(os.Getpid()) {
+		t.Fatalf("engine.pid %q", pid)
+	}
+	if _, _, err := (&Server{Home: f.home}).Listen(); err == nil {
+		t.Fatal("a second server started")
+	}
+	if _, err := socket.NewClient(protocol.SocketPath(f.home)).Status(context.Background(), nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func itoa(n int) string { return strconv.Itoa(n) }
