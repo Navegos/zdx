@@ -71,14 +71,15 @@ func (f *fixture) script(body string) string {
 	return path
 }
 
-// mirrorsCase answers a fake runner's `coordinator_worker_mirrors` (a
-// server asks it when it starts) with none and its operations check
-// (opsCheck), then runs the script again on
-// any other thread-op line, so the rest of the script reads it as before.
-const mirrorsCase = `case " $* " in *" thread-op "*) if [ -z "$FAKE_REPLAYED" ]; then
+// mirrorsCase answers what a server asks a fake runner when it starts:
+// `coordinator_worker_mirrors` with none, and `coordinator_runner_ops` with
+// every operation the server relays (checkRunnerOps). It runs the script
+// again on any other thread-op line, so the rest of the script reads it as
+// before.
+var mirrorsCase = `case " $* " in *" thread-op "*) if [ -z "$FAKE_REPLAYED" ]; then
 IFS= read -r req
 case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;;
-*zdx-go-coordinator-check*) echo '{"reply":"text","text":"check"}'; exit 0;; esac
+*coordinator_runner_ops*) echo '` + runnerOpsReply(relayedOps()) + `'; exit 0;; esac
 printf '%s\n' "$req" | FAKE_REPLAYED=1 "$0" "$@"; exit $?
 fi;; esac
 `
@@ -95,6 +96,12 @@ func (f *fixture) runnerWith(body, reconcile string) string {
 		f.t.Fatal(err)
 	}
 	return path
+}
+
+// runnerOpsReply is a runner's answer to coordinator_runner_ops.
+func runnerOpsReply(ops []string) string {
+	b, _ := json.Marshal(map[string]any{"reply": "runner_ops", "ops": ops})
+	return string(b)
 }
 
 func (f *fixture) turn(runner string) Turn {

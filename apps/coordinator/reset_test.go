@@ -6,6 +6,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -203,24 +204,76 @@ func TestServerRunsASubmitMadeDuringAResetAfterIt(t *testing.T) {
 	}
 }
 
-// A runner that answers the worker check but not this build's
-// runner-answered operations (a build from before them) is refused before
-// anything is served: the server would report capabilities its runner
+// A runner that answers the worker check but not every operation this
+// server relays (a build from before one) is refused before anything is
+// served, naming what it lacks; so is one that cannot list them (a build
+// from before the list). The server would report capabilities its runner
 // refuses.
 func TestServerRefusesARunnerWithoutItsOperations(t *testing.T) {
 	f := newFixture(t)
-	runner := f.script(`case " $* " in *" thread-op "*)
+	fewer := slices.DeleteFunc(relayedOps(), func(op string) bool { return op == "generate" || op == "reset_thread" })
+	for answer, why := range map[string]string{
+		runnerOpsReply(fewer): "does not answer generate, reset_thread",
+		`{"reply":"error","code":"invalid","message":"parse the request: unknown variant"}`: "does not list the operations it answers: parse the request",
+	} {
+		runner := f.script(`case " $* " in *" thread-op "*)
 IFS= read -r req
 case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;; esac
-echo '{"reply":"error","code":"invalid","message":"thread-op answers catalog only"}'; exit 0;; esac
+echo '` + answer + `'; exit 0;; esac
 exit 9
 `)
-	s := &Server{Home: f.home, Runner: runner, Root: f.root}
-	err := s.Prepare(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "cannot answer this coordinator's operations") || !strings.Contains(err.Error(), "thread-op answers catalog only") {
-		t.Fatalf("Prepare: %v", err)
+		s := &Server{Home: f.home, Runner: runner, Root: f.root}
+		err := s.Prepare(context.Background())
+		if err == nil || !strings.Contains(err.Error(), "cannot answer this coordinator's operations") || !strings.Contains(err.Error(), why) {
+			t.Fatalf("Prepare: %v, want %q", err, why)
+		}
+		if _, err := os.Stat(filepath.Join(f.home, "run", "engine.pid")); !os.IsNotExist(err) {
+			t.Fatalf("a refused runner took the home: %v", err)
+		}
 	}
-	if _, err := os.Stat(filepath.Join(f.home, "run", "engine.pid")); !os.IsNotExist(err) {
-		t.Fatalf("a refused runner took the home: %v", err)
+}
+
+// Making a thread a persistent profile is the engine service's check
+// here: refused with its conflict once the thread's last submit was an
+// ordinary one (the runner is not asked); a thread with nothing here is
+// relayed with the worker exec contract, so a runner that cannot run
+// profile turns refuses it. A metadata change without a profile is relayed
+// as before.
+func TestServerChecksAProfileUpdate(t *testing.T) {
+	f := newFixture(t)
+	updateCase := `case " $* " in *" thread-op "*)
+IFS= read -r line
+case "$line" in *'"op":"update_thread"'*)
+printf '%s | %s\n' "$*" "$line" >> "$DIR/ops"
+echo '{"reply":"thread_updated","thread_id":"x"}'; exit 0;; esac;; esac
+`
+	_, c := served(t, f, f.runner(updateCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+	reply := raw(t, f.home, `{"op":"update_thread","thread_id":"thread-1","persistent_profile":"orchestrator"}`)
+	if reply["code"] != "conflict" || reply["message"] != "thread 'thread-1' runs here as an ordinary thread; it cannot take a profile" {
+		t.Fatalf("%v", reply)
+	}
+	if f.exists("ops") {
+		t.Fatalf("the runner was asked: %q", f.read("ops"))
+	}
+	if reply := raw(t, f.home, `{"op":"update_thread","thread_id":"thread-2","persistent_profile":"orchestrator"}`); reply["reply"] != "thread_updated" {
+		t.Fatalf("%v", reply)
+	}
+	if got := f.read("ops"); !strings.Contains(got, "thread-op --protocol 2 --worker-exec 1 |") || !strings.Contains(got, `"thread_id":"thread-2"`) {
+		t.Fatalf("the runner got %q", got)
+	}
+	if reply := raw(t, f.home, `{"op":"update_thread","thread_id":"thread-1","title":"x"}`); reply["reply"] != "thread_updated" {
+		t.Fatalf("%v", reply)
+	}
+	if st := statusThreads(t, f.home); len(st) != 1 {
+		t.Fatalf("a profile update left a thread entry: %v", st)
 	}
 }

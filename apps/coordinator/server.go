@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,7 +28,7 @@ import (
 // sent anyway gets an `invalid` error that names it. `catalog`
 // (`reopen_thread` is its reopen kind), `update_thread`, the thread views,
 // `thread_root`, `resolve_thread`, `compose_user_text`, `reply_parts`,
-// `set_chat_model`, `topic_start`, `btw_seed`, the delete of a
+// `set_chat_model`, `topic_start`, `btw_seed`, `generate`, the delete of a
 // `reset_thread` (after this server's own check, resetThread), and the
 // write of a `record_delivery` are answered by the runner (`zdx engine
 // thread-op`), with the engine service's own functions; holds and their
@@ -41,7 +42,7 @@ var Capabilities = []string{
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 	"touched_workers", "worker_mirror_route",
 	"prepare_image", "transcribe_audio", "prepare_photo",
-	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root",
+	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root", "generate",
 }
 
 // runnerOps are the operations the runner answers as they are: catalogs
@@ -49,15 +50,27 @@ var Capabilities = []string{
 // ready for a turn, an incoming audio file transcribed with the chat
 // root's config, a reply photo made ready for sendPhoto), the chat's
 // default model written to its workspace config, a seeded topic's start
-// and the `/btw` seed, and the thread a Git route means (`thread_root`),
-// with the engine service's own functions.
+// and the `/btw` seed, the thread a Git route means (`thread_root`), and
+// helper text (`generate`: titles, recaps, handoffs, drafted prompts, from
+// the chat root's helper models), with the engine service's own functions.
 var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true,
 	"prepare_image": true, "transcribe_audio": true, "prepare_photo": true,
-	"set_chat_model": true, "topic_start": true, "btw_seed": true, "thread_root": true}
+	"set_chat_model": true, "topic_start": true, "btw_seed": true, "thread_root": true, "generate": true}
 
 // TranscribeTimeout bounds a transcribe_audio (a provider call that can
 // take minutes, as the bot's client allows).
 const TranscribeTimeout = 5 * time.Minute
+
+// HelperTimeout bounds a generate, as the bot's client does: the runner's
+// helpers have their own, shorter limits (a title tries two models for up
+// to a minute each; a handoff or a drafted prompt up to two minutes), so
+// this only stops a runner that never answers. A client that goes away
+// does not stop it (the engine service finishes it and drops the answer).
+const HelperTimeout = 5 * time.Minute
+
+// longOps are the runner-answered operations bounded by their own timeout
+// instead of ThreadOpTimeout.
+var longOps = map[string]time.Duration{"transcribe_audio": TranscribeTimeout, "generate": HelperTimeout}
 
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
@@ -154,27 +167,47 @@ func (s *Server) Prepare(ctx context.Context) error {
 	return nil
 }
 
-// opsCheck is the runner-answered operation a runner from before this
-// build cannot answer: a `btw_seed` (no model call, no write). Capabilities
-// lists every runner-answered operation of this build, so a runner that
-// answers this one is checked to answer the set; a slice that adds one
-// moves this check to it.
-const opsCheck = `{"op":"btw_seed","thread_id":"zdx-go-coordinator-check","question":"check"}`
+// relayedOps are the engine-service operations this server has the
+// runner answer: runnerOps, the thread views, the delete of a
+// reset_thread, and the write of a record_delivery.
+func relayedOps() []string {
+	ops := []string{"reset_thread", "record_delivery"}
+	for op := range runnerOps {
+		ops = append(ops, op)
+	}
+	for op := range threadViews {
+		ops = append(ops, op)
+	}
+	slices.Sort(ops)
+	return ops
+}
 
-// checkRunnerOps refuses a runner that answers fewer runner-answered
-// operations than Capabilities reports: clients gate every operation on
-// the capabilities, so none may be one the pinned runner refuses.
+// checkRunnerOps refuses a runner that does not answer every operation
+// this server relays to it: clients gate every operation on Capabilities,
+// so none may be one the pinned runner refuses. The runner lists what it
+// answers (`coordinator_runner_ops`: no model call, no write); a build
+// from before the list refuses the request.
 func (s *Server) checkRunnerOps(ctx context.Context) error {
-	reply, err := s.runThreadOp(ctx, []byte(opsCheck), nil, false)
+	reply, err := s.runThreadOp(ctx, []byte(`{"op":"coordinator_runner_ops"}`), nil, false)
 	if err != nil {
 		return err
 	}
 	var answer struct {
-		Reply   string `json:"reply"`
-		Message string `json:"message"`
+		Reply   string   `json:"reply"`
+		Message string   `json:"message"`
+		Ops     []string `json:"ops"`
 	}
-	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "text" {
-		return fmt.Errorf("it does not answer btw_seed (it answers %s): %s", answer.Reply, answer.Message)
+	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "runner_ops" {
+		return fmt.Errorf("it does not list the operations it answers: %s", answer.Message)
+	}
+	var missing []string
+	for _, op := range relayedOps() {
+		if !slices.Contains(answer.Ops, op) {
+			missing = append(missing, op)
+		}
+	}
+	if len(missing) > 0 {
+		return fmt.Errorf("it does not answer %s", strings.Join(missing, ", "))
 	}
 	return nil
 }
@@ -195,9 +228,13 @@ type threadState struct {
 	// reconciling: inputs a stopped coordinator left are being settled
 	// (startup.go); the queue waits.
 	reconciling bool
-	// resetting: a reset_thread deletes the thread's history
-	// (resetThread); the queue waits.
-	resetting bool
+	// exclusive: a reset_thread deletes the thread's history
+	// (resetThread), or an update_thread makes it a persistent profile
+	// (updateThread); the queue waits.
+	exclusive bool
+	// ordinary: the thread's last submit here was an ordinary one; it
+	// cannot take a profile (as the engine service's entry.ordinary).
+	ordinary bool
 }
 
 type queued struct {
@@ -446,14 +483,16 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.workerOp(conn, head.Op, line)
 	case "reset_thread":
 		s.resetThread(ctx, conn, line)
+	case "update_thread":
+		s.updateThread(ctx, conn, line)
 	default:
 		if threadViews[head.Op] || runnerOps[head.Op] {
 			opCtx := ctx
-			if head.Op == "transcribe_audio" {
+			if limit, ok := longOps[head.Op]; ok {
 				// Beyond ThreadOpTimeout: runThreadOpWith keeps the shorter
 				// of the two deadlines, so this one is set here.
 				var cancel context.CancelFunc
-				opCtx, cancel = context.WithTimeout(context.WithValue(ctx, longOp{}, true), TranscribeTimeout)
+				opCtx, cancel = context.WithTimeout(context.WithValue(ctx, longOp{}, true), limit)
 				defer cancel()
 			}
 			s.threadOp(opCtx, conn, line)
@@ -592,7 +631,7 @@ func threadStatus(id string, th *threadState) map[string]any {
 	}
 	return map[string]any{
 		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
-		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.resetting, "workers": []any{},
+		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive, "workers": []any{},
 	}
 }
 
@@ -705,7 +744,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued))
 		return
 	}
-	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.resetting
+	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive
 	s.mu.Unlock()
 	var in Input
 	var err error
@@ -730,7 +769,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		}
 	}
 	s.mu.Lock()
-	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.reconciling || th.resetting) {
+	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.reconciling || th.exclusive) {
 		s.mu.Unlock()
 		write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
 		return
@@ -772,6 +811,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		th.route = req.Route
 	}
 	th.root = t.Root
+	th.ordinary = !t.Profile
 	ahead := len(th.queue)
 	if th.running != nil || th.held != nil {
 		ahead++
@@ -795,7 +835,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 // empty.
 func (s *Server) drainThread(ctx context.Context, threadID string) {
 	s.mu.Lock()
-	if th := s.threads[threadID]; th == nil || th.draining || th.reconciling || th.resetting {
+	if th := s.threads[threadID]; th == nil || th.draining || th.reconciling || th.exclusive {
 		s.mu.Unlock()
 		return
 	} else {
@@ -1124,7 +1164,7 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 	id := *req.ThreadID
 	s.mu.Lock()
 	th := s.threads[id]
-	if th != nil && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.draining || th.reconciling || th.resetting) {
+	if th != nil && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.draining || th.reconciling || th.exclusive) {
 		s.mu.Unlock()
 		write(conn, errorReply("conflict", "thread '%s' has work queued or running; cancel it first", id))
 		return
@@ -1134,7 +1174,7 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 		th = &threadState{}
 		s.threads[id] = th
 	}
-	th.resetting = true
+	th.exclusive = true
 	s.mu.Unlock()
 	// Taken before the delete: an input a submit keeps meanwhile is the
 	// new thread's.
@@ -1154,7 +1194,7 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 		}
 	}
 	s.mu.Lock()
-	th.resetting = false
+	th.exclusive = false
 	empty := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && !th.reconciling
 	if empty && (reset || created) && s.threads[id] == th {
 		delete(s.threads, id)
@@ -1163,6 +1203,55 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 	s.mu.Unlock()
 	if start {
 		go s.drainThread(ctx, id)
+	}
+	if err != nil {
+		write(conn, errorReply("internal", "%v", err))
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, _ = conn.Write(append(reply, '\n'))
+}
+
+// updateThread has the runner apply a metadata change. One that makes the
+// thread a persistent profile is refused with `conflict`, as the engine
+// service refuses it, while the thread has work here or its last submit
+// here was an ordinary one; else the queue waits while the runner writes
+// it (its worker exec contract: a runner that cannot run profile turns
+// refuses), so no turn of the old kind starts meanwhile.
+func (s *Server) updateThread(ctx context.Context, conn net.Conn, line []byte) {
+	var req struct {
+		ThreadID          string          `json:"thread_id"`
+		PersistentProfile json.RawMessage `json:"persistent_profile"`
+	}
+	_ = json.Unmarshal(line, &req)
+	if len(req.PersistentProfile) == 0 || string(req.PersistentProfile) == "null" {
+		s.threadOp(ctx, conn, line)
+		return
+	}
+	s.mu.Lock()
+	th := s.threads[req.ThreadID]
+	if th != nil && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.draining || th.reconciling || th.exclusive || th.ordinary) {
+		s.mu.Unlock()
+		write(conn, errorReply("conflict", "thread '%s' runs here as an ordinary thread; it cannot take a profile", req.ThreadID))
+		return
+	}
+	created := th == nil
+	if created {
+		th = &threadState{}
+		s.threads[req.ThreadID] = th
+	}
+	th.exclusive = true
+	s.mu.Unlock()
+	reply, err := s.runWorkerOp(ctx, line)
+	s.mu.Lock()
+	th.exclusive = false
+	if created && th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && s.threads[req.ThreadID] == th {
+		delete(s.threads, req.ThreadID)
+	}
+	start := len(th.queue) > 0 && th.running == nil && th.held == nil
+	s.mu.Unlock()
+	if start {
+		go s.drainThread(ctx, req.ThreadID)
 	}
 	if err != nil {
 		write(conn, errorReply("internal", "%v", err))

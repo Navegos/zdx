@@ -272,7 +272,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "thread_context", "monitor_views", "feedback_submit", "artifact_views"} {
+	for _, capability := range []string{"thread_context", "monitor_views", "feedback_submit", "artifact_views"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -281,7 +281,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
 	}
 	for line, why := range map[string]string{
-		`{"op":"generate","kind":"title","text":"x"}`:               `does not serve "generate"`,
+		`{"op":"feedback_submit","thread_id":"thread-1"}`:           `does not serve "feedback_submit"`,
 		`{"op":"release","thread_id":"thread-1","turn_id":1}`:       "`holder` token",
 		`{"op":"monitor_snapshot"}`:                                 `does not serve "monitor_snapshot"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
@@ -383,7 +383,7 @@ printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
 		t.Fatalf("the runner got %q", f.read("op"))
 	}
 	for _, op := range []string{"threads_list", "thread_view", "thread_trajectory", "thread_workers", "thread_root",
-		"btw_seed", "topic_start", "set_chat_model"} {
+		"btw_seed", "topic_start", "set_chat_model", "generate"} {
 		line := `{"op":"` + op + `","thread_id":"thread-1"}`
 		if reply := raw(t, f.home, line); reply["reply"] != "catalog" || f.read("op") != line {
 			t.Fatalf("%s: %v (runner got %q)", op, reply, f.read("op"))
