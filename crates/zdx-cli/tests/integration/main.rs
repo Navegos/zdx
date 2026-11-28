@@ -39,6 +39,7 @@ mod responses_usage;
 mod service;
 mod stream_stall;
 mod subagent_continuation;
+mod thread_op_media;
 mod thread_schema;
 mod threads_export;
 mod threads_list_show;

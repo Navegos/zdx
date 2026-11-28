@@ -193,6 +193,26 @@ pub async fn thread_op(
         Ok(Request::ReplyParts { final_text }) => {
             Reply::ReplyParts(zdx_engine::core::chat_turn::reply_parts(&final_text))
         }
+        Ok(Request::PrepareImage { path }) => {
+            zdx_engine::orchestration::server::prepare_image_reply(path).await
+        }
+        Ok(Request::PreparePhoto { path }) => {
+            zdx_engine::orchestration::server::prepare_photo_reply(path).await
+        }
+        Ok(Request::TranscribeAudio {
+            path,
+            file_name,
+            mime_type,
+            root,
+        }) => {
+            zdx_engine::orchestration::server::transcribe_audio_reply(
+                &path,
+                &file_name,
+                mime_type.as_deref(),
+                &root,
+            )
+            .await
+        }
         Ok(Request::RecordDelivery {
             thread_id, record, ..
         }) => match record_delivery(&thread_id, record, run_lease_fd, interrupted) {
@@ -202,7 +222,8 @@ pub async fn thread_op(
         Ok(_) => error(
             ErrorCode::Invalid,
             "thread-op answers catalog, update_thread, the thread views, resolve_thread, \
-             compose_user_text, reply_parts, and record_delivery only"
+             compose_user_text, reply_parts, prepare_image, prepare_photo, transcribe_audio, \
+             and record_delivery only"
                 .to_string(),
         ),
         Err(err) => error(ErrorCode::Invalid, format!("parse the request: {err}")),

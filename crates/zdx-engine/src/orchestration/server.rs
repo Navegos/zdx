@@ -334,50 +334,14 @@ async fn handle_connection(engine: Arc<Engine>, stream: UnixStream) -> Result<()
         Request::ComposeUserText(input) => Reply::Text {
             text: crate::core::chat_turn::compose_user_text(&input),
         },
-        Request::PrepareImage { path } => {
-            if let Err(err) = check_input_size(&path) {
-                return write_reply(&mut write, &error_reply(&err)).await;
-            }
-            match tokio::task::spawn_blocking(move || {
-                std::fs::read(&path)
-                    .map(|bytes| crate::core::chat_turn::prepare_inline_image(&path, &bytes))
-            })
-            .await
-            {
-                Ok(Ok(prepared)) => Reply::PreparedImage(prepared),
-                Ok(Err(err)) => Reply::Error {
-                    message: format!("read image: {err}"),
-                    code: Some(super::protocol::ErrorCode::NotFound),
-                },
-                Err(err) => error_reply(&anyhow::anyhow!("prepare image: {err}")),
-            }
-        }
-        Request::PreparePhoto { path } => {
-            if !path.is_file() {
-                return write_reply(
-                    &mut write,
-                    &Reply::Error {
-                        message: format!("photo not found: {}", path.display()),
-                        code: Some(super::protocol::ErrorCode::NotFound),
-                    },
-                )
-                .await;
-            }
-            match tokio::task::spawn_blocking(move || prepare_photo(&path)).await {
-                Ok(Ok(reply)) => reply,
-                Ok(Err(err)) => error_reply(&err),
-                Err(err) => error_reply(&anyhow::anyhow!("prepare photo: {err}")),
-            }
-        }
+        Request::PrepareImage { path } => prepare_image_reply(path).await,
+        Request::PreparePhoto { path } => prepare_photo_reply(path).await,
         Request::TranscribeAudio {
             path,
             file_name,
             mime_type,
             root,
-        } => match transcribe_audio(&path, &file_name, mime_type.as_deref(), &root).await {
-            Ok(transcript) => Reply::Transcript { transcript },
-            Err(err) => error_reply(&err),
-        },
+        } => transcribe_audio_reply(&path, &file_name, mime_type.as_deref(), &root).await,
         Request::View(request) => match engine.views() {
             Some(views) => match views.view(request).await {
                 Ok(output) => Reply::View(output),
@@ -414,6 +378,58 @@ fn submitted(result: Result<super::runtime::Submitted>, holder: Option<String>) 
             in_turn: submitted.in_turn,
             holder: holder.filter(|_| !submitted.in_turn),
         },
+        Err(err) => error_reply(&err),
+    }
+}
+
+/// The reply to `prepare_image`: how a saved incoming image reaches the
+/// model (an inline copy, or saved only with the reason). Also answered by
+/// `zdx engine thread-op` for a Go coordinator.
+pub async fn prepare_image_reply(path: PathBuf) -> Reply {
+    if let Err(err) = check_input_size(&path) {
+        return error_reply(&err);
+    }
+    match tokio::task::spawn_blocking(move || {
+        std::fs::read(&path)
+            .map(|bytes| crate::core::chat_turn::prepare_inline_image(&path, &bytes))
+    })
+    .await
+    {
+        Ok(Ok(prepared)) => Reply::PreparedImage(prepared),
+        Ok(Err(err)) => Reply::Error {
+            message: format!("read image: {err}"),
+            code: Some(super::protocol::ErrorCode::NotFound),
+        },
+        Err(err) => error_reply(&anyhow::anyhow!("prepare image: {err}")),
+    }
+}
+
+/// The reply to `prepare_photo` (see [`prepare_photo`]). Also answered by
+/// `zdx engine thread-op` for a Go coordinator.
+pub async fn prepare_photo_reply(path: PathBuf) -> Reply {
+    if !path.is_file() {
+        return Reply::Error {
+            message: format!("photo not found: {}", path.display()),
+            code: Some(super::protocol::ErrorCode::NotFound),
+        };
+    }
+    match tokio::task::spawn_blocking(move || prepare_photo(&path)).await {
+        Ok(Ok(reply)) => reply,
+        Ok(Err(err)) => error_reply(&err),
+        Err(err) => error_reply(&anyhow::anyhow!("prepare photo: {err}")),
+    }
+}
+
+/// The reply to `transcribe_audio` (see [`transcribe_audio`]). Also
+/// answered by `zdx engine thread-op` for a Go coordinator.
+pub async fn transcribe_audio_reply(
+    path: &Path,
+    file_name: &str,
+    mime_type: Option<&str>,
+    root: &Path,
+) -> Reply {
+    match transcribe_audio(path, file_name, mime_type, root).await {
+        Ok(transcript) => Reply::Transcript { transcript },
         Err(err) => error_reply(&err),
     }
 }
