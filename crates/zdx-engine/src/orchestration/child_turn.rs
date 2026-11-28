@@ -1135,6 +1135,56 @@ pub fn reconcile_turn(args: &ReconcileArgs) -> Result<Reconciled> {
     Ok(found)
 }
 
+/// The thread's last user message and the number of lines before it: the
+/// `text` and `since_lines` of a rerun input for a thread a coordinator
+/// kept no input for (a failure saved by another run). The rerun then
+/// checks it with [`reconcile_turn`] under the lease, as any rerun.
+///
+/// # Errors
+/// `not_found` when the thread does not exist; `invalid` when it has no
+/// user message with text, or a line cannot be read.
+pub fn last_user_message(thread_id: &str) -> Result<(usize, String)> {
+    use super::protocol::ErrorCode;
+    use super::thread_ops::coded;
+    super::thread_ops::validate_thread_id(thread_id)?;
+    let path = thread_file(thread_id);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(coded(
+                ErrorCode::NotFound,
+                "`rerun` needs an existing thread",
+            ));
+        }
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let mut found = None;
+    for (index, line) in bytes.split_inclusive(|byte| *byte == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<ThreadEvent>(line) {
+            Ok(ThreadEvent::Message { role, text, .. }) if role == "user" => {
+                found = Some((index, text));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Err(coded(
+                    ErrorCode::Invalid,
+                    format!("line {} of thread '{thread_id}' cannot be read", index + 1),
+                ));
+            }
+        }
+    }
+    match found {
+        Some((since, text)) if !text.is_empty() => Ok((since, text)),
+        _ => Err(coded(
+            ErrorCode::Invalid,
+            format!("thread '{thread_id}' has no user message with text to answer again"),
+        )),
+    }
+}
+
 /// Marks a turn [`classify`] found without an outcome, for
 /// [`reconcile_turn`] to save its failure.
 const NO_OUTCOME: &str = "no outcome";

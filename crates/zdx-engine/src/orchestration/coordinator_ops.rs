@@ -33,7 +33,25 @@ enum CoordinatorOp {
         root: PathBuf,
         #[serde(default)]
         profile: Option<String>,
+        /// The model a new thread is created with (`--model`); refused
+        /// for an existing one, as the engine service refuses it.
+        #[serde(default)]
+        model: Option<String>,
     },
+    /// Creates an ordinary thread with a model (a submit's `model`), as the
+    /// engine service does when it accepts that submit. Refused for an
+    /// existing thread.
+    #[serde(rename = "coordinator_open_ordinary_thread")]
+    OpenOrdinaryThread {
+        thread_id: String,
+        root: PathBuf,
+        model: String,
+    },
+    /// The thread's last user message and the line count before it, for a
+    /// rerun of a thread this coordinator kept no input for
+    /// ([`super::child_turn::last_user_message`]).
+    #[serde(rename = "coordinator_last_user_message")]
+    LastUserMessage { thread_id: String },
     /// Runs one thread control of `owner_thread_id`'s profile turn, with the
     /// coordinator's workers of that thread as they are now. A worker it
     /// creates is written (its thread), and returned for the coordinator to
@@ -196,6 +214,37 @@ pub async fn answer(line: &str, worker_exec: Option<u32>) -> Option<Value> {
     })
 }
 
+/// The thread operations of [`run`] that a submit's input needs: a new
+/// ordinary thread with a model, and the last user message of a rerun.
+async fn thread_input(op: CoordinatorOp) -> Result<Value> {
+    match op {
+        CoordinatorOp::OpenOrdinaryThread {
+            thread_id,
+            root,
+            model,
+        } => {
+            let root = root
+                .canonicalize()
+                .with_context(|| format!("project root does not exist: {}", root.display()))?;
+            let id = tokio::task::spawn_blocking(move || {
+                super::runtime::open_ordinary_thread(Some(&thread_id), &root, Some(&model))
+            })
+            .await
+            .context("open the thread")??;
+            Ok(json!({"reply": "thread_opened", "thread_id": id}))
+        }
+        CoordinatorOp::LastUserMessage { thread_id } => {
+            let found = tokio::task::spawn_blocking(move || {
+                super::child_turn::last_user_message(&thread_id)
+            })
+            .await
+            .context("read the thread")??;
+            Ok(json!({"reply": "last_user_message", "since_lines": found.0, "text": found.1}))
+        }
+        _ => bail!("not a thread input operation"),
+    }
+}
+
 /// The feedback operations of [`run`].
 async fn feedback(op: CoordinatorOp) -> Result<Value> {
     match op {
@@ -230,6 +279,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             thread_id,
             root,
             profile,
+            model,
         } => {
             let root = root
                 .canonicalize()
@@ -239,12 +289,15 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
                     Some(&thread_id),
                     &root,
                     profile.as_deref(),
-                    None,
+                    model.as_deref(),
                 )
             })
             .await
             .context("open the thread")??;
             Ok(json!({"reply": "thread_opened", "thread_id": id}))
+        }
+        op @ (CoordinatorOp::OpenOrdinaryThread { .. } | CoordinatorOp::LastUserMessage { .. }) => {
+            thread_input(op).await
         }
         CoordinatorOp::ThreadControl {
             owner_thread_id,

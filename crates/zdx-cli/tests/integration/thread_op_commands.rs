@@ -276,6 +276,7 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
 /// answers, without a model call or a write; a Go coordinator checks it at
 /// start. Each listed operation is answered (never the "answers ... only"
 /// refusal), and an operation it does not answer is refused.
+#[allow(clippy::too_many_lines)] // one request per listed operation
 #[test]
 fn test_thread_op_lists_the_operations_it_answers() {
     let home = TempDir::new().unwrap();
@@ -319,6 +320,8 @@ fn test_thread_op_lists_the_operations_it_answers() {
         "usage_report",
         "coordinator_feedback_prepare",
         "coordinator_feedback_mark",
+        "coordinator_open_ordinary_thread",
+        "coordinator_last_user_message",
     ] {
         assert!(ops.contains(&op), "{op} is not listed: {ops:?}");
     }
@@ -355,6 +358,9 @@ fn test_thread_op_lists_the_operations_it_answers() {
             "root":root,"submission":"{not json"}),
         json!({"op":"coordinator_feedback_mark","thread_id":"telegram-7","submission_id":"s",
             "queued":true}),
+        json!({"op":"coordinator_open_ordinary_thread","thread_id":"telegram-7","root":root,
+            "model":"mode:gone"}),
+        json!({"op":"coordinator_last_user_message","thread_id":"telegram-7"}),
     ];
     let mut answered: Vec<&str> = vec!["transcribe_audio"];
     for request in &requests {
