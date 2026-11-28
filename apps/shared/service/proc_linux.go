@@ -49,3 +49,29 @@ func Birth(pid int) (uint64, bool) {
 // birthIsWallClock: Linux start times count ticks since boot, so a legacy
 // marker cannot be compared with them.
 const birthIsWallClock = false
+
+// executableOf is the executable of pid (/proc/<pid>/exe).
+func executableOf(pid int) (string, bool) {
+	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
+	return exe, err == nil
+}
+
+// processExecutables maps each process this user can read to its
+// executable.
+func processExecutables() (map[int]string, error) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return nil, err
+	}
+	out := map[int]string{}
+	for _, e := range entries {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil {
+			continue
+		}
+		if exe, ok := executableOf(pid); ok {
+			out[pid] = exe
+		}
+	}
+	return out, nil
+}

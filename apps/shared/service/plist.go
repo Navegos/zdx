@@ -16,13 +16,18 @@ import (
 // default.
 const botExitTimeoutSecs = 150
 
-// cliArgs are the arguments after the program path.
-func cliArgs(s Service, root string) []string {
+// cliArgs are the arguments after the program path. generations is the
+// engine's install root on the Go coordinator; "" is the Rust engine
+// service (the default).
+func cliArgs(s Service, root, generations string) []string {
 	switch s {
 	case Bot:
 		return []string{"gateway", "--root", root, "bot"}
 	case Scheduler:
 		return []string{"--root", root, "jobs", "scheduler"}
+	}
+	if generations != "" {
+		return []string{"--root", root, "engine", "launch", "--generations", generations}
 	}
 	return []string{"--root", root, "engine", "serve"}
 }
@@ -34,8 +39,19 @@ func cliArgs(s Service, root string) []string {
 // the provider API keys live. `exec` keeps launchd tracking the real
 // process, so `KeepAlive` still works.
 func (h *Host) RenderPlist(s Service, program, root string) string {
+	return h.renderPlist(s, program, cliArgs(s, root, ""), root)
+}
+
+// RenderCoordinatorPlist is the engine plist on the Go coordinator:
+// program (the stable `zdx`) runs `engine launch --generations
+// GENERATIONS`, which starts the generation `current` names as its child.
+func (h *Host) RenderCoordinatorPlist(program, root, generations string) string {
+	return h.renderPlist(Engine, program, cliArgs(Engine, root, generations), root)
+}
+
+func (h *Host) renderPlist(s Service, program string, cli []string, root string) string {
 	words := []string{shellQuote(program)}
-	for _, a := range cliArgs(s, root) {
+	for _, a := range cli {
 		words = append(words, shellQuote(a))
 	}
 	var args strings.Builder
@@ -97,6 +113,9 @@ type Launch struct {
 	ZdxHome *string
 	// Args are the service command's arguments after the program.
 	Args []string
+	// Generations is the engine's install root on the Go coordinator
+	// (`engine launch --generations DIR`); "" for the Rust engine service.
+	Generations string
 }
 
 // InstalledLaunch reads the plist of s; nil, nil when it is not installed.
@@ -162,6 +181,11 @@ func ParseLaunch(plist string) (*Launch, error) {
 	if len(words) > 1 {
 		l.Args = words[1:]
 	}
+	for i, w := range l.Args {
+		if w == "--generations" && i+1 < len(l.Args) {
+			l.Generations = l.Args[i+1]
+		}
+	}
 	return l, nil
 }
 
@@ -170,9 +194,10 @@ func ParseLaunch(plist string) (*Launch, error) {
 // when the bot moved from `zdx-gateway --root ROOT bot` to `zdx-go gateway
 // --root ROOT bot`; launchd keeps running the loaded command until the
 // service is installed again. The program path is not compared: `install
-// --program` may have set another one.
+// --program` may have set another one. An engine on the Go coordinator is
+// current in that mode: a restart keeps it there.
 func (l *Launch) IsOutdated(s Service) bool {
-	want := cliArgs(s, l.Root)
+	want := cliArgs(s, l.Root, l.Generations)
 	if len(want) != len(l.Args) {
 		return true
 	}

@@ -249,8 +249,12 @@ func CheckProgram(s Service, program string) error {
 	return nil
 }
 
-// Install writes the plist of s and bootstraps it into the GUI domain.
+// Install writes the plist of s and bootstraps it into the GUI domain. For
+// the engine it is InstallEngine on the Rust engine service, without force.
 func (h *Host) Install(s Service, program, root string) (string, error) {
+	if s == Engine {
+		return h.InstallEngine(program, root, "", false)
+	}
 	if err := CheckProgram(s, program); err != nil {
 		return "", err
 	}
@@ -271,28 +275,99 @@ func (h *Host) Install(s Service, program, root string) (string, error) {
 			}
 		}
 	}
-	plist := h.PlistPath(s)
-	if pid, ok := h.runningPID(s); ok && !isFile(plist) {
-		return "", fmt.Errorf("%s is already running (PID %d) outside launchd — stop it first, then re-run install", s, pid)
+	if err := h.writeAndBootstrap(s, h.RenderPlist(s, program, root)); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Installed and started %s (%s)", s, h.PlistPath(s)), nil
+}
+
+// InstallCoordinator is InstallEngine on the Go coordinator of the install
+// root generations.
+func (h *Host) InstallCoordinator(program, root, generations string, force bool) (string, error) {
+	if generations == "" {
+		return "", errors.New("the Go coordinator needs an install root of generations")
+	}
+	return h.InstallEngine(program, root, generations, force)
+}
+
+// InstallEngine installs the engine service: the Rust `zdx engine serve`
+// when generations is "", else the Go coordinator through `zdx engine
+// launch --generations GENERATIONS` (program stays the launchd job; see
+// Generation). Everything is checked before anything changes: the
+// program, and for the coordinator the program's launcher and the
+// generation `current` names (CheckGeneration). A switch between the two
+// while the engine runs has the guard of a restart unless force: the
+// running service's queues, workers, and holds live in its memory only.
+// After a switch it waits until the new engine answers on its socket.
+func (h *Host) InstallEngine(program, root, generations string, force bool) (string, error) {
+	if err := CheckProgram(Engine, program); err != nil {
+		return "", err
+	}
+	root, err := canonicalRoot(root)
+	if err != nil {
+		return "", err
+	}
+	var gen *Generation
+	if generations != "" {
+		if !filepath.IsAbs(generations) {
+			return "", fmt.Errorf("the install root %s is not an absolute path", generations)
+		}
+		if err := h.checkLauncher(program); err != nil {
+			return "", err
+		}
+		if gen, err = h.CheckGeneration(generations); err != nil {
+			return "", fmt.Errorf("%w; the engine service was not changed", err)
+		}
+	}
+	installed, err := h.InstalledLaunch(Engine)
+	if err != nil {
+		return "", err
+	}
+	switching := installed != nil && installed.Generations != generations
+	if switching {
+		if err := h.guard("switch engine", []Service{Engine}, force); err != nil {
+			return "", err
+		}
+	}
+	oldPID, hadOld := h.runningPID(Engine)
+	plist := h.RenderPlist(Engine, program, root)
+	if gen != nil {
+		plist = h.RenderCoordinatorPlist(program, root, generations)
+	}
+	if err := h.writeAndBootstrap(Engine, plist); err != nil {
+		return "", err
+	}
+	msg := fmt.Sprintf("Installed and started %s (%s)", Engine, h.PlistPath(Engine))
+	if gen != nil {
+		msg = fmt.Sprintf("Installed and started %s on the Go coordinator, generation %s (%s)", Engine, gen.ID, h.PlistPath(Engine))
+	}
+	if switching && !h.waitForEngine(oldPID, hadOld, h.Timing.EngineReady) {
+		return "", fmt.Errorf("%s; it did not answer on its socket within %ds: see `zdx service logs engine --err`", msg, int(h.Timing.EngineReady/time.Second))
+	}
+	return msg, nil
+}
+
+// writeAndBootstrap replaces the plist of s with plist and bootstraps it.
+func (h *Host) writeAndBootstrap(s Service, plist string) error {
+	path := h.PlistPath(s)
+	if pid, ok := h.runningPID(s); ok && !isFile(path) {
+		return fmt.Errorf("%s is already running (PID %d) outside launchd — stop it first, then re-run install", s, pid)
 	}
 	if err := os.MkdirAll(h.logsDir(), 0o777); err != nil {
-		return "", fmt.Errorf("create log dir %s: %w", h.logsDir(), err)
+		return fmt.Errorf("create log dir %s: %w", h.logsDir(), err)
 	}
-	if err := os.MkdirAll(filepath.Dir(plist), 0o777); err != nil {
-		return "", fmt.Errorf("create LaunchAgents dir %s: %w", filepath.Dir(plist), err)
+	if err := os.MkdirAll(filepath.Dir(path), 0o777); err != nil {
+		return fmt.Errorf("create LaunchAgents dir %s: %w", filepath.Dir(path), err)
 	}
 	// Installing over a loaded agent leaves launchd holding the old plist.
-	if isFile(plist) {
+	if isFile(path) {
 		_ = h.Launchd.Run("bootout", h.serviceTarget(s))
 		h.waitUntilUnloaded(s)
 	}
-	if err := os.WriteFile(plist, []byte(h.RenderPlist(s, program, root)), 0o666); err != nil {
-		return "", fmt.Errorf("write %s: %w", plist, err)
+	if err := os.WriteFile(path, []byte(plist), 0o666); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := h.Launchd.Run("bootstrap", h.domainTarget(), plist); err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("Installed and started %s (%s)", s, plist), nil
+	return h.Launchd.Run("bootstrap", h.domainTarget(), path)
 }
 
 // preflightOutputCap is how much preflight output is kept.
@@ -549,6 +624,12 @@ func (h *Host) reinstall(s Service, root string) (string, error) {
 	if l, err := h.InstalledLaunch(s); err == nil && l != nil && l.ZdxHome != nil &&
 		!samePath(*l.ZdxHome, h.ZdxHome) {
 		return "", fmt.Errorf("%s runs with ZDX_HOME %s, not %s; restart it from that home", s, *l.ZdxHome, h.ZdxHome)
+	}
+	if l, err := h.InstalledLaunch(s); err == nil && l != nil && s == Engine && l.Generations != "" {
+		if _, err := h.InstallCoordinator(h.DefaultProgram(), root, l.Generations, true); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("Restarted %s with its updated service definition", s), nil
 	}
 	if _, err := h.Install(s, h.DefaultProgramFor(s), root); err != nil {
 		return "", err

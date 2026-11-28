@@ -45,3 +45,39 @@ func Birth(pid int) (uint64, bool) {
 // birthIsWallClock: macOS start times are wall-clock microseconds, so a
 // legacy marker's `started_at` can be compared with them.
 const birthIsWallClock = true
+
+// executableOf is the executable path pid was started from
+// (`kern.procargs2`: argc, then the exec path). Other users' processes do
+// not answer.
+func executableOf(pid int) (string, bool) {
+	b, err := unix.SysctlRaw("kern.procargs2", pid)
+	if err != nil || len(b) <= 4 {
+		return "", false
+	}
+	b = b[4:]
+	end := 0
+	for end < len(b) && b[end] != 0 {
+		end++
+	}
+	if end == 0 {
+		return "", false
+	}
+	return string(b[:end]), true
+}
+
+// processExecutables maps each process this user can read to its
+// executable.
+func processExecutables() (map[int]string, error) {
+	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+	if err != nil {
+		return nil, err
+	}
+	out := map[int]string{}
+	for _, p := range procs {
+		pid := int(p.Proc.P_pid)
+		if exe, ok := executableOf(pid); ok {
+			out[pid] = exe
+		}
+	}
+	return out, nil
+}

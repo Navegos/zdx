@@ -182,6 +182,11 @@ deploy: build-release go-install install
 safe-deploy: build-release go-install install
     ~/.local/bin/zdx service restart all --queue
 
+# Opt-in, changes no service: stage this checkout's release pair as an engine generation of the Go coordinator in ~/.local/lib/zdx (`zdx service generations`; switch with `use`, then `zdx service install engine --engine coordinator` or a restart)
+generation-stage ID=`echo "$(git rev-parse --short=12 HEAD)-$(date +%Y%m%d%H%M%S)"`: build-release
+    apps/build.sh --no-web "{{ justfile_directory() }}/target/release/zdx-go"
+    "{{ justfile_directory() }}/target/release/zdx-go" service generations stage --id "{{ ID }}" --zdx "{{ justfile_directory() }}/target/release/zdx" --zdx-go "{{ justfile_directory() }}/target/release/zdx-go" {{ if codesign_id != "" { "--sign '" + codesign_id + "'" } else { "" } }}
+
 # Signed like `zdx` (the scheduler's jobs run in it) so macOS TCC grants survive rebuilds; signed under a temp name, then renamed
 # Build zdx-go (Mini App embedded) into ~/.local/bin/zdx-go, the path the bot service runs and `zdx` execs
 go-install:

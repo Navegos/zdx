@@ -40,12 +40,35 @@ func (h *Host) States() []State {
 // StatusEntry is one service in `status --json`. Keys are in the order the
 // Rust CLI printed them (sorted).
 type StatusEntry struct {
-	Installed  bool    `json:"installed"`
-	Label      string  `json:"label"`
-	PID        *int    `json:"pid"`
-	Service    Service `json:"service"`
-	Status     string  `json:"status"`
-	UptimeSecs *uint64 `json:"uptime_secs"`
+	// Coordinator is set for an engine installed on the Go coordinator.
+	Coordinator *CoordinatorStatus `json:"coordinator,omitempty"`
+	Installed   bool               `json:"installed"`
+	Label       string             `json:"label"`
+	PID         *int               `json:"pid"`
+	Service     Service            `json:"service"`
+	Status      string             `json:"status"`
+	UptimeSecs  *uint64            `json:"uptime_secs"`
+}
+
+// CoordinatorStatus is the engine service on the Go coordinator: its
+// install root, the generation `current` names (the next start's), and the
+// generation the running process runs from ("" when it runs none).
+type CoordinatorStatus struct {
+	Current     string `json:"current"`
+	Generations string `json:"generations"`
+	Running     string `json:"running"`
+}
+
+// coordinatorStatus is the engine's CoordinatorStatus, nil for the Rust
+// engine service or when its plist cannot be read.
+func (h *Host) coordinatorStatus() *CoordinatorStatus {
+	l, err := h.InstalledLaunch(Engine)
+	if err != nil || l == nil || l.Generations == "" {
+		return nil
+	}
+	c := &CoordinatorStatus{Generations: l.Generations, Running: h.RunningGeneration(l.Generations)}
+	c.Current, _ = currentID(l.Generations)
+	return c
 }
 
 // StatusReport is `zdx service status --json`.
@@ -67,6 +90,9 @@ func (h *Host) Report() StatusReport {
 		if st.Uptime != nil {
 			secs := uint64(*st.Uptime / time.Second)
 			e.UptimeSecs = &secs
+		}
+		if st.Service == Engine {
+			e.Coordinator = h.coordinatorStatus()
 		}
 		r.Services = append(r.Services, e)
 	}
@@ -107,6 +133,13 @@ func (h *Host) WriteStatus(w io.Writer, asJSON bool) error {
 			detail = fmt.Sprintf("running · PID %d", *st.PID)
 		}
 		fmt.Fprintf(w, "  %-9s %s  [%s]\n", st.Service, detail, launchd)
+		if c := h.coordinatorStatus(); st.Service == Engine && c != nil {
+			running := c.Running
+			if running == "" {
+				running = "none"
+			}
+			fmt.Fprintf(w, "            Go coordinator · current %s · running %s · %s\n", c.Current, running, c.Generations)
+		}
 	}
 	if queued != nil {
 		at := time.Time(queued.RequestedAt).Local().Format("2006-01-02 15:04:05")

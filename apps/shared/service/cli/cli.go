@@ -4,7 +4,7 @@
 //
 //	zdx-go service --root ROOT <command> ARGS
 //
-//	install [TARGET] [--program PATH]
+//	install [TARGET] [--program PATH] [--engine rust|coordinator [--generations DIR]] [--force]
 //	uninstall [TARGET]
 //	start [TARGET]
 //	stop [TARGET] [--force]
@@ -13,6 +13,15 @@
 //	run-queued-restart [--json]
 //	status [--json] [--observe]
 //	logs [TARGET] [--lines N] [--err]
+//	generations [--generations DIR] stage --id ID --zdx PATH --zdx-go PATH [--sign IDENTITY]
+//	generations [--generations DIR] use ID | list [--json] | check | prune ID
+//
+// `--engine` picks what the engine service runs: `rust` (`zdx engine
+// serve`) or `coordinator` (the Go coordinator of the install root
+// --generations, default ~/.local/lib/zdx, through `zdx engine launch`).
+// Without it the installed engine keeps its mode. A switch while the
+// engine runs is refused when work would be lost, unless --force.
+// `generations` manages that install root (service.Stage, Use, Prune).
 //
 // TARGET is bot, scheduler, engine, or all (the default). After `--` every
 // argument is positional, so a target is never read as a flag (zdx passes
@@ -27,6 +36,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -123,7 +133,7 @@ func Run(h *service.Host, args []string, stdout, stderr io.Writer) int {
 	commands := map[string]func([]string) error{
 		"install": a.install, "uninstall": a.uninstall, "start": a.start, "stop": a.stop,
 		"restart": a.restart, "restart-peers": a.restartPeers, "run-queued-restart": a.runQueued,
-		"status": a.status, "logs": a.logs,
+		"status": a.status, "logs": a.logs, "generations": a.generations,
 	}
 	cmd, ok := commands[args[0]]
 	if !ok {
@@ -161,7 +171,7 @@ func (a *app) printJSON(v any) error {
 }
 
 func (a *app) install(args []string) error {
-	f, err := parse(args, nil, []string{"program"}, true)
+	f, err := parse(args, []string{"force"}, []string{"program", "engine", "generations"}, true)
 	if err != nil {
 		return err
 	}
@@ -172,6 +182,16 @@ func (a *app) install(args []string) error {
 	program, hasProgram := f.values["program"]
 	if hasProgram && len(services) > 1 {
 		return fmt.Errorf("--program sets one service's program; install `%s` without it, or name one service", f.target)
+	}
+	mode, hasMode := f.values["engine"]
+	generations, hasGenerations := f.values["generations"]
+	switch {
+	case hasMode && mode != "rust" && mode != "coordinator":
+		return usagef("--engine is rust or coordinator, not %q", mode)
+	case (hasMode || f.bools["force"]) && f.target != "engine":
+		return usagef("--engine and --force apply to `install engine` only")
+	case hasGenerations && mode != "coordinator":
+		return usagef("--generations needs --engine coordinator")
 	}
 	programs := make([]string, len(services))
 	for i, s := range services {
@@ -187,7 +207,17 @@ func (a *app) install(args []string) error {
 		}
 	}
 	for i, s := range services {
-		msg, err := a.h.Install(s, programs[i], a.root)
+		var msg string
+		var err error
+		if s == service.Engine {
+			msg, err = a.installEngine(programs[i], mode, generations, f.bools["force"])
+		} else {
+			msg, err = a.h.Install(s, programs[i], a.root)
+		}
+		var blocked *service.Blocked
+		if errors.As(err, &blocked) {
+			return fmt.Errorf("%w; wait for it to finish, or retry with `--force` to drop it", err)
+		}
 		if err != nil {
 			return err
 		}
@@ -195,6 +225,126 @@ func (a *app) install(args []string) error {
 	}
 	a.println("Logs: " + a.h.LogPath(service.Bot, true))
 	return nil
+}
+
+// installEngine installs the engine in mode ("" keeps the installed one).
+func (a *app) installEngine(program, mode, generations string, force bool) (string, error) {
+	if mode == "" {
+		if l, err := a.h.InstalledLaunch(service.Engine); err == nil && l != nil && l.Generations != "" {
+			mode, generations = "coordinator", l.Generations
+		}
+	}
+	if mode != "coordinator" {
+		return a.h.InstallEngine(program, a.root, "", force)
+	}
+	if generations == "" {
+		generations = a.h.DefaultGenerations()
+	}
+	return a.h.InstallCoordinator(program, a.root, generations, force)
+}
+
+func (a *app) generations(args []string) error {
+	root := a.h.DefaultGenerations()
+	if len(args) > 0 && strings.HasPrefix(args[0], "--generations") {
+		name, value, hasValue := strings.Cut(args[0], "=")
+		if name != "--generations" {
+			return usagef("unknown flag %q", args[0])
+		}
+		if !hasValue {
+			if len(args) < 2 {
+				return usagef("--generations needs a value")
+			}
+			value, args = args[1], args[1:]
+		}
+		root, args = value, args[1:]
+	}
+	if !filepath.IsAbs(root) {
+		return usagef("--generations must be an absolute path, not %q", root)
+	}
+	if len(args) == 0 {
+		return usagef("generations: missing command (stage, use, list, check, prune)")
+	}
+	one := func(rest []string) (string, error) {
+		if len(rest) != 1 || strings.HasPrefix(rest[0], "--") {
+			return "", usagef("generations %s takes one generation id", args[0])
+		}
+		return rest[0], nil
+	}
+	switch args[0] {
+	case "stage":
+		f, err := parse(args[1:], nil, []string{"id", "zdx", "zdx-go", "sign"}, false)
+		if err != nil {
+			return err
+		}
+		g, err := a.h.Stage(service.StageOptions{Generations: root, ID: f.values["id"], Zdx: f.values["zdx"], ZdxGo: f.values["zdx-go"], Sign: f.values["sign"]})
+		if err != nil {
+			return err
+		}
+		a.println(fmt.Sprintf("Staged generation %s (%s); `current` is unchanged", g.ID, g.Path))
+		return nil
+	case "use":
+		id, err := one(args[1:])
+		if err != nil {
+			return err
+		}
+		previous, err := a.h.Use(root, id)
+		if err != nil {
+			return err
+		}
+		if previous == "" {
+			previous = "none"
+		}
+		a.println(fmt.Sprintf("current: %s (was %s); a running engine keeps its generation until `zdx service restart engine`", id, previous))
+		return nil
+	case "check":
+		g, err := a.h.CheckGeneration(root)
+		if err != nil {
+			return err
+		}
+		a.println(fmt.Sprintf("current generation %s passes the coordinator check", g.ID))
+		return nil
+	case "prune":
+		id, err := one(args[1:])
+		if err != nil {
+			return err
+		}
+		if err := a.h.Prune(root, id); err != nil {
+			return err
+		}
+		a.println("Pruned generation " + id)
+		return nil
+	case "list":
+		f, err := parse(args[1:], []string{"json"}, nil, false)
+		if err != nil {
+			return err
+		}
+		gens, err := a.h.Generations(root)
+		if err != nil {
+			return err
+		}
+		if f.bools["json"] {
+			return a.printJSON(struct {
+				Generations []service.Generation `json:"generations"`
+				Root        string               `json:"root"`
+			}{gens, root})
+		}
+		if len(gens) == 0 {
+			a.println("No generations under " + root)
+		}
+		for _, g := range gens {
+			mark := " "
+			if g.Current {
+				mark = "*"
+			}
+			line := fmt.Sprintf("%s %s", mark, g.ID)
+			if len(g.InUse) > 0 {
+				line += fmt.Sprintf("  in use by PID %v", g.InUse)
+			}
+			a.println(line)
+		}
+		return nil
+	}
+	return usagef("generations: unknown command %q", args[0])
 }
 
 func (a *app) eachTarget(args []string, bools []string, do func(service.Service, flags) (string, error)) error {
