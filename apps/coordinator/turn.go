@@ -180,7 +180,7 @@ func (t *Turn) validate() error {
 		return errors.New("a persistent-profile turn is a service turn and is never rerun")
 	case !filepath.IsAbs(t.Home):
 		return fmt.Errorf("ZDX home %q must be absolute", t.Home)
-	case !t.Rerun && t.Text == "":
+	case !t.Rerun && t.Text == "" && len(t.Images) == 0:
 		return errors.New("empty message")
 	}
 	switch t.Client {

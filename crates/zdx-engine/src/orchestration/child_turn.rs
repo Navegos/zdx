@@ -1115,7 +1115,12 @@ pub fn reconcile_turn(args: &ReconcileArgs) -> Result<Reconciled> {
         args.protocol,
         &std::fs::read(&args.input).with_context(|| format!("read {}", args.input.display()))?,
     )?;
-    anyhow::ensure!(!input.text.is_empty(), "the turn's message is empty");
+    // A message of images alone is saved with empty text: it is found by
+    // that text, as the first user message after `since_lines`.
+    anyhow::ensure!(
+        !input.text.is_empty() || !input.images.is_empty(),
+        "the turn's message is empty"
+    );
     let path = thread_file(&args.thread_id);
     let bytes = match std::fs::read(&path) {
         Ok(bytes) => bytes,

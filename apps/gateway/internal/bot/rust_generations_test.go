@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -383,8 +384,12 @@ func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing
 		t.Fatalf("the turn runs on A: A %v C %v", inst.calls("A"), inst.calls("C"))
 	}
 	r.killService()
+	// Scoped to this test's home: the coordinator's turn files are under
+	// it, so a runner of another test (another package running at the same
+	// time, the same thread id) never matches.
+	runnerOfThisHome := "engine chat-turn --thread " + regexp.QuoteMeta(realThread) + " --input " + regexp.QuoteMeta(filepath.Join(r.home, "run", "go-turns"))
 	r.waitFor("the runner gone", 15*time.Second, func() bool {
-		return exec.Command("pgrep", "-f", "engine chat-turn --thread "+realThread).Run() != nil
+		return exec.Command("pgrep", "-f", runnerOfThisHome).Run() != nil
 	})
 	r.h.Wait()
 	snapshot := func() string {
