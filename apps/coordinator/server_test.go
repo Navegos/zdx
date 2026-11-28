@@ -479,3 +479,58 @@ func TestServerRerunRunsOnlyTheKeptInput(t *testing.T) {
 		t.Fatalf("the ambiguous input stays as it was: %+v %v", kept, err)
 	}
 }
+
+// A steer admitted into the running turn is kept as steered before its
+// line reaches the runner: a coordinator that stops then cannot tell
+// whether the runner added it, and Reconcile keeps it ambiguous instead of
+// not_started (which would send it again). Unreported, it runs as the next
+// turn, and nothing is kept once both turns are saved.
+func TestServerKeepsAnAdmittedSteerSteered(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "one"}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200 && !strings.Contains(f.read("log"), "start one"); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	steered, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "two", Steer: true})
+	if err != nil || !steered.InTurn {
+		t.Fatalf("steer %+v %v", steered, err)
+	}
+	inputs, _ := Inputs(f.home)
+	if len(inputs) != 2 || inputs[0].Steered || !inputs[1].Steered || inputs[1].Text != "two" || inputs[1].SinceLines != nil {
+		t.Fatalf("kept %+v", inputs)
+	}
+
+	// The same record left behind by a stopped coordinator.
+	other := newFixture(t)
+	left := inputs[1]
+	left.ID = "beef"
+	if err := save(other.home, left); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Reconcile(ctx, Turn{Home: other.home, Runner: other.script("touch \"$DIR/ran\"\n")}, "beef")
+	if err != nil || out.Result != Ambiguous || !strings.Contains(out.Reason, "sent into a running turn") || other.exists("ran") {
+		t.Fatalf("%+v %v (runner ran: %v)", out, err, other.exists("ran"))
+	}
+
+	if err := os.WriteFile(filepath.Join(f.dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 2)
+	if log := f.read("log"); log != "start one\nend one\nstart two\nend two\n" {
+		t.Fatalf("log %q", log)
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+}

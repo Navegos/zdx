@@ -54,7 +54,12 @@ type Input struct {
 	// after it. Absent: no runner was started for the input yet.
 	SinceLines *int `json:"since_lines,omitempty"`
 	// Rerun: the last attempt answered the saved message (no new message).
-	Rerun     bool   `json:"rerun,omitempty"`
+	Rerun bool `json:"rerun,omitempty"`
+	// Steered: the message was given to another input's running turn (its
+	// steer file) and has no attempt of its own since. That runner may
+	// have added it to the thread, which keeps only its text, so a pending
+	// steered input without SinceLines is ambiguous, not not_started.
+	Steered   bool   `json:"steered,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 }

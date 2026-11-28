@@ -147,6 +147,17 @@ func settle(t Turn, in Input, rec Reconciled, err error, messageSaved bool) Outc
 	return keep(t, in, StateAmbiguous, "the thread does not say what happened: "+rec.Reason)
 }
 
+// settleUnstarted settles a pending input without SinceLines: no attempt
+// of its own started (the runner starts only after SinceLines is saved).
+// A steered one was given to another turn's runner, which may have added
+// it to the thread: that stays ambiguous.
+func settleUnstarted(t Turn, in Input) Outcome {
+	if in.Steered {
+		return keep(t, in, StateAmbiguous, "it was sent into a running turn that stopped without saying whether it was added; check the thread")
+	}
+	return keep(t, in, StateNotStarted, "no runner was started for it")
+}
+
 // Reconcile finds out what happened to a kept input whose attempt ended
 // without a saved outcome (pending or ambiguous), with runner (or the one
 // it was taken with), under the thread's run lease. It never runs a turn;
@@ -163,8 +174,7 @@ func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 		return Outcome{Result: NotStarted, Reason: in.Reason, Input: in.ID}, nil
 	}
 	if in.SinceLines == nil {
-		// The runner starts only after since_lines is saved.
-		return keep(t, in, StateNotStarted, "no runner was started for it"), nil
+		return settleUnstarted(t, in), nil
 	}
 	if t.Runner == "" {
 		t.Runner = in.Runner

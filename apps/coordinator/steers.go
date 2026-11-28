@@ -47,10 +47,17 @@ func appendSteer(path string, line []byte) error {
 
 // admitSteer adds q to the thread's running turn when that turn takes
 // steers, and reports whether it did (s.mu held). Until the runner's steer
-// file exists, the line waits and is written when it does.
+// file exists, the line waits and is written when it does. The input is
+// kept as steered before its line can reach the runner: after a stop, its
+// message may be in the thread although no attempt of its own started.
 func (s *Server) admitSteer(th *threadState, q *queued) bool {
 	r := th.running
 	if r == nil || !r.steerOpen {
+		return false
+	}
+	q.input.Steered = true
+	if save(s.Home, q.input) != nil {
+		q.input.Steered = false
 		return false
 	}
 	r.steerSeq++

@@ -435,7 +435,7 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		}
 		in.SinceLines = &since
 	}
-	in.Rerun = t.Rerun
+	in.Rerun, in.Steered = t.Rerun, false
 	in.State, in.Reason, in.UpdatedAt = StatePending, "", now()
 	if err := save(t.Home, in); err != nil {
 		return keep(t, in, untouched, "keep the input: "+err.Error())
