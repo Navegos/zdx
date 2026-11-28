@@ -100,6 +100,67 @@ pub async fn chat_turn(
     }
 }
 
+/// `zdx engine thread-op` (internal): one `catalog` or `update_thread`
+/// request line on stdin, answered here as the engine service answers it
+/// (the same functions), never through a running service; prints the reply
+/// line, an `error` reply included. A catalog changes nothing (as `helper
+/// --local`). An update never makes a thread a persistent profile: a
+/// coordinator that runs this serves ordinary threads only.
+///
+/// # Errors
+/// When the protocol is not this build's or stdin cannot be read.
+pub fn thread_op(protocol: u32) -> Result<()> {
+    use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
+    use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
+    use zdx_engine::orchestration::{catalog, thread_ops};
+
+    anyhow::ensure!(
+        protocol == CHILD_PROTOCOL,
+        "this build speaks child protocol {CHILD_PROTOCOL}, the coordinator {protocol}"
+    );
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .context("read the request")?;
+    let error = |code: ErrorCode, message: String| Reply::Error {
+        message,
+        code: Some(code),
+    };
+    let reply = match serde_json::from_str::<Request>(&line) {
+        Ok(Request::Catalog(query)) => {
+            zdx_engine::observe::enable();
+            match catalog::catalog(query, None) {
+                Ok(body) => Reply::Catalog { body },
+                Err(err) => coded_reply(&err),
+            }
+        }
+        Ok(Request::UpdateThread(update)) if update.persistent_profile.is_some() => error(
+            ErrorCode::Invalid,
+            "persistent profiles are not served here; this thread runs as an ordinary thread"
+                .to_string(),
+        ),
+        Ok(Request::UpdateThread(update)) => match thread_ops::update_thread(&update) {
+            Ok(updated) => Reply::ThreadUpdated(updated),
+            Err(err) => coded_reply(&err),
+        },
+        Ok(_) => error(
+            ErrorCode::Invalid,
+            "thread-op answers catalog and update_thread only".to_string(),
+        ),
+        Err(err) => error(ErrorCode::Invalid, format!("parse the request: {err}")),
+    };
+    println!("{}", serde_json::to_string(&reply)?);
+    Ok(())
+}
+
+/// The reply the engine service sends for `err`: its code when it has one.
+fn coded_reply(err: &anyhow::Error) -> zdx_engine::orchestration::protocol::Reply {
+    zdx_engine::orchestration::protocol::Reply::Error {
+        message: format!("{err:#}"),
+        code: zdx_engine::orchestration::thread_ops::error_code(err),
+    }
+}
+
 /// `zdx engine reconcile-turn` (internal): prints one
 /// `{"reconciled": …}` line. Contract:
 /// `zdx_engine::orchestration::child_turn::reconcile_turn`.
