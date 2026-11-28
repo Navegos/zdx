@@ -849,6 +849,12 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in, kind: "user"}
 	reply := map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "in_turn": false}
+	// The thread's route and root are the newest submit's, steered or not
+	// (Rust records them before admission).
+	if req.Route != nil {
+		th.route = req.Route
+	}
+	th.root = t.Root
 	// A steer joins the running turn at its next safe point; a closing or
 	// absent turn means the normal queue. Admitted, the connection closes
 	// after the reply: the running turn has its own follower.
@@ -879,10 +885,6 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 			reply["holder"] = token
 		}
 	}
-	if req.Route != nil {
-		th.route = req.Route
-	}
-	th.root = t.Root
 	th.ordinary = !t.Profile
 	ahead := len(th.queue)
 	if th.running != nil || th.held != nil {
@@ -924,13 +926,26 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		}
 		q := th.queue[0]
 		th.queue = th.queue[1:]
-		// Worker results waiting directly behind a worker result run as
-		// one turn (Rust's drain); a user input ends the batch.
 		var batch []*queued
 		if q.kind == "worker_update" {
+			// A worker result answers in the thread's route as it is now
+			// (a routed submit may have moved it), as Rust routes it at
+			// drain.
+			q = withRoute(q, th.route)
+			// Worker results waiting directly behind it run as one turn
+			// (Rust's drain); a user input ends the batch. The batch is
+			// kept before the thread shows it running, so a cancel always
+			// finds what runs.
 			for len(th.queue) > 0 && th.queue[0].kind == "worker_update" {
 				batch = append(batch, th.queue[0])
 				th.queue = th.queue[1:]
+			}
+			if len(batch) > 0 {
+				var ok bool
+				if q, ok = s.batchInputs(threadID, q, batch); !ok {
+					th.queue = append(append([]*queued{}, batch...), th.queue...)
+					batch = nil
+				}
 			}
 		}
 		s.nextID++
@@ -945,9 +960,6 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			q.follow.turn = turnID
 		}
 		s.mu.Unlock()
-		if len(batch) > 0 {
-			q = s.batchInputs(threadID, q, batch)
-		}
 		inputs := []map[string]any{{"input_id": q.id}}
 		for _, id := range run.batch {
 			inputs = append(inputs, map[string]any{"input_id": id})
@@ -960,7 +972,9 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			// delivery hold: the lease is taken here and kept until the
 			// hold ends. While another run holds it, the turn waits for
 			// it, as the engine service's queue does (lease_for_drain).
-			q.turn.Lease = s.waitForLease(ctx, q.turn.Home, threadID)
+			// A cancel meanwhile ends the wait (the attempt then runs
+			// nothing and keeps the input).
+			q.turn.Lease = s.waitForLease(turnCtx, q.turn.Home, threadID)
 			// A routed turn nobody follows is held for the renderer
 			// subscribed as it starts; one that connects later never
 			// learned of the turn.
@@ -1068,12 +1082,22 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 	}
 }
 
-// batchInputs makes head and the worker results behind it one input: their
-// texts in arrival order, joined by blank lines (Rust's batch), kept as one
-// input before the ones it replaces are removed, so a stop keeps the batch
-// (or, in the moment between, both: never run again on their own). When
-// the batch cannot be kept, head runs alone and the rest wait again.
-func (s *Server) batchInputs(threadID string, head *queued, rest []*queued) *queued {
+// withRoute is q with its turn and kept input routed to route.
+func withRoute(q *queued, route *Route) *queued {
+	routed := *q
+	routed.turn.Route, routed.input.Route = route, route
+	return &routed
+}
+
+// batchInputs makes head and the worker results behind it one input (s.mu
+// held): their texts in arrival order, joined by blank lines (Rust's
+// batch), kept as one input before the ones it replaces are removed. The
+// batch runs only once every one of them is gone, so none is left to
+// reconcile as never run; a stop between the two writes leaves the batch
+// and the rest, never run again on their own. When the batch cannot be
+// kept, or a replaced input cannot be removed, head runs alone and the
+// rest wait again (false).
+func (s *Server) batchInputs(threadID string, head *queued, rest []*queued) (*queued, bool) {
 	texts := []string{head.turn.Text}
 	for _, b := range rest {
 		texts = append(texts, b.turn.Text)
@@ -1083,20 +1107,21 @@ func (s *Server) batchInputs(threadID string, head *queued, rest []*queued) *que
 	t, in, err := Accept(t)
 	if err != nil {
 		log.Printf("zdx-go coordinator: thread %s: keep the batch of %d worker results: %v; the first runs alone", threadID, len(rest)+1, err)
-		s.mu.Lock()
-		th := s.threads[threadID]
-		th.queue = append(append([]*queued{}, rest...), th.queue...)
-		th.running.batch = nil
-		s.mu.Unlock()
-		return head
+		return head, false
 	}
 	for _, b := range append([]*queued{head}, rest...) {
-		_ = remove(s.Home, b.input.ID)
+		if err := remove(s.Home, b.input.ID); err != nil {
+			log.Printf("zdx-go coordinator: thread %s: remove input %s for the batch: %v; the first runs alone", threadID, b.input.ID, err)
+			_ = remove(s.Home, in.ID)
+			// Inputs already removed are kept again by their own attempt
+			// (run saves its input before the runner starts).
+			return head, false
+		}
 	}
 	log.Printf("zdx-go coordinator: thread %s: batched %d pending worker updates into one turn", threadID, len(rest)+1)
 	batched := *head
 	batched.turn, batched.input = t, in
-	return &batched
+	return &batched, true
 }
 
 func outcomeMessage(out Outcome) string {
@@ -1228,6 +1253,17 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 				// results queued again, unless the cancel clears the queue.
 				r.cancelled, r.steerOpen = true, false
 				r.dropSteers = r.dropSteers || req.ClearQueue
+				// Steers whose lines never reached a steer file (the
+				// runner has none yet) were never read: a cancel that
+				// clears the queue drops them now, as Rust drains its
+				// inbox. The others wait for the turn's end.
+				if req.ClearQueue && r.steerPath == "" {
+					for _, st := range r.steers {
+						dropped = append(dropped, st.q.id)
+						_ = remove(st.q.turn.Home, st.q.input.ID)
+					}
+					r.steers, r.pendingSteers = nil, nil
+				}
 				r.cancel()
 				cancelledTurn = true
 			}

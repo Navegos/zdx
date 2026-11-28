@@ -35,8 +35,8 @@ func servedControl(tool string) bool {
 // worker is one worker thread this coordinator runs: an ordinary thread
 // whose prompts run, one at a time, as `zdx --thread <id> exec` of the
 // runner binary, created by an orchestrator thread's Create_Thread. Its
-// results go back to that thread as `[worker update]` input (queued, never
-// steered). Like the Rust service's WorkerManager, it lives in memory: a
+// results go back to that thread as `[worker update]` input, steered into
+// its running turn or queued (update_delivery). Like the Rust service's WorkerManager, it lives in memory: a
 // coordinator that stops stops its workers.
 type worker struct {
 	id, owner, root string

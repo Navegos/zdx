@@ -38,17 +38,19 @@ func steerLine(seq uint64, q *queued) []byte {
 }
 
 // appendSteer appends one whole line to the steer file; the runner reads
-// complete lines only.
-func appendSteer(path string, line []byte) error {
+// complete lines only. unsent reports that nothing of it can have reached
+// the file (it could not be opened, or nothing was written); after any
+// other error the line may be there.
+func appendSteer(path string, line []byte) (unsent bool, err error) {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
-		return err
+		return true, err
 	}
-	_, err = f.Write(line)
+	n, err := f.Write(line)
 	if cerr := f.Close(); err == nil {
 		err = cerr
 	}
-	return err
+	return err != nil && n == 0, err
 }
 
 // admitSteer adds q to the thread's running turn when that turn takes
@@ -71,9 +73,17 @@ func (s *Server) admitSteer(th *threadState, q *queued) bool {
 	line := steerLine(r.steerSeq, q)
 	if r.steerPath == "" {
 		r.pendingSteers = append(r.pendingSteers, line)
-	} else if appendSteer(r.steerPath, line) != nil {
-		r.steerSeq--
-		return false
+	} else if unsent, err := appendSteer(r.steerPath, line); err != nil {
+		// The file may hold a partial line now: write nothing more to it.
+		r.steerOpen = false
+		if unsent {
+			r.steerSeq--
+			q.input = before
+			_ = save(s.Home, q.input)
+			return false
+		}
+		// The line may be there: the steer is the turn's, settled at its
+		// end (never also queued now).
 	}
 	r.steers = append(r.steers, &steer{q: q})
 	return true
@@ -86,7 +96,7 @@ func (s *Server) admitSteer(th *threadState, q *queued) bool {
 func (r *running) steerFile(path string) {
 	r.steerPath = path
 	for _, line := range r.pendingSteers {
-		if appendSteer(path, line) != nil {
+		if _, err := appendSteer(path, line); err != nil {
 			r.steerOpen = false
 			break
 		}
@@ -115,6 +125,13 @@ func (s *Server) settleSteers(th *threadState, r *running, out Outcome, reported
 			dropped = append(dropped, st.q.id)
 			_ = remove(s.Home, st.q.input.ID)
 		default:
+			// A runner that reported its outcome reported every steer it
+			// added, so this one was never read: kept as not steered, so a
+			// stop before it runs leaves it not_started, not ambiguous.
+			if reported && st.q.input.Steered {
+				st.q.input.Steered, st.q.input.UpdatedAt = false, now()
+				_ = save(s.Home, st.q.input)
+			}
 			at := len(th.queue)
 			for i, waiting := range th.queue {
 				if waiting.id > st.q.id {

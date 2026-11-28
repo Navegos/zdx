@@ -195,3 +195,37 @@ func TestServerSteersAWorkerResultIntoTheRunningTurn(t *testing.T) {
 		})
 	}
 }
+
+// A cancel naming any input of a batched turn stops that turn: the batch
+// runs as one, under every one of its inputs.
+func TestServerCancelsABatchByAnyOfItsInputs(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	q := []*queued{queuedUpdate(t, s, f, 201, "UPDATE-ONE"), queuedUpdate(t, s, f, 202, "UPDATE-TWO")}
+	for _, x := range q {
+		x.turn.Runner, x.turn.Env = s.Runner, []string{"PATH=/usr/bin:/bin"}
+	}
+	s.threads["thread-1"] = &threadState{queue: q}
+	s.mu.Unlock()
+	go s.drainThread(s.ctx, "thread-1")
+	for i := 0; i < 200 && !strings.Contains(f.read("log"), "start UPDATE-ONE"); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	reply := raw(t, f.home, `{"op":"cancel","thread_id":"thread-1","input_id":202}`)
+	if reply["cancelled_turn"] != true {
+		t.Fatalf("%v", reply)
+	}
+	collect(t, sub, 1)
+	if !strings.Contains(f.read("log"), "interrupted UPDATE-ONE") {
+		t.Fatalf("the batch was interrupted: %q", f.read("log"))
+	}
+}
