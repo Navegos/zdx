@@ -100,6 +100,41 @@ pub async fn chat_turn(
     }
 }
 
+/// `zdx engine reconcile-turn` (internal): prints one
+/// `{"reconciled": …}` line. Contract:
+/// `zdx_engine::orchestration::child_turn::reconcile_turn`.
+///
+/// # Errors
+/// When the lease or the input cannot be used, or the failure cannot be
+/// saved.
+pub fn reconcile_turn(
+    thread_id: String,
+    input: PathBuf,
+    since_lines: usize,
+    run_lease_fd: i32,
+    protocol: u32,
+) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let found = zdx_engine::orchestration::child_turn::reconcile_turn(
+            &zdx_engine::orchestration::child_turn::ReconcileArgs {
+                thread_id,
+                input,
+                since_lines,
+                run_lease_fd,
+                protocol,
+            },
+        )?;
+        println!("{}", serde_json::json!({ "reconciled": found }));
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (thread_id, input, since_lines, run_lease_fd, protocol);
+        bail!("reconciling chat turns needs Unix")
+    }
+}
+
 pub struct SendOptions<'a> {
     pub root: PathBuf,
     pub thread_id: Option<&'a str>,

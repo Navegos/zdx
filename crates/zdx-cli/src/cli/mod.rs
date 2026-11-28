@@ -505,6 +505,26 @@ enum EngineCommands {
         #[arg(long, value_name = "N")]
         protocol: Option<u32>,
     },
+    /// Reconciles a chat turn whose runner stopped without a saved
+    /// outcome (internal: a coordinator's recovery, SPEC §18 Go
+    /// coordinator), under the lease it passes as a descriptor
+    #[command(hide = true)]
+    ReconcileTurn {
+        #[arg(long, value_name = "ID")]
+        thread: String,
+        /// The turn's input file (child protocol); `text` names the message
+        #[arg(long, value_name = "FILE")]
+        input: PathBuf,
+        /// Lines the thread file had when the turn started
+        #[arg(long, value_name = "N")]
+        since_lines: usize,
+        /// The thread's locked run-lease file
+        #[arg(long, value_name = "FD")]
+        run_lease_fd: i32,
+        /// The child protocol of the input
+        #[arg(long, value_name = "N")]
+        protocol: u32,
+    },
     /// Send a message to a persistent-profile thread, or with `--ordinary` an
     /// ordinary agent thread (created when missing)
     Send {
@@ -2191,6 +2211,13 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             run_lease_fd,
             protocol,
         } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd, protocol).await,
+        EngineCommands::ReconcileTurn {
+            thread,
+            input,
+            since_lines,
+            run_lease_fd,
+            protocol,
+        } => commands::engine::reconcile_turn(thread, input, since_lines, run_lease_fd, protocol),
         EngineCommands::Send {
             thread,
             ordinary,

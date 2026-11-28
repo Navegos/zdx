@@ -953,6 +953,180 @@ async fn wait_for_go() -> bool {
     .unwrap_or(false)
 }
 
+/// What `zdx engine reconcile-turn` was handed: a runner's turn that
+/// ended without a saved outcome, found after the thread file's first
+/// `since_lines` lines (counted as [`line_count`] counts them).
+pub struct ReconcileArgs {
+    pub thread_id: String,
+    pub input: PathBuf,
+    pub since_lines: usize,
+    pub run_lease_fd: i32,
+    pub protocol: u32,
+}
+
+/// How a turn looks in its thread after its runner stopped. `last_user`:
+/// no user message follows the turn's own, so a rerun answers it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reconciled {
+    pub protocol: u32,
+    pub state: ReconciledState,
+    /// This call saved the turn's failure.
+    pub wrote_failure: bool,
+    pub last_user: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub final_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciledState {
+    /// The turn's message is not in the thread, and nothing of a turn is:
+    /// the runner stopped before it recorded the message, so no model
+    /// request or tool ran.
+    NotRecorded,
+    /// The message is saved and an assistant answer is its turn's last
+    /// event.
+    Answered,
+    /// The message is saved and the turn ended failed (its `turn_failed`
+    /// notice), or this call saved that failure.
+    Failed,
+    /// The message is saved and the turn ended interrupted.
+    Interrupted,
+    /// The message is saved, its turn has no outcome, and a later user
+    /// message follows it: nothing is written.
+    Superseded,
+    /// The thread does not say (a cut last line, an unreadable line, turn
+    /// events without the message, another message where it should be).
+    Unknown,
+}
+
+/// The failure a reconciled turn without an outcome gets.
+const RECONCILED_FAILURE: &str =
+    "The turn's runner stopped before it saved the turn; part of it may have run";
+
+/// The service-free side of a turn whose runner stopped (a coordinator's
+/// recovery): under the inherited run lease, reads the thread after
+/// `since_lines` and finds the turn's message (the input's `text`; with
+/// `rerun`, the message the rerun answered). A saved message whose turn has
+/// no outcome gets a `turn_failed` notice, so a rerun answers it; calling
+/// it again writes nothing more. It never runs a turn.
+///
+/// # Errors
+/// When the lease or the input cannot be used, or the failure cannot be
+/// saved.
+#[cfg(unix)]
+pub fn reconcile_turn(args: &ReconcileArgs) -> Result<Reconciled> {
+    let lease = ThreadRunLease::adopt_inherited(&args.thread_id, args.run_lease_fd)?;
+    let input = check_input(
+        args.protocol,
+        &std::fs::read(&args.input).with_context(|| format!("read {}", args.input.display()))?,
+    )?;
+    anyhow::ensure!(!input.text.is_empty(), "the turn's message is empty");
+    let path = thread_file(&args.thread_id);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(err) => return Err(err).with_context(|| format!("read {}", path.display())),
+    };
+    let mut found = classify(&bytes, args.since_lines, &input.text);
+    if found.state == ReconciledState::Failed && found.reason.as_deref() == Some(NO_OUTCOME) {
+        let mut thread = crate::core::thread_persistence::Thread::with_id(args.thread_id.clone())?;
+        thread
+            .append(&ThreadEvent::turn_failed(RECONCILED_FAILURE))
+            .context("save the turn's failure")?;
+        found.wrote_failure = true;
+        found.reason = None;
+    }
+    drop(lease);
+    Ok(found)
+}
+
+/// Marks a turn [`classify`] found without an outcome, for
+/// [`reconcile_turn`] to save its failure.
+const NO_OUTCOME: &str = "no outcome";
+
+/// Reads a thread file's bytes after `since` lines for the turn whose
+/// message is `text`. Pure: [`reconcile_turn`] writes.
+fn classify(bytes: &[u8], since: usize, text: &str) -> Reconciled {
+    let result = |state, last_user, reason: Option<&str>| Reconciled {
+        protocol: CHILD_PROTOCOL,
+        state,
+        wrote_failure: false,
+        last_user,
+        final_text: None,
+        reason: reason.map(str::to_string),
+    };
+    let unknown = |reason: &str| result(ReconciledState::Unknown, false, Some(reason));
+    if bytes.last().is_some_and(|last| *last != b'\n') {
+        return unknown("the thread file ends in a cut line");
+    }
+    let lines: Vec<&[u8]> = bytes.split_inclusive(|byte| *byte == b'\n').collect();
+    if lines.len() < since {
+        return unknown("the thread file is shorter than when the turn started");
+    }
+    let mut events = Vec::new();
+    for line in &lines[since..] {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        match serde_json::from_slice::<ThreadEvent>(line) {
+            Ok(event) => events.push(event),
+            Err(_) => return unknown("a line of the turn cannot be read"),
+        }
+    }
+    // Lines other runs may append while a turn holds the lease, and the
+    // thread's meta line: not part of a turn.
+    let turn: Vec<&ThreadEvent> = events
+        .iter()
+        .filter(|event| {
+            !matches!(
+                event,
+                ThreadEvent::Meta { .. }
+                    | ThreadEvent::Delivery { .. }
+                    | ThreadEvent::Posted { .. }
+            )
+        })
+        .collect();
+    let is_user =
+        |event: &ThreadEvent| matches!(event, ThreadEvent::Message { role, .. } if role == "user");
+    let Some(start) = turn.iter().position(|event| is_user(event)) else {
+        return if turn.is_empty() {
+            result(ReconciledState::NotRecorded, true, None)
+        } else {
+            unknown("turn events without the turn's message")
+        };
+    };
+    if start > 0 {
+        return unknown("turn events before the turn's message");
+    }
+    if !matches!(turn[0], ThreadEvent::Message { text: saved, .. } if saved == text) {
+        return unknown("another message is where the turn's message should be");
+    }
+    let end = turn[1..]
+        .iter()
+        .position(|event| is_user(event))
+        .map_or(turn.len(), |at| at + 1);
+    let last_user = end == turn.len();
+    let outcome = turn[1..end].last().copied();
+    match outcome {
+        Some(ThreadEvent::Message { role, text, .. }) if role == "assistant" => {
+            let mut found = result(ReconciledState::Answered, last_user, None);
+            found.final_text = Some(text.clone());
+            found
+        }
+        Some(ThreadEvent::Notice { kind, .. }) if *kind == zdx_types::NoticeKind::TurnFailed => {
+            result(ReconciledState::Failed, last_user, None)
+        }
+        Some(ThreadEvent::Interrupted { .. }) => {
+            result(ReconciledState::Interrupted, last_user, None)
+        }
+        _ if last_user => result(ReconciledState::Failed, true, Some(NO_OUTCOME)),
+        _ => result(ReconciledState::Superseded, false, None),
+    }
+}
+
 fn write_line(line: &ChildLine) -> std::io::Result<()> {
     use std::io::Write as _;
     let mut out = std::io::stdout().lock();
@@ -1292,6 +1466,132 @@ mod tests {
             go_written(&Err(std::io::Error::other("x"))),
             Gate::Unchecked(_)
         ));
+    }
+
+    fn lines(events: &[serde_json::Value]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for event in events {
+            out.extend(serde_json::to_vec(event).unwrap());
+            out.push(b'\n');
+        }
+        out
+    }
+
+    fn message(role: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({"type": "message", "role": role, "text": text, "ts": "t"})
+    }
+
+    /// How a stopped runner's turn reads, for each place the runner can
+    /// stop: before the message, after it, after its answer, after a
+    /// failure or interruption it saved, and around later lines.
+    #[test]
+    #[allow(clippy::too_many_lines)] // one table of stop points
+    fn classify_finds_the_turns_outcome() {
+        use ReconciledState::{Answered, Failed, Interrupted, NotRecorded, Superseded, Unknown};
+        let meta = serde_json::json!({"type": "meta", "schema_version": 1, "ts": "t"});
+        let usage = serde_json::json!({"type": "usage", "input_tokens": 1, "output_tokens": 0, "cache_read_tokens": 0, "cache_write_tokens": 0, "ts": "t"});
+        let tool_use = serde_json::json!({"type": "tool_use", "id": "a", "name": "Bash", "input": {}, "ts": "t"});
+        let failed =
+            serde_json::json!({"type": "notice", "kind": "turn_failed", "message": "x", "ts": "t"});
+        let interrupted = serde_json::json!({"type": "interrupted", "ts": "t"});
+        let before = lines(&[
+            meta.clone(),
+            message("user", "OLD"),
+            message("assistant", "OLD-ANSWER"),
+        ]);
+        let state = |after: &[serde_json::Value], text: &str| {
+            let mut bytes = before.clone();
+            bytes.extend(lines(after));
+            classify(&bytes, 3, text)
+        };
+        assert_eq!(state(&[], "NEW").state, NotRecorded);
+        assert_eq!(classify(&[], 0, "NEW").state, NotRecorded);
+        assert_eq!(
+            classify(&lines(std::slice::from_ref(&meta)), 0, "NEW").state,
+            NotRecorded
+        );
+        let saved = state(&[message("user", "NEW")], "NEW");
+        assert_eq!(
+            (saved.state, saved.reason.as_deref(), saved.last_user),
+            (Failed, Some(NO_OUTCOME), true)
+        );
+        for partial in [usage.clone(), tool_use.clone()] {
+            assert_eq!(
+                state(&[message("user", "NEW"), partial], "NEW")
+                    .reason
+                    .as_deref(),
+                Some(NO_OUTCOME)
+            );
+        }
+        let answered = state(
+            &[
+                message("user", "NEW"),
+                usage.clone(),
+                message("assistant", "NEW-ANSWER"),
+            ],
+            "NEW",
+        );
+        assert_eq!(
+            (answered.state, answered.final_text.as_deref()),
+            (Answered, Some("NEW-ANSWER"))
+        );
+        let done = state(&[message("user", "NEW"), failed.clone()], "NEW");
+        assert_eq!((done.state, done.reason), (Failed, None));
+        assert_eq!(
+            state(&[message("user", "NEW"), interrupted], "NEW").state,
+            Interrupted
+        );
+        // A rerun after a saved failure that wrote nothing yet: the failure
+        // is still the last outcome; one that wrote a partial round has none.
+        assert_eq!(
+            state(&[message("user", "NEW"), failed.clone()], "NEW").reason,
+            None
+        );
+        assert_eq!(
+            state(
+                &[message("user", "NEW"), failed.clone(), usage.clone()],
+                "NEW"
+            )
+            .reason
+            .as_deref(),
+            Some(NO_OUTCOME)
+        );
+        let later = state(
+            &[
+                message("user", "NEW"),
+                failed.clone(),
+                message("user", "LATER"),
+            ],
+            "NEW",
+        );
+        assert_eq!((later.state, later.last_user), (Failed, false));
+        let superseded = state(&[message("user", "NEW"), message("user", "LATER")], "NEW");
+        assert_eq!(
+            (superseded.state, superseded.last_user),
+            (Superseded, false)
+        );
+        // Lines of other runs and meta lines are not part of a turn.
+        let delivery = serde_json::json!({"type": "delivery", "id": "d", "surface": "telegram", "items": [], "ts": "t"});
+        assert_eq!(
+            state(&[delivery, message("user", "NEW"), failed], "NEW").state,
+            Failed
+        );
+        for (after, why) in [
+            (vec![usage.clone()], "without"),
+            (vec![message("user", "OTHER")], "another message"),
+            (vec![usage, message("user", "NEW")], "before"),
+        ] {
+            let found = state(&after, "NEW");
+            assert_eq!(found.state, Unknown, "{after:?}");
+            assert!(found.reason.unwrap().contains(why));
+        }
+        let mut cut = before.clone();
+        cut.extend(b"{\"type\":\"message\",\"role\":\"user\"");
+        assert_eq!(classify(&cut, 3, "NEW").state, Unknown);
+        let mut garbage = before.clone();
+        garbage.extend(b"not json\n");
+        assert_eq!(classify(&garbage, 3, "NEW").state, Unknown);
+        assert_eq!(classify(&before, 9, "NEW").state, Unknown);
     }
 
     #[test]
