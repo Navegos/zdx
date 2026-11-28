@@ -161,8 +161,9 @@ func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 	if !strings.Contains(status, `\"count\":1`) || !strings.Contains(status, worker) {
 		t.Fatalf("Get_Thread_Status lists the created worker:\n%.3000s", status)
 	}
-	if !strings.Contains(update, worker) || !strings.Contains(update, "WORKER-DONE") {
-		t.Fatalf("the update names the worker and its answer:\n%.3000s", update)
+	if _, text, _ := lastTurn(update); !strings.Contains(text, "Worker thread `"+worker+"` finished a turn with status: completed.") ||
+		!strings.Contains(text, "Final message:\nWORKER-DONE\n") || strings.Contains(text, "turn_finished") {
+		t.Fatalf("the update names the worker and its answer, as Rust writes it:\n%s", text)
 	}
 	tools := orchestratorTools(first)
 	for _, control := range []string{"create_thread", "send_thread_message", "get_thread_status", "update_thread", "remove_thread_prompt", "cancel_thread"} {
@@ -230,6 +231,13 @@ func startOrchestrator(t *testing.T, dst **realRust, reply providerReply) *realR
 	r := startRealRust(t, reply)
 	*dst = r
 	r.requireHolds()
+	if r.coordinator == "" {
+		// Worker results as turns of their own, as the coordinator runs
+		// them (it never steers one into a running turn).
+		r.writeHomeConfig("[workers]\nupdate_delivery = \"queue\"\n")
+		r.restartService()
+		time.Sleep(300 * time.Millisecond) // the bridge resubscribes
+	}
 	threadID := realThread
 	setup := engine.Submit{ThreadID: &threadID, Root: r.h.RootForChat(-100), Text: "setup"}
 	if r.coordinator == "" {
@@ -301,10 +309,8 @@ func dig(v any, keys ...string) any {
 // a steer, Remove_Thread_Prompt (the second message), and Cancel_Thread.
 // The worker's first prompt is stopped and the waiting ones never run; its
 // cancelled result comes back as one update turn; turn 2 renames it with
-// Update_Thread. The steer differs only where the runners do: the Rust
-// service's local worker takes it into the running turn (in_turn), the
-// coordinator's queues it (unsupported_runner); the cancel drops it either
-// way.
+// Update_Thread. The steer goes into the running prompt (in_turn), and the
+// cancel drops it.
 func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
 	var r *realRust
 	root := ""
@@ -415,16 +421,8 @@ func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
 	if q := queueOf("toolu_send2"); strings.Join(q, ",") != "SECOND-PROMPT,THIRD-PROMPT" {
 		t.Fatalf("both messages wait, in order: %q", q)
 	}
-	steer := results["toolu_steer"]
-	switch {
-	case r.coordinator != "":
-		if dig(steer, "data", "outcome") != "queued" || dig(steer, "data", "reason") != "unsupported_runner" {
-			t.Fatalf("the coordinator queues a steer: %v", steer)
-		}
-	default:
-		if dig(steer, "data", "outcome") != "in_turn" {
-			t.Fatalf("the Rust service's local worker takes a steer: %v", steer)
-		}
+	if steer := results["toolu_steer"]; dig(steer, "data", "outcome") != "in_turn" {
+		t.Fatalf("the running worker takes the steer: %v", steer)
 	}
 	if removed := dig(results["toolu_remove"], "data", "removed", "prompt"); !strings.HasSuffix(fmt.Sprint(removed), "SECOND-PROMPT") {
 		t.Fatalf("the second message is removed: %v", results["toolu_remove"])
@@ -612,4 +610,323 @@ func noticeKinds(r *realRust) []string {
 		out = append(out, k)
 	}
 	return out
+}
+
+// steerWorld drives an orchestrator turn that creates one worker and, once
+// the worker's first model request is in, runs steps (each a tool call the
+// orchestrator makes, in order; the next one after the previous result).
+// worker answers the worker's model requests (n counts them from 0).
+// Every [worker update] turn answers UPDATE-SEEN.
+type steerWorld struct {
+	r       *realRust
+	mu      sync.Mutex
+	results map[string]map[string]any
+	worker  []string // the worker's model requests
+	updates []string // the update turns' texts
+}
+
+type step struct {
+	id, tool string
+	input    func(worker string) map[string]any
+}
+
+func runSteerWorld(t *testing.T, steps []step, worker func(ctx context.Context, n int, w http.ResponseWriter)) *steerWorld {
+	t.Helper()
+	sw := &steerWorld{results: map[string]map[string]any{}}
+	root := ""
+	firstSeen := make(chan struct{})
+	var once sync.Once
+	startOrchestrator(t, &sw.r, func(ctx context.Context, n int, w http.ResponseWriter) {
+		sw.r.mu.Lock()
+		body := sw.r.requests[n]
+		sw.r.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, text, isResult := lastTurn(body)
+		if !strings.Contains(body, "ZDX Orchestrator") {
+			sw.mu.Lock()
+			k := len(sw.worker)
+			sw.worker = append(sw.worker, body)
+			sw.mu.Unlock()
+			once.Do(func() { close(firstSeen) })
+			worker(ctx, k, w)
+			return
+		}
+		if !isResult && strings.Contains(text, "[worker update]") {
+			sw.mu.Lock()
+			sw.updates = append(sw.updates, text)
+			sw.mu.Unlock()
+			io.WriteString(w, sse("UPDATE-SEEN"))
+			return
+		}
+		call := func(id, name string, input any) {
+			data, _ := json.Marshal(input)
+			io.WriteString(w, sseToolUse(id, name, string(data)))
+		}
+		if !isResult && strings.Contains(text, "please start a worker") {
+			call("toolu_create", "Create_Thread", map[string]any{"prompt": "STEER-TASK", "title": "steer worker", "model": mockModel, "root": root})
+			return
+		}
+		if !isResult {
+			io.WriteString(w, sse("OK"))
+			return
+		}
+		sw.mu.Lock()
+		last := "toolu_create"
+		for _, st := range steps {
+			if strings.Contains(body, `"`+st.id+`"`) {
+				last = st.id
+			}
+		}
+		if _, seen := sw.results[last]; !seen {
+			sw.results[last] = lastToolResult(body)
+		}
+		id, _ := dig(sw.results["toolu_create"], "data", "thread_id").(string)
+		sw.mu.Unlock()
+		next := -1
+		if last == "toolu_create" {
+			// The steps start once the worker's first model request is in.
+			select {
+			case <-firstSeen:
+			case <-time.After(30 * time.Second):
+			}
+			time.Sleep(500 * time.Millisecond)
+			next = 0
+		} else {
+			for i, st := range steps {
+				if st.id == last {
+					next = i + 1
+				}
+			}
+		}
+		if next < 0 || next >= len(steps) {
+			io.WriteString(w, sse("STEPS-DONE"))
+			return
+		}
+		call(steps[next].id, steps[next].tool, steps[next].input(id))
+	})
+	root = sw.r.h.RootForChat(-100)
+	return sw
+}
+
+func (sw *steerWorld) workerID() string {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	id, _ := dig(sw.results["toolu_create"], "data", "thread_id").(string)
+	return id
+}
+
+func (sw *steerWorld) result(id string) map[string]any {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.results[id]
+}
+
+func steerStep(id, text string) step {
+	return step{id: id, tool: "Send_Thread_Message", input: func(w string) map[string]any {
+		return map[string]any{"thread_id": w, "message": text, "delivery": "steer"}
+	}}
+}
+
+// run sends the topic message and waits until every one of results was
+// reported in an answered update turn and the topic settled; it returns
+// the update texts.
+func (sw *steerWorld) run(t *testing.T, results ...string) []string {
+	t.Helper()
+	r := sw.r
+	r.h.Dispatch(context.Background(), userMessage(t, 42, "please start a worker"))
+	r.waitFor("the turn's answer", 60*time.Second, func() bool { return r.sent("STEPS-DONE") })
+	all := func() bool {
+		sw.mu.Lock()
+		joined := strings.Join(sw.updates, "\n")
+		n := len(sw.updates)
+		sw.mu.Unlock()
+		for _, want := range results {
+			if !strings.Contains(joined, "Final message:\n"+want+"\n") && !strings.Contains(joined, want) {
+				return false
+			}
+		}
+		return len(r.sendsOf("UPDATE-SEEN")) >= n && n > 0
+	}
+	if !r.eventuallyFor(90*time.Second, all) {
+		sw.mu.Lock()
+		for i, u := range sw.updates {
+			t.Logf("UPDATE %d: %.300q", i, u)
+		}
+		sw.mu.Unlock()
+		t.Fatalf("timed out waiting for the updates %q\n%s", results, r.log())
+	}
+	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
+	time.Sleep(500 * time.Millisecond)
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if n := len(r.sendsOf("UPDATE-SEEN")); n != len(sw.updates) {
+		t.Fatalf("each update turn is answered once: %d of %d", n, len(sw.updates))
+	}
+	return append([]string(nil), sw.updates...)
+}
+
+func steerIDOf(t *testing.T, result map[string]any) string {
+	t.Helper()
+	if dig(result, "ok") != true {
+		t.Fatalf("the steer: %v", result)
+	}
+	return fmt.Sprint(dig(result, "data", "steer_id"))
+}
+
+// A steer to a running worker reaches the prompt it runs: the worker's
+// next model request (after its tool) carries it, its thread saves it once,
+// the worker runs no other prompt, and the one update says it was read in
+// that turn. The same against the Rust service and the Go coordinator.
+func TestRealRustOrchestratorSteerReachesTheRunningWorker(t *testing.T) {
+	sw := runSteerWorld(t, []step{steerStep("toolu_steer", "STEER-NOTE")}, func(ctx context.Context, n int, w http.ResponseWriter) {
+		if n == 0 {
+			io.WriteString(w, sseToolUse("toolu_wait", "Bash", `{"command":"sleep 3","description":"Wait a moment"}`))
+			return
+		}
+		io.WriteString(w, sse("WORKER-STEERED"))
+	})
+	updates := sw.run(t, "WORKER-STEERED")
+	r, worker := sw.r, sw.workerID()
+	steer := sw.result("toolu_steer")
+	id := steerIDOf(t, steer)
+	if dig(steer, "data", "outcome") != "in_turn" {
+		t.Fatalf("the running worker takes the steer: %v", steer)
+	}
+	sw.mu.Lock()
+	requests := append([]string(nil), sw.worker...)
+	sw.mu.Unlock()
+	if len(requests) != 2 || strings.Contains(requests[0], "STEER-NOTE") || !strings.Contains(requests[1], "STEER-NOTE") {
+		t.Fatalf("the worker's next request carries the steer: %d requests", len(requests))
+	}
+	if n := strings.Count(strings.Join(r.allEvents(worker), "\n"), "STEER-NOTE"); n != 1 {
+		t.Fatalf("the worker thread saves the steer once: %d", n)
+	}
+	if u := threadMessages(r, worker, "user"); count(u, "STEER-TASK") != 1 {
+		t.Fatalf("the worker ran one prompt: %q", u)
+	}
+	if len(updates) != 1 || !strings.Contains(updates[0], "Final message:\nWORKER-STEERED\n") || !strings.Contains(updates[0], "- read in this turn: "+id+"\n") {
+		t.Fatalf("one update, the steer read in its turn:\n%q", updates)
+	}
+	r.requireRunner(realThread, 3)
+}
+
+// A steer that comes too late for the running prompt (its last model
+// request already out) is queued as the next prompt when the turn ends,
+// behind a message that was waiting already: the worker runs the waiting
+// message, then the steer, each once; the first update says the steer was
+// not read in time. The same against the Rust service and the Go
+// coordinator.
+func TestRealRustOrchestratorLateSteerQueuesBehindWaitingPrompts(t *testing.T) {
+	queued := step{id: "toolu_queue", tool: "Send_Thread_Message", input: func(w string) map[string]any {
+		return map[string]any{"thread_id": w, "message": "QUEUED-NOTE"}
+	}}
+	sw := runSteerWorld(t, []step{queued, steerStep("toolu_steer", "LATE-NOTE")}, func(ctx context.Context, n int, w http.ResponseWriter) {
+		switch n {
+		case 0:
+			// No tool, so no safe point after this request.
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(6 * time.Second):
+			}
+			io.WriteString(w, sse("FIRST-DONE"))
+		default:
+			r := ""
+			if n == 1 {
+				r = "QUEUED-DONE"
+			} else {
+				r = "LATE-DONE"
+			}
+			io.WriteString(w, sse(r))
+		}
+	})
+	updates := sw.run(t, "FIRST-DONE", "QUEUED-DONE", "LATE-DONE")
+	r, worker := sw.r, sw.workerID()
+	steer := sw.result("toolu_steer")
+	id := steerIDOf(t, steer)
+	if dig(steer, "data", "outcome") != "in_turn" {
+		t.Fatalf("the steer is accepted for the running prompt: %v", steer)
+	}
+	sw.mu.Lock()
+	requests := append([]string(nil), sw.worker...)
+	sw.mu.Unlock()
+	if len(requests) != 3 {
+		t.Fatalf("the worker ran three prompts: %d requests", len(requests))
+	}
+	last := func(i int) string { _, text, _ := lastTurn(requests[i]); return text }
+	if strings.Contains(requests[0], "LATE-NOTE") || !strings.Contains(last(1), "QUEUED-NOTE") || !strings.Contains(last(2), "LATE-NOTE") {
+		t.Fatalf("the waiting message runs first, then the steer: %q / %q", last(1), last(2))
+	}
+	if u := threadMessages(r, worker, "user"); len(u) != 3 || count(u, "LATE-NOTE") != 1 || count(u, "QUEUED-NOTE") != 1 {
+		t.Fatalf("each prompt is saved once: %q", u)
+	}
+	if !strings.Contains(updates[0], "Final message:\nFIRST-DONE\n") ||
+		!strings.Contains(updates[0], "- not read in time, queued as the next prompt: "+id+"\n") {
+		t.Fatalf("the first update says the steer was not read in time:\n%q", updates)
+	}
+	joined := strings.Join(updates, "\n")
+	first, queuedAt, lateAt := strings.Index(joined, "FIRST-DONE"), strings.Index(joined, "QUEUED-DONE"), strings.Index(joined, "LATE-DONE")
+	if first > queuedAt || queuedAt > lateAt || strings.Count(joined, "Final message:") != 3 {
+		t.Fatalf("each result is reported once, in the worker's order:\n%q", updates)
+	}
+	// The Rust service runs waiting results as one turn; the coordinator
+	// runs each as its own (it does not batch them).
+	if r.coordinator != "" && len(updates) != 3 {
+		t.Fatalf("one update turn per result: %d", len(updates))
+	}
+	if len(updates) < 2 || len(updates) > 3 {
+		t.Fatalf("update turns: %d", len(updates))
+	}
+	r.requireRunner(realThread, 2+len(updates))
+}
+
+// A steer still waiting for a safe point when the worker is cancelled is
+// dropped: the worker never reads it and runs nothing more, and its one
+// (cancelled) update says the cancel dropped it. The same against the Rust
+// service and the Go coordinator.
+func TestRealRustOrchestratorCancelDropsAPendingWorkerSteer(t *testing.T) {
+	cancel := step{id: "toolu_cancel", tool: "Cancel_Thread", input: func(w string) map[string]any {
+		return map[string]any{"thread_id": w}
+	}}
+	sw := runSteerWorld(t, []step{steerStep("toolu_steer", "DROPPED-NOTE"), cancel}, func(ctx context.Context, n int, w http.ResponseWriter) {
+		io.WriteString(w, sseToolUse("toolu_wait", "Bash", `{"command":"sleep 30","description":"Wait long"}`))
+	})
+	updates := sw.run(t, "status: cancelled")
+	r, worker := sw.r, sw.workerID()
+	id := steerIDOf(t, sw.result("toolu_steer"))
+	if dig(sw.result("toolu_cancel"), "ok") != true {
+		t.Fatalf("cancel: %v", sw.result("toolu_cancel"))
+	}
+	sw.mu.Lock()
+	requests := append([]string(nil), sw.worker...)
+	sw.mu.Unlock()
+	if len(requests) != 1 {
+		t.Fatalf("the cancelled worker runs nothing more: %d requests", len(requests))
+	}
+	if strings.Contains(strings.Join(r.allEvents(worker), "\n"), "DROPPED-NOTE") {
+		t.Fatal("the dropped steer is not saved")
+	}
+	if len(updates) != 1 || !strings.Contains(updates[0], "finished a turn with status: cancelled.") ||
+		!strings.Contains(updates[0], "- dropped by cancel: "+id+"\n") {
+		t.Fatalf("one cancelled update, the steer dropped:\n%q", updates)
+	}
+	r.requireRunner(realThread, 3)
+}
+
+// allEvents are the thread file's lines.
+func (r *realRust) allEvents(thread string) []string {
+	b, _ := os.ReadFile(filepath.Join(r.home, "threads", thread+".jsonl"))
+	return strings.Split(string(b), "\n")
+}
+
+func (r *realRust) eventuallyFor(limit time.Duration, pred func() bool) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if pred() {
+			return true
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	return pred()
 }
