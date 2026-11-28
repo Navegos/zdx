@@ -101,7 +101,8 @@ pub async fn chat_turn(
 }
 
 /// `zdx engine thread-op` (internal): one `catalog`, `update_thread`,
-/// `reset_thread`, `set_chat_model`, `topic_start`, `btw_seed`, thread view
+/// `reset_thread`, `set_chat_model`, `topic_start`, `btw_seed`, `generate`
+/// (helper text through the chat root's helper models), thread view
 /// (`thread_views`: `threads_list`, `thread_view`, `thread_trajectory`,
 /// `thread_workers`; and `thread_root`), `resolve_thread`,
 /// `compose_user_text`, `reply_parts`, a media operation, or
@@ -117,8 +118,8 @@ pub async fn chat_turn(
 /// the record with its pending items `unknown`. Catalogs and views read as in the service, keeping the thread
 /// index (a derived cache) in sync, so a thread written since is seen; they
 /// write no thread. Views are built for `views_root` from files on disk
-/// with no live workers (a coordinator that runs this manages none). An update never makes a thread a persistent
-/// profile: a coordinator that runs this serves ordinary threads only.
+/// with no live workers (a coordinator that runs this manages none). An update makes a thread a persistent
+/// profile only with this build's `worker_exec` (a coordinator that runs profile turns and their workers).
 ///
 /// # Errors
 /// When the protocol is not this build's or stdin cannot be read.
@@ -143,6 +144,15 @@ pub async fn thread_op(
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
+    if serde_json::from_str::<serde_json::Value>(&line)
+        .is_ok_and(|request| request["op"] == "coordinator_runner_ops")
+    {
+        println!(
+            "{}",
+            serde_json::json!({"reply": "runner_ops", "ops": THREAD_OP_ANSWERS})
+        );
+        return Ok(());
+    }
     if let Some(reply) =
         zdx_engine::orchestration::coordinator_ops::answer(&line, worker_exec).await
     {
@@ -158,11 +168,18 @@ pub async fn thread_op(
             Ok(body) => Reply::Catalog { body },
             Err(err) => coded_reply(&err),
         },
-        Ok(Request::UpdateThread(update)) if update.persistent_profile.is_some() => error(
-            ErrorCode::Invalid,
-            "persistent profiles are not served here; this thread runs as an ordinary thread"
-                .to_string(),
-        ),
+        // Only a coordinator that runs profile turns and their workers
+        // (this build's worker exec) may make a thread a persistent profile.
+        Ok(Request::UpdateThread(update))
+            if update.persistent_profile.is_some()
+                && worker_exec != Some(zdx_engine::orchestration::coordinator_ops::WORKER_EXEC) =>
+        {
+            error(
+                ErrorCode::Invalid,
+                "persistent profiles are not served here; this thread runs as an ordinary thread"
+                    .to_string(),
+            )
+        }
         Ok(Request::UpdateThread(update)) => match thread_ops::update_thread(&update) {
             Ok(updated) => Reply::ThreadUpdated(updated),
             Err(err) => coded_reply(&err),
@@ -189,6 +206,10 @@ pub async fn thread_op(
                 Err(err) => coded_reply(&anyhow::anyhow!("topic start: {err}")),
             }
         }
+        Ok(Request::Generate(request)) => match helpers::generate(request).await {
+            Ok(text) => Reply::Generated { text },
+            Err(err) => coded_reply(&err),
+        },
         Ok(Request::BtwSeed {
             thread_id,
             question,
@@ -256,7 +277,7 @@ pub async fn thread_op(
         Ok(_) => error(
             ErrorCode::Invalid,
             "thread-op answers catalog, update_thread, reset_thread, set_chat_model, \
-             topic_start, btw_seed, the thread views, thread_root, resolve_thread, \
+             topic_start, btw_seed, generate, the thread views, thread_root, resolve_thread, \
              compose_user_text, reply_parts, prepare_image, prepare_photo, transcribe_audio, \
              and record_delivery only"
                 .to_string(),
@@ -266,6 +287,33 @@ pub async fn thread_op(
     println!("{}", serde_json::to_string(&reply)?);
     Ok(())
 }
+
+/// The engine-service requests `thread-op` answers, as their `op`, in the
+/// reply to `{"op":"coordinator_runner_ops"}` (no model call, no write). A
+/// Go coordinator checks at start that its runner answers every operation
+/// it relays, so it never reports a capability its runner refuses. Keep it
+/// equal to the arms of [`thread_op`].
+pub const THREAD_OP_ANSWERS: &[&str] = &[
+    "catalog",
+    "update_thread",
+    "reset_thread",
+    "set_chat_model",
+    "topic_start",
+    "btw_seed",
+    "generate",
+    "threads_list",
+    "thread_view",
+    "thread_trajectory",
+    "thread_workers",
+    "thread_root",
+    "resolve_thread",
+    "compose_user_text",
+    "reply_parts",
+    "prepare_image",
+    "prepare_photo",
+    "transcribe_audio",
+    "record_delivery",
+];
 
 /// A coordinator's `record_delivery`, under the thread's run lease when it
 /// passes one.

@@ -167,6 +167,32 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
     let invalid = same(json!({"op":"thread_root","thread_id":"../escape"}));
     assert_eq!(invalid["code"], "invalid", "{invalid}");
 
+    // `generate` refusals happen before any model call: the same codes.
+    for (refused, code) in [
+        (
+            json!({"op":"generate","kind":"title","root":root,"text":"  "}),
+            "invalid",
+        ),
+        (
+            json!({"op":"generate","kind":"tldr","root":root,"thread_id":"no-such-thread"}),
+            "not_found",
+        ),
+        (
+            json!({"op":"generate","kind":"handoff","root":root,"thread_id":"../escape"}),
+            "invalid",
+        ),
+        (
+            json!({"op":"generate","kind":"prompt_builder","root":root,"text":""}),
+            "invalid",
+        ),
+        (
+            json!({"op":"generate","kind":"prompt_builder","root":root,"text":"x","thread_id":"../escape"}),
+            "invalid",
+        ),
+    ] {
+        assert_eq!(same(refused.clone())["code"], code, "{refused}");
+    }
+
     let undefined = same(json!({"op":"set_chat_model","root":root,"model":"mode:gone"}));
     assert_eq!(undefined["code"], "invalid", "{undefined}");
     assert!(!root.join(".zdx").exists());
@@ -210,4 +236,84 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
     same(json!({"op":"reset_thread","thread_id":"telegram-7"}));
     let invalid = same(json!({"op":"reset_thread","thread_id":"../escape"}));
     assert_eq!(invalid["code"], "invalid", "{invalid}");
+}
+
+/// `coordinator_runner_ops` lists every engine-service operation thread-op
+/// answers, without a model call or a write; a Go coordinator checks it at
+/// start. Each listed operation is answered (never the "answers ... only"
+/// refusal), and an operation it does not answer is refused.
+#[test]
+fn test_thread_op_lists_the_operations_it_answers() {
+    let home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let (home, root) = (home.path(), root.path());
+    let reply = thread_op(home, root, &json!({"op":"coordinator_runner_ops"}));
+    assert_eq!(reply["reply"], "runner_ops", "{reply}");
+    let ops: Vec<&str> = reply["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|op| op.as_str().unwrap())
+        .collect();
+    for op in [
+        "generate",
+        "reset_thread",
+        "set_chat_model",
+        "topic_start",
+        "btw_seed",
+        "thread_root",
+        "catalog",
+        "update_thread",
+        "threads_list",
+        "thread_view",
+        "thread_trajectory",
+        "thread_workers",
+        "resolve_thread",
+        "compose_user_text",
+        "reply_parts",
+        "prepare_image",
+        "prepare_photo",
+        "transcribe_audio",
+        "record_delivery",
+    ] {
+        assert!(ops.contains(&op), "{op} is not listed: {ops:?}");
+    }
+    // Requests that parse and need no model, one per listed operation.
+    let path = root.join("none.png");
+    let requests = [
+        json!({"op":"generate","kind":"title","root":root,"text":""}),
+        json!({"op":"reset_thread","thread_id":"telegram-9"}),
+        json!({"op":"set_chat_model","root":root,"model":"mode:gone"}),
+        json!({"op":"topic_start","root":root,"source_thread_id":"none","profile":"x"}),
+        json!({"op":"btw_seed","thread_id":"none","question":"q"}),
+        json!({"op":"thread_root","thread_id":"none"}),
+        json!({"op":"catalog","kind":"custom_commands","root":root}),
+        json!({"op":"update_thread","thread_id":"../escape"}),
+        json!({"op":"threads_list"}),
+        json!({"op":"thread_view","thread_id":"none"}),
+        json!({"op":"thread_trajectory","thread_id":"none"}),
+        json!({"op":"thread_workers","thread_id":"none"}),
+        json!({"op":"resolve_thread","chat_id":-1,"topic_id":2}),
+        json!({"op":"compose_user_text","text":"hi"}),
+        json!({"op":"reply_parts","final_text":"hi"}),
+        json!({"op":"prepare_image","path":path}),
+        json!({"op":"prepare_photo","path":path}),
+        json!({"op":"record_delivery","thread_id":"none","record":{"id":"r","surface":"telegram","items":[]}}),
+    ];
+    let mut answered: Vec<&str> = vec!["transcribe_audio"];
+    for request in &requests {
+        let reply = thread_op(home, root, request);
+        let message = reply["message"].as_str().unwrap_or_default();
+        assert!(
+            !message.contains("thread-op answers") && !message.contains("parse the request"),
+            "{request}: {reply}"
+        );
+        answered.push(request["op"].as_str().unwrap());
+    }
+    answered.sort_unstable();
+    let mut listed = ops.clone();
+    listed.sort_unstable();
+    assert_eq!(listed, answered, "every listed operation is exercised here");
+    let refused = thread_op(home, root, &json!({"op":"feedback_submit"}));
+    assert_eq!(refused["code"], "invalid", "{refused}");
 }
