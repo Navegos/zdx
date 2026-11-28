@@ -190,7 +190,7 @@ func (m *Model) badge(t tab) (string, bool) {
 	return "", false
 }
 
-var shortLabels = [...]string{"Agents", "Threads", "Svcs", "Jobs", "Usage", "Logs", "Procs", "Config"}
+var shortLabels = [...]string{"Agents", "Threads", "Svcs", "Config", "Usage", "Jobs", "Procs", "Logs"}
 
 // tabBar fits the tabs to width: full labels with badges, then without
 // badges, then short labels.
@@ -381,12 +381,29 @@ func (m *Model) hints(width int) string {
 			tabHints = []string{"esc", "back", "n/p", "next/previous", "j/k", "scroll"}
 		}
 	case tabConfig:
-		tabHints = []string{"↵", "edit", "x", "reset", "/", "find scope", "[ ]", "step scope"}
-		switch {
-		case m.config.pick != nil:
-			tabHints = []string{"↵", "switch", "esc", "cancel"}
-		case m.config.edit != nil:
-			tabHints = []string{"↵", "choose", "esc", "back"}
+		switch c := &m.config; {
+		case c.pick != nil:
+			return hintFit(width, "↵", "switch", "esc", "cancel")
+		case c.edit != nil && c.edit.stage == stageLevel:
+			return hintFit(width, "esc", "back")
+		case c.edit != nil:
+			return hintFit(width, "esc", "cancel")
+		}
+		// Only the keys that do something on the selected row.
+		if r := m.config.selectedRow(); r != nil {
+			st := r.setting
+			switch {
+			case st.Kind == "toggle" && r.mode < 0:
+				tabHints = append(tabHints, "↵", "toggle")
+			case r.mode >= 0 || st.Kind != "modes":
+				tabHints = append(tabHints, "↵", "edit")
+			}
+			if here, known := setHere(st); here || !known {
+				tabHints = append(tabHints, "x", "reset")
+			}
+		}
+		if m.config.scope() != nil {
+			tabHints = append(tabHints, "/", "find scope", "[ ]", "scope")
 		}
 	}
 	return hintFit(width, append(tabHints, "q", "quit", "1-8", "tabs")...)
@@ -410,13 +427,13 @@ func (m *Model) helpLines() []string {
 		"  " + bold.Render("Tabs"),
 		key("Agents  ↵", "open the selected run's transcript"),
 		key("Threads  ↵  t", "open transcript · all threads or workers only"),
-		key("Jobs  ↵ R t", "run history · run now (asks first) · last run's thread"),
-		key("Job runs  ↵ R esc", "open the run's thread · run now · back to the jobs"),
+		key("Config  ↵ x / [ ]", "edit · reset · find a scope by typing · previous/next scope"),
 		key("Usage  Q  [ ]", "fetch quotas now · token window 1/7/30/90/365 days"),
 		key("Usage  m  p", "daily chart: tokens, tokens without cache reads, or requests · split by provider"),
+		key("Jobs  ↵ R t", "run history · run now (asks first) · last run's thread"),
+		key("Job runs  ↵ R esc", "open the run's thread · run now · back to the jobs"),
 		key("Logs  ↵ l / esc [ ] G", "open entry · level · filter text · clear · older/newer day · follow"),
 		key("Log entry  n p  esc", "next/previous entry · back to the list in the same place"),
-		key("Config  ↵ x / [ ]", "edit · reset · find a scope by typing · previous/next scope"),
 		"",
 		"  " + bold.Render("Transcript"),
 		key("n p  tab", "next/previous tool"),
@@ -463,7 +480,7 @@ func (m *Model) helpLines() []string {
 		"    "+dim.Render("model's limit, as the thread index last recorded it: a percent, the tokens when the limit is"),
 		"    "+dim.Render("unknown, or — with no reading. The selected thread's Context is read from its file, and its"),
 		"    "+dim.Render("row shows that newer reading."),
-		"    "+dim.Render("Services and Jobs come from `zdx service status --json` and `zdx jobs list --scheduler --json`;"),
+		"    "+dim.Render("Services: read as `zdx service status --json` reads them. Jobs: `zdx jobs list --scheduler --json`;"),
 		"    "+dim.Render("Logs from $ZDX_HOME/logs. Quotas from oauth.json and each provider. Writes only on confirm:"),
 		"    "+dim.Render("Config edits (`zdx config set-setting`) and Jobs R (`zdx jobs run`, detached)."),
 		"    "+dim.Render("Not here yet: service start/stop/restart, bg kill, job model edit (use the zdx CLI),"),

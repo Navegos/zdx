@@ -433,41 +433,108 @@ func (b *Backend) QuotaHistory(time.Time) ([]data.QuotaHistory, error) {
 	}, nil
 }
 
-// Workspaces is `workspaces`.
+// Workspaces is `workspaces`: the global file, the current workspace
+// (Documents) that sets two keys, a workspace whose file does not parse
+// (Rust then lists no settings), and one with no file yet. Values follow
+// workspace_config.rs: effective value, its source, the value without the
+// scope's own file, and set_here.
 func (b *Backend) Workspaces(ctx context.Context) (data.Workspaces, source.Origin, error) {
 	if err := b.gate(ctx, "workspaces", true); err != nil {
 		return data.Workspaces{}, source.OriginSocket, err
 	}
-	src := func(label, layer string) data.SettingSource { return data.SettingSource{Label: label, Layer: layer} }
-	set := func(group, key, value string, s data.SettingSource) data.Setting {
-		return data.Setting{Group: group, Key: key, Label: key, Kind: "chat", Value: []byte(value), Source: s, InheritedValue: []byte("null"), ResolvesTo: []byte("null")}
+	const home = "/Users/example"
+	globalPath := home + "/.zdx/config.toml"
+	docsPath := home + "/Documents/.zdx/config.toml"
+	src := func(label, layer, path string) *data.SettingSource {
+		s := &data.SettingSource{Label: label, Layer: layer}
+		if path != "" {
+			s.Path = ptr(path)
+		}
+		return s
 	}
-	global := src("global", "global")
-	ws := src("workspace", "workspace")
-	model := set("core", "model", `"claude-cli:claude-opus-5-5@high"`, ws)
-	model.InheritedValue, model.InheritedSource = []byte(`"gpt-6-astra"`), &global
-	mode := set("core", "model_mode", `"mode:deep"`, global)
-	mode.ResolvesTo = []byte(`"claude-cli:claude-opus-5-5@max"`)
-	modes := set("model modes", "model_modes", `"fast → claude-cli:claude-sonnet-5-5@medium, deep → claude-cli:claude-opus-5-5@max"`, global)
-	modes.Label, modes.Kind = "modes", "modes"
-	modes.Modes = []data.ModeView{
+	def := src("default", "default", "")
+	str := func(v string) []byte {
+		if v == "" {
+			return []byte("null")
+		}
+		return []byte(`"` + v + `"`)
+	}
+	modes := []data.ModeView{
 		{Name: "fast", Description: "quick checks and exploration", Primary: "claude-cli:claude-sonnet-5-5@medium", Thinking: "medium", Alternatives: []string{"openai-codex:gpt-6@low"}},
-		{Name: "deep", Description: "hard debugging and design", Primary: "claude-cli:claude-opus-5-5@max", Thinking: "max"},
+		{Name: "deep", Description: "hard debugging and design", Primary: "claude-cli:claude-opus-5-5@max", Thinking: "max", Alternatives: []string{}},
 	}
-	subagents := set("subagents", "subagents.enabled", `"on"`, global)
-	subagents.Label, subagents.Kind = "enabled", "toggle"
-	globalModel := set("core", "model", `"gpt-6-astra"`, global)
-	return data.Workspaces{Global: &data.GlobalConfig{Path: "/Users/example/.zdx/config.toml", Settings: []data.Setting{globalModel, modes, subagents}}, Workspaces: []data.Workspace{
-		{Name: "Documents", Root: "/Users/example/Documents", Current: true, OverlayPath: "/Users/example/Documents/.zdx/config.toml", HasOverlay: true,
-			Settings: []data.Setting{model, mode,
-				set("helper models", "title_model", `"gemini:gemini-3.5-flash-lite"`, src("default", "default")),
-				set("helper models", "handoff_model", `"gemini:gemini-3.8-flash"`, global),
-				set("audio", "transcription.model", "null", src("default", "default")),
-				modes, subagents,
-			}},
-		{Name: "zdx", Root: "/Users/example/Documents/projects/zdx", OverlayPath: "/Users/example/Documents/projects/zdx/.zdx/config.toml",
-			Error: ptr("parse .zdx/config.toml: expected `=` at line 4"), Settings: []data.Setting{set("core", "model", `"gpt-6-astra"`, global)}},
-	}}, source.OriginSocket, nil
+	resolve := func(v string) []byte {
+		for _, md := range modes {
+			if v == "mode:"+md.Name {
+				return str(md.Primary)
+			}
+		}
+		return []byte("null")
+	}
+	type def0 struct{ key, group, label, kind string }
+	defs := []def0{{"model", "core", "model", "chat"}}
+	for _, k := range []string{"title_model", "tldr_model", "handoff_model", "prompt_builder_model", "read_thread_model"} {
+		defs = append(defs, def0{k, "helper models", k, "chat"})
+	}
+	defs = append(defs, def0{"transcription.model", "audio", "transcription", "transcription"}, def0{"speech.model", "audio", "speech", "speech"},
+		def0{"model_modes", "model modes", "modes", "modes"}, def0{"subagents.enabled", "subagents", "enabled", "toggle"})
+	for _, n := range []string{"orchestrator", "explorer", "html-artifact-specialist", "oracle"} {
+		defs = append(defs, def0{"subagents.overrides." + n + ".model", "subagents", n, "chat"})
+	}
+	defaults := map[string]string{"title_model": "gemini:gemini-3.5-flash-lite"}
+	globalVals := map[string]string{
+		"model": "openai-codex:gpt-6-astra@high", "tldr_model": "gemini:gemini-3.8-flash@low", "handoff_model": "gemini:gemini-3.8-flash",
+		"prompt_builder_model": "openai-codex:gpt-6-astra@low", "read_thread_model": "openai-codex:gpt-6-astra@low",
+		"speech.model": "mistral:voxtral-mini-tts-latest", "model_modes": "fast → claude-cli:claude-sonnet-5-5@medium, deep → claude-cli:claude-opus-5-5@max",
+		"subagents.enabled": "on", "subagents.overrides.orchestrator.model": "openai-codex:gpt-6-astra@high",
+		"subagents.overrides.explorer.model": "mode:fast", "subagents.overrides.html-artifact-specialist.model": "claude-cli:claude-opus-5-5@high",
+		"subagents.overrides.oracle.model": "claude-cli:claude-opus-5-5@max",
+	}
+	docsVals := map[string]string{"model": "mode:deep", "handoff_model": "claude-cli:claude-sonnet-5-5@medium"}
+	type layer struct {
+		label, layer, path string
+		vals               map[string]string
+	}
+	// settings resolves defs through layers (lowest first); the last layer
+	// is the scope's own file.
+	settings := func(layers []layer) []data.Setting {
+		var out []data.Setting
+		for _, d := range defs {
+			lookup := func(ls []layer) (string, *data.SettingSource) {
+				v, from := defaults[d.key], def
+				for _, l := range ls {
+					if x, found := l.vals[d.key]; found {
+						v, from = x, src(l.label, l.layer, l.path)
+					}
+				}
+				return v, from
+			}
+			v, from := lookup(layers)
+			iv, ifrom := lookup(layers[:len(layers)-1])
+			own := layers[len(layers)-1]
+			here := from.Path != nil && *from.Path == own.path
+			st := data.Setting{Group: d.group, Key: d.key, Label: d.label, Kind: d.kind, Value: str(v), Source: *from,
+				InheritedValue: str(iv), InheritedSource: ifrom, SetHere: ptr(here), ResolvesTo: resolve(v)}
+			if d.kind == "modes" {
+				st.Modes = modes
+			}
+			out = append(out, st)
+		}
+		return out
+	}
+	global := layer{"global", "global", globalPath, globalVals}
+	docs := layer{"Documents", "workspace", docsPath, docsVals}
+	asAncestor := layer{"Documents", "ancestor", docsPath, docsVals}
+	newApp := layer{"example-app", "workspace", home + "/Documents/projects/example-app/.zdx/config.toml", map[string]string{}}
+	return data.Workspaces{
+		Global: &data.GlobalConfig{Path: globalPath, Settings: settings([]layer{{"default", "default", "", nil}, global})},
+		Workspaces: []data.Workspace{
+			{Name: "Documents", Root: home + "/Documents", Current: true, OverlayPath: docsPath, HasOverlay: true, Settings: settings([]layer{global, docs})},
+			{Name: "zdx", Root: home + "/Documents/projects/zdx", OverlayPath: home + "/Documents/projects/zdx/.zdx/config.toml", HasOverlay: true,
+				Error: ptr("parse .zdx/config.toml: expected `=` at line 4"), Settings: []data.Setting{}},
+			{Name: "example-app", Root: home + "/Documents/projects/example-app", OverlayPath: newApp.path, Settings: settings([]layer{global, asAncestor, newApp})},
+		},
+	}, source.OriginSocket, nil
 }
 
 // Picker is the catalog model picker.
@@ -502,7 +569,8 @@ func (b *Backend) ChangeSetting(ctx context.Context, ch source.SettingChange) (d
 		file = ch.Workspace + "/.zdx/config.toml"
 	}
 	out := data.ChangeOutcome{Key: ch.Key, File: file, DryRun: ch.DryRun, Changed: true}
-	out.Reach.Reads = []string{"Documents", "zdx"}
+	out.Reach.Reads = []string{"Documents", "example-app"}
+	out.Reach.Unknown = []string{"zdx"}
 	return out, nil
 }
 

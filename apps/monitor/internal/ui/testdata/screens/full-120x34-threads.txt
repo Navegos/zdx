@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background  8 Config
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
 
  Threads  all threads · 6 most recently updated
      UPDATED  CTX  PROJECT         TITLE                                                WORKERS

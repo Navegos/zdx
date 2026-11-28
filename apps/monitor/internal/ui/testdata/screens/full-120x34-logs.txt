@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background  8 Config
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
 
  Logs  zdx.log.2026-11-14 (1 of 3) · all levels · 6 of 6 entries  ● following
   TIME      LEVEL  SOURCE                    MESSAGE

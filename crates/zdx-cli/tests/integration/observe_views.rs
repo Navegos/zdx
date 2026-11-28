@@ -37,8 +37,18 @@ impl Drop for Seed {
 }
 
 fn zdx(h: &Seed, args: &[&str], stdin: &str) -> (bool, Value, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_zdx"))
-        .env_clear()
+    zdx_with(h, args, stdin, None)
+}
+
+/// [`zdx`] with `ZDX_GO` set to `go` when given.
+fn zdx_with(
+    h: &Seed,
+    args: &[&str],
+    stdin: &str,
+    go: Option<&std::ffi::OsStr>,
+) -> (bool, Value, String) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zdx"));
+    cmd.env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &h.home)
         .env("ZDX_HOME", &h.zdx_home)
@@ -47,9 +57,11 @@ fn zdx(h: &Seed, args: &[&str], stdin: &str) -> (bool, Value, String) {
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+        .stderr(Stdio::piped());
+    if let Some(go) = go {
+        cmd.env("ZDX_GO", go);
+    }
+    let mut child = cmd.spawn().unwrap();
     child
         .stdin
         .take()
@@ -409,11 +421,19 @@ fn test_local_threads_without_an_index_say_so() {
 /// reports a service with a stale PID file as stopped and leaves the file
 /// and the rest of the home unchanged; plain `zdx service status` still
 /// removes it.
+///
+/// Opt-in: `zdx service` execs `zdx-go`, so this needs `ZDX_GO_TEST_BIN`.
 #[test]
 fn test_service_status_observe_keeps_a_stale_pid_file() {
+    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
+        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+        return;
+    };
     let h = seeded();
     let pid_file = h.zdx_home.join("run/bot.pid");
     let before = fingerprint(&h.zdx_home);
+    let zdx =
+        |h: &Seed, args: &[&str], stdin: &str| zdx_with(h, args, stdin, Some(bin.as_os_str()));
     let (ok, reply, err) = zdx(&h, &["service", "status", "--json", "--observe"], "");
     assert!(ok, "{err}");
     let bot = reply["services"]

@@ -56,8 +56,14 @@ func TestRealZdxShapes(t *testing.T) {
 	if u, _, err := s.Usage(ctx, 7); err != nil || u.Days != 7 {
 		t.Fatalf("usage: %+v %v", u, err)
 	}
-	if w, _, err := s.Workspaces(ctx); err != nil || len(w.Workspaces) == 0 || len(w.Workspaces[0].Settings) == 0 || w.Global == nil || w.Workspaces[0].Settings[0].Kind != "chat" {
+	w, _, err := s.Workspaces(ctx)
+	if err != nil || len(w.Workspaces) == 0 || len(w.Workspaces[0].Settings) == 0 || w.Global == nil || w.Workspaces[0].Settings[0].Kind != "chat" {
 		t.Fatalf("workspaces: %+v %v", w, err)
+	}
+	for _, st := range w.Workspaces[0].Settings {
+		if st.SetHere == nil || *st.SetHere {
+			t.Fatalf("a workspace with no overlay sets nothing: %s set_here %v", st.Key, st.SetHere)
+		}
 	}
 	if p, err := s.Picker(ctx, root); err != nil || len(p.Models) == 0 {
 		t.Fatalf("picker: %+v %v", p, err)
@@ -71,7 +77,8 @@ func TestRealZdxShapes(t *testing.T) {
 		t.Fatalf("a dry run wrote the overlay: %v", err)
 	}
 	wrote, err := s.ChangeSetting(ctx, source.SettingChange{Key: "title_model", Value: &spec, Workspace: root})
-	if err != nil || wrote.Setting == nil || string(wrote.Setting.Value) != `"`+spec+`"` || wrote.Setting.Source.Layer != "workspace" {
+	if err != nil || wrote.Setting == nil || string(wrote.Setting.Value) != `"`+spec+`"` || wrote.Setting.Source.Layer != "workspace" ||
+		wrote.Setting.SetHere == nil || !*wrote.Setting.SetHere {
 		t.Fatalf("write: %+v %v", wrote, err)
 	}
 	if reset, err := s.ChangeSetting(ctx, source.SettingChange{Key: "title_model", Workspace: root}); err != nil || !reset.Changed {

@@ -1,0 +1,16 @@
+ 1  2  3  4 Config  5  6  7  8
+ Config  global   Documents • zdx ! example-app         2/4
+  /Users/example/Documents  current  ·  writes .zdx/config.…
+
+  SETTING               VALUE           THINK     FROM
+  core
+▌   model               deep → claude…  █ max     ● Documen…
+  helper models
+    title_model         gemini-3.5-fl…            · default
+    tldr_model          gemini-3.8-fl…  ▂ low     ○ global
+    handoff_model       claude-sonnet…  ▄ medium  ● Documen…
+    prompt_builder_mo…  gpt-6-astra     ▂ low     ○ global
+── model claude-cli:claude-opus-5-5@max ────────────────────
+  ● set here  ·  overrides openai-codex:gpt-6-astra@high fr…
+  ↵ pick a model or mode     x reset → openai-codex:gpt-6-a…
+ ↵ edit  x reset  / find scope         ● connected · ? help

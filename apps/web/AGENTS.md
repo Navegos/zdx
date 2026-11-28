@@ -174,6 +174,10 @@ Agent activity is hidden by default and expands on demand, in three levels:
    A `tool_running` row with `completed_at` is a call that finished while its round is still running;
    `ToolLine` shows its outcome and duration until the persisted `tool_use`/`tool_result` replace it.
 
+Usage events are not rows: they only add to the turn's duration. Token counts live in the Agent tab
+(thread totals) and the Trajectory tab (per request), and a usage row between two calls would also
+stop them from folding. A call that is still running is never folded, so it stays visible.
+
 Row labels (verb, subject) come from `summarize()`; add a case there when adding a tool. Everything
 read from the result comes from the server's `view` (`zdx_types::tool_view`, attached to
 `tool_result`, `tool_running`, and a `tool_use` that has no result, so an interrupted call still shows its command): failure, timeout, and cancel (`outcome`), the row hint,

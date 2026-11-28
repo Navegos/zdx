@@ -1,4 +1,4 @@
- 1 Agents 6  2 Threads  3 Services  4 Jobs  5 Usage  6 Logs  7 Background  8 Config
+ 1 Agents 6  2 Threads  3 Services  4 Config  5 Usage  6 Jobs  7 Background  8 Logs
 
  Log entry  entry 4 of 6 · zdx.log.2026-11-14
   time        Sat 14 Nov 14:13:40.771 (16m ago)

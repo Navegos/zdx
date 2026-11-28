@@ -39,7 +39,7 @@ func TestUnreapedChildrenAreReportedAndCapped(t *testing.T) {
 			defer wg.Done()
 			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 			defer cancel()
-			_, errs[i] = s.Services(ctx)
+			_, errs[i] = s.Jobs(ctx)
 		}()
 	}
 	wg.Wait()
@@ -53,7 +53,7 @@ func TestUnreapedChildrenAreReportedAndCapped(t *testing.T) {
 	}
 
 	before, _ := os.ReadFile(marker)
-	_, err := s.Services(context.Background())
+	_, err := s.Jobs(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "not started") || !strings.Contains(err.Error(), "10 killed and still running") {
 		t.Fatalf("over the cap: %v", err)
 	}

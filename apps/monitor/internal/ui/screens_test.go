@@ -31,15 +31,24 @@ var screens = []screen{
 	{"threads", []tea.Msg{key("2")}},
 	{"threads-j", []tea.Msg{key("2"), key("j")}},
 	{"services", []tea.Msg{key("3")}},
-	{"jobs", []tea.Msg{key("4")}},
-	{"jobs-runs", []tea.Msg{key("4"), special(tea.KeyEnter)}},
-	{"jobs-confirm", []tea.Msg{key("4"), key("R")}},
 	{"usage", []tea.Msg{key("5")}},
-	{"logs", []tea.Msg{key("6")}},
-	{"logs-k", []tea.Msg{key("6"), key("k")}},
-	{"logs-entry", []tea.Msg{key("6"), key("k"), key("k"), special(tea.KeyEnter)}},
+	{"jobs", []tea.Msg{key("6")}},
+	{"jobs-runs", []tea.Msg{key("6"), special(tea.KeyEnter)}},
+	{"jobs-confirm", []tea.Msg{key("6"), key("R")}},
 	{"background", []tea.Msg{key("7")}},
-	{"config", []tea.Msg{key("8")}},
+	{"logs", []tea.Msg{key("8")}},
+	{"logs-k", []tea.Msg{key("8"), key("k")}},
+	{"logs-entry", []tea.Msg{key("8"), key("k"), key("k"), special(tea.KeyEnter)}},
+	{"config", []tea.Msg{key("4")}},
+	{"config-inherited", []tea.Msg{key("4"), key("j"), key("j")}},
+	{"config-pick", []tea.Msg{key("4"), special(tea.KeyEnter)}},
+	{"config-level", []tea.Msg{key("4"), special(tea.KeyEnter), key("s"), key("o"), key("n"), special(tea.KeyEnter)}},
+	{"config-confirm", []tea.Msg{key("4"), special(tea.KeyEnter), key("s"), key("o"), key("n"), special(tea.KeyEnter), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyEnter)}},
+	{"config-saved", []tea.Msg{key("4"), special(tea.KeyEnter), key("s"), key("o"), key("n"), special(tea.KeyEnter), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyEnter), special(tea.KeyEnter)}},
+	{"config-reset", []tea.Msg{key("4"), key("j"), key("j"), key("j"), key("x")}},
+	{"config-find", []tea.Msg{key("4"), key("/")}},
+	{"config-broken", []tea.Msg{key("4"), key("]")}},
+	{"config-newfile", []tea.Msg{key("4"), key("]"), key("]"), special(tea.KeyEnter), key("o"), key("p"), key("u"), key("s"), special(tea.KeyEnter), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyDown), special(tea.KeyEnter)}},
 	{"transcript", []tea.Msg{special(tea.KeyEnter)}},
 	{"tooldetail", []tea.Msg{special(tea.KeyEnter), key("p"), key("p"), special(tea.KeyEnter)}},
 	{"trajectory", []tea.Msg{special(tea.KeyEnter), key("i")}},
@@ -91,7 +100,7 @@ func TestDumpScreens(t *testing.T) {
 	for _, sc := range fixture.Scenarios {
 		for _, size := range sizes {
 			for _, s := range screens {
-				if sc != fixture.Full && s.name != "agents" && s.name != "threads" && s.name != "services" && s.name != "transcript" {
+				if sc != fixture.Full && s.name != "agents" && s.name != "threads" && s.name != "services" && s.name != "transcript" && s.name != "config" {
 					continue
 				}
 				frame := capture(t, sc, size[0], size[1], s.steps)
@@ -178,6 +187,15 @@ var golden = []struct {
 	{fixture.Full, 120, 34, "tooldetail"},
 	{fixture.Full, 80, 24, "trajectory"},
 	{fixture.Full, 120, 34, "config"},
+	{fixture.Full, 80, 24, "config"},
+	{fixture.Full, 60, 16, "config"},
+	{fixture.Full, 120, 34, "config-pick"},
+	{fixture.Full, 120, 34, "config-confirm"},
+	{fixture.Full, 120, 34, "config-reset"},
+	{fixture.Full, 120, 34, "config-saved"},
+	{fixture.Full, 120, 34, "config-find"},
+	{fixture.Full, 120, 34, "config-broken"},
+	{fixture.Full, 80, 24, "config-newfile"},
 	{fixture.Full, 60, 16, "agents"},
 	{fixture.Down, 80, 24, "services"},
 	{fixture.Down, 80, 24, "agents"},

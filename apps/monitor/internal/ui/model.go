@@ -22,16 +22,16 @@ const (
 	tabAgents tab = iota
 	tabThreads
 	tabServices
-	tabJobs
-	tabUsage
-	tabLogs
-	tabBackground
 	tabConfig
+	tabUsage
+	tabJobs
+	tabBackground
+	tabLogs
 	tabCount
 )
 
 func (t tab) label() string {
-	return [...]string{"Agents", "Threads", "Services", "Jobs", "Usage", "Logs", "Background", "Config"}[t]
+	return [...]string{"Agents", "Threads", "Services", "Config", "Usage", "Jobs", "Background", "Logs"}[t]
 }
 
 // Options are the monitor's settings, shown in the header.
@@ -124,8 +124,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyPressMsg:
 		return m, m.handleKey(msg)
 	case tea.MouseWheelMsg:
-		m.handleWheel(msg.Mouse())
-		return m, nil
+		return m, m.handleWheel(msg.Mouse())
 	case tea.MouseClickMsg:
 		return m, m.mouseClick(msg.Mouse())
 	case tea.MouseMotionMsg:
@@ -178,7 +177,8 @@ func (m *Model) applyResult(r resultMsg) tea.Cmd {
 	case data.ThreadList:
 		transcript.CleanAll(&v)
 		m.threads.set(v)
-		return m.syncThreadContext(true)
+		m.syncThreadContext(true)
+		return m.refresh(m.now())
 	case contextResult:
 		transcript.CleanAll(&v.body)
 		if v.id == m.threads.ctxID {
@@ -381,7 +381,8 @@ func (m *Model) tabKey(key string) tea.Cmd {
 		}
 		m.threads.list.key(key, n, m.threads.list.pageSize())
 		m.threads.list.remember(m.threads.ids())
-		return m.syncThreadContext(false)
+		m.syncThreadContext(false)
+		return m.refresh(m.now())
 	case tabServices:
 		n := 0
 		if m.services != nil {
@@ -423,6 +424,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 			m.background.remember(backgroundIDs(m.snapshot.BackgroundProcesses))
 		}
 	case tabConfig:
+		m.config.clearFeedback()
 		switch key {
 		case "]", "[":
 			m.config.cycle(key == "]")
@@ -441,7 +443,7 @@ func (m *Model) tabKey(key string) tea.Cmd {
 	return nil
 }
 
-func (m *Model) handleWheel(mouse tea.Mouse) {
+func (m *Model) handleWheel(mouse tea.Mouse) tea.Cmd {
 	key := ""
 	switch mouse.Button {
 	case tea.MouseWheelUp:
@@ -449,13 +451,12 @@ func (m *Model) handleWheel(mouse tea.Mouse) {
 	case tea.MouseWheelDown:
 		key = "down"
 	default:
-		return
+		return nil
 	}
 	if m.transcript != nil {
-		m.transcriptKey(key)
-		return
+		return m.transcriptKey(key)
 	}
-	m.tabKey(key)
+	return m.tabKey(key)
 }
 
 // View renders the screen.

@@ -1,7 +1,7 @@
 //! A workspace config layer whose read never returns must not block
-//! `zdx monitor`, the `zdx service status --json` it reads, or the job
-//! listing and history behind its Jobs tab, started from inside that
-//! workspace with no engine service. The layer is a FIFO with no writer:
+//! `zdx monitor`, `zdx service` (which execs the Go lifecycle before any
+//! config loads), or the job listing and history behind its Jobs tab,
+//! started from inside that workspace with no engine service. The layer is a FIFO with no writer:
 //! opening it for reading blocks, as a stalled filesystem read does.
 
 #![cfg(unix)]
@@ -139,10 +139,34 @@ fn test_monitor_starts_with_a_blocked_workspace_config_and_no_engine() {
     assert!(!sb.zdx_home.join("run/engine.sock").exists());
 }
 
+/// `zdx service status --json` on the `zdx-go` of `ZDX_GO_TEST_BIN`, else
+/// on a fake one that prints every service stopped: what is checked is that
+/// `zdx` starts it without reading the blocked layer.
+fn service_status(sb: &Sandbox, mut cmd: Command) -> Command {
+    let program = if let Some(bin) =
+        std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty())
+    {
+        PathBuf::from(bin)
+    } else {
+        let fake = sb.home.join("fake-zdx-go");
+        script(
+            &fake,
+            r#"[ "$1 $4 $5" = "service status --json" ] || exit 3
+echo '{"services":[{"service":"bot","status":"stopped","installed":false},{"service":"scheduler","status":"stopped","installed":false},{"service":"engine","status":"stopped","installed":false}]}'"#,
+        );
+        fake
+    };
+    cmd.env("ZDX_GO", program);
+    cmd
+}
+
 #[test]
 fn test_service_status_answers_with_a_blocked_workspace_config() {
     let sb = sandbox();
-    assert_service_status_answers(zdx(&sb, &["service", "status", "--json"]));
+    assert_service_status_answers(service_status(
+        &sb,
+        zdx(&sb, &["service", "status", "--json"]),
+    ));
 }
 
 /// Under the home directory every ancestor's layer is read, so a child
@@ -162,7 +186,10 @@ fn test_monitor_and_service_status_answer_from_a_child_folder_under_home() {
         "the child folder must reach the blocked layer"
     );
 
-    assert_service_status_answers(in_child(&["service", "status", "--json"]));
+    assert_service_status_answers(service_status(
+        &sb,
+        in_child(&["service", "status", "--json"]),
+    ));
 
     let monitor = sb.home.join("fake-monitor");
     script(&monitor, "exit 0");

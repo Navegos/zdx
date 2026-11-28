@@ -11,6 +11,7 @@
 //	quota    live subscription quotas (`zdx quota`)
 //	jobs     the jobs program (`zdx jobs`, and the scheduler service)
 //	git      the Git views as JSON (`zdx git`)
+//	service  the launchd lifecycle of the services (`zdx service`)
 //	acp      the Agent Client Protocol agent for editors (`zdx acp`)
 //	coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
 //	version  print the zdx version this binary was built with
@@ -28,6 +29,7 @@ import (
 	git "github.com/tallesborges/zdx/apps/shared/gitview/cli"
 	jobs "github.com/tallesborges/zdx/apps/shared/jobs/cli"
 	quota "github.com/tallesborges/zdx/apps/shared/quota/cli"
+	service "github.com/tallesborges/zdx/apps/shared/service/cli"
 	"github.com/tallesborges/zdx/apps/shared/version"
 	tui "github.com/tallesborges/zdx/apps/tui/cli"
 )
@@ -40,6 +42,7 @@ const usage = `usage: zdx-go <command> ARGS
   quota    live subscription quotas (zdx quota)
   jobs     the jobs program (zdx jobs, and the scheduler service)
   git      the Git views as JSON (zdx git)
+  service  the launchd lifecycle of the services (zdx service)
   acp      the Agent Client Protocol agent for editors (zdx acp)
   coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
   version  print the zdx version this binary was built with
@@ -53,6 +56,7 @@ var commands = map[string]func([]string) int{
 	"quota":       quota.Main,
 	"jobs":        jobs.Main,
 	"git":         git.Main,
+	"service":     service.Main,
 	"acp":         acp.Main,
 	"coordinator": coordinator.Main,
 }

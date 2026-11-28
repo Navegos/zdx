@@ -276,7 +276,10 @@ type Setting struct {
 	Source          SettingSource   `json:"source"`
 	InheritedValue  json.RawMessage `json:"inherited_value"`
 	InheritedSource *SettingSource  `json:"inherited_source"`
-	ResolvesTo      json.RawMessage `json:"resolves_to"`
+	// SetHere is whether the scope's own file sets the value: what a reset
+	// there removes. Nil from a service built before it: unknown.
+	SetHere    *bool           `json:"set_here"`
+	ResolvesTo json.RawMessage `json:"resolves_to"`
 	// Kind is how the setting is edited: chat, transcription, speech,
 	// toggle, or modes.
 	Kind string `json:"kind"`
