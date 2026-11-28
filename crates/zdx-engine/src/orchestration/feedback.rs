@@ -233,6 +233,112 @@ async fn compose_turn(saved: &SavedFeedback, root: &Path) -> (String, Vec<InputI
     (compose_user_text(&input), inline)
 }
 
+/// A request that passed every check that runs before anything is saved.
+struct Checked {
+    requested: String,
+    user_id: i64,
+    root: PathBuf,
+    /// Shared with the save task: it can be tens of MiB.
+    submission: Arc<FeedbackSubmission>,
+    route: Route,
+    kind: ThreadKind,
+    effective: String,
+}
+
+/// Parse, the thread, the root, the route, and the sender: every refusal
+/// that comes before the bundle is saved.
+fn check(request: FeedbackSubmit) -> Result<Checked> {
+    let FeedbackSubmit {
+        thread_id: requested,
+        user_id,
+        root,
+        submission,
+    } = request;
+    let submission = parse_submission(&submission)?;
+    // `active` moves to whichever thread was used last, so a write
+    // through it could land in another conversation than the one shown.
+    if requested == "active" {
+        return Err(coded(
+            ErrorCode::Invalid,
+            "Reopen the thread from its chat to send feedback.",
+        ));
+    }
+    validate_thread_id(&requested)?;
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("project root does not exist: {}", root.display()))?;
+    let route = route_for_thread(&requested).ok_or_else(|| not_routable(&requested))?;
+    let config =
+        crate::config::Config::load_layered(&crate::config::paths::config_layer_paths_for(&root))
+            .context("load config")?;
+    let (users, chats) = config.telegram_allowlists();
+    if !sender_allowed(&users, &chats, user_id, route) {
+        return Err(coded(
+            ErrorCode::Forbidden,
+            "You cannot send feedback into this chat",
+        ));
+    }
+    let target = thread_ops::resolve_thread(route.chat, route.topic)?;
+    Ok(Checked {
+        requested,
+        user_id,
+        root,
+        submission: Arc::new(submission),
+        route,
+        kind: target.kind,
+        effective: target.effective_thread_id,
+    })
+}
+
+/// A saved bundle and the turn composed from it, not yet marked queued.
+struct Composed {
+    saved: SavedFeedback,
+    text: String,
+    images: Vec<InputImage>,
+}
+
+/// Saves the bundle (blocking, holding `permit`) and composes its turn;
+/// `None` when this submission was queued before.
+async fn save_and_compose<P: Send + 'static>(
+    checked: &Checked,
+    permit: P,
+) -> Result<Option<Composed>> {
+    // Part of the retry identity: the same id from another user or for
+    // another destination is a conflict, not a duplicate.
+    let binding = format!("user={};dest={}", checked.user_id, checked.requested);
+    let save_thread = checked.effective.clone();
+    let submission = Arc::clone(&checked.submission);
+    let saved = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        artifact_feedback::save_feedback(&save_thread, &binding, &submission)
+    })
+    .await
+    .context("feedback save task")?;
+    let saved = match saved {
+        Ok(SaveOutcome::Saved(saved)) => saved,
+        Ok(SaveOutcome::Duplicate) => return Ok(None),
+        Err(error) => return Err(feedback_error(&checked.effective, &error)),
+    };
+    let (text, images) = compose_turn(&saved, &checked.root).await;
+    Ok(Some(Composed {
+        saved,
+        text,
+        images,
+    }))
+}
+
+fn duplicate(thread_id: String) -> FeedbackReceipt {
+    FeedbackReceipt {
+        status: FeedbackStatus::Duplicate,
+        thread_id,
+        input_id: None,
+        annotations: 0,
+        stale: false,
+        artifact_name: None,
+        route: None,
+    }
+}
+
 impl Engine {
     /// Saves Mini App feedback and queues it as a turn in the conversation
     /// that owns `request.thread_id` (see the module docs for the order).
@@ -242,47 +348,14 @@ impl Engine {
     /// `invalid`, `not_routable`, `forbidden`, `in_flight`, `busy`,
     /// `version_mismatch`, `id_conflict`, `artifact_not_found`,
     /// `unsupported_artifact`, `conflict` (another run holds the thread).
-    #[allow(clippy::too_many_lines)] // the ordered steps in one place
     pub async fn feedback_submit(
         self: &Arc<Self>,
         request: FeedbackSubmit,
     ) -> Result<FeedbackReceipt> {
-        let FeedbackSubmit {
-            thread_id: requested,
-            user_id,
-            root,
-            submission,
-        } = request;
-        let submission = parse_submission(&submission)?;
-        // `active` moves to whichever thread was used last, so a write
-        // through it could land in another conversation than the one shown.
-        if requested == "active" {
-            return Err(coded(
-                ErrorCode::Invalid,
-                "Reopen the thread from its chat to send feedback.",
-            ));
-        }
-        validate_thread_id(&requested)?;
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("project root does not exist: {}", root.display()))?;
-        let route = route_for_thread(&requested).ok_or_else(|| not_routable(&requested))?;
-        let config = crate::config::Config::load_layered(
-            &crate::config::paths::config_layer_paths_for(&root),
-        )
-        .context("load config")?;
-        let (users, chats) = config.telegram_allowlists();
-        if !sender_allowed(&users, &chats, user_id, route) {
-            return Err(coded(
-                ErrorCode::Forbidden,
-                "You cannot send feedback into this chat",
-            ));
-        }
-        let target = thread_ops::resolve_thread(route.chat, route.topic)?;
-        let effective = target.effective_thread_id.clone();
-
+        let checked = check(request)?;
+        let effective = checked.effective.clone();
         let gate = self.feedback_gate();
-        let key = format!("{effective}/{}", submission.submission_id);
+        let key = format!("{effective}/{}", checked.submission.submission_id);
         let fresh = gate
             .in_flight
             .lock()
@@ -300,36 +373,17 @@ impl Engine {
                 "Another feedback upload is in progress. Try again in a moment.",
             ));
         };
-
-        // Part of the retry identity: the same id from another user or for
-        // another destination is a conflict, not a duplicate.
-        let binding = format!("user={user_id};dest={requested}");
-        let save_thread = effective.clone();
-        let saved = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            artifact_feedback::save_feedback(&save_thread, &binding, &submission)
-        })
-        .await
-        .context("feedback save task")?;
-        let saved = match saved {
-            Ok(SaveOutcome::Saved(saved)) => saved,
-            Ok(SaveOutcome::Duplicate) => {
-                return Ok(FeedbackReceipt {
-                    status: FeedbackStatus::Duplicate,
-                    thread_id: effective,
-                    input_id: None,
-                    annotations: 0,
-                    stale: false,
-                    artifact_name: None,
-                    route: None,
-                });
-            }
-            Err(error) => return Err(feedback_error(&effective, &error)),
+        let Some(Composed {
+            saved,
+            text,
+            images,
+        }) = save_and_compose(&checked, permit).await?
+        else {
+            return Ok(duplicate(effective));
         };
-
-        let (text, images) = compose_turn(&saved, &root).await;
+        let route = checked.route;
         artifact_feedback::mark_queued(&saved.dir)?;
-        let queued = match target.kind {
+        let queued = match checked.kind {
             ThreadKind::WorkerMirror => self
                 .workers()
                 .enqueue_from_topic(&effective, &text)
@@ -337,7 +391,7 @@ impl Engine {
             kind => self
                 .submit(Submit {
                     thread_id: Some(effective.clone()),
-                    root,
+                    root: checked.root,
                     profile: None,
                     ordinary: kind == ThreadKind::Ordinary,
                     rerun: false,
@@ -378,6 +432,94 @@ impl Engine {
             artifact_name: Some(saved.artifact_name),
             route: Some(route),
         })
+    }
+}
+
+/// `feedback_submit` for a Go coordinator, which owns the queue and the
+/// gate (its in-flight keys and decode slots): the same checks and the
+/// same saved bundle and turn as [`Engine::feedback_submit`], up to the
+/// queue step. A `prepared` bundle is not marked queued yet: the
+/// coordinator marks it ([`mark_feedback`]) right before it queues the
+/// turn, and unmarks it when that fails, as the service does.
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PreparedFeedback {
+    /// Queued before; nothing to queue. The receipt to answer.
+    Duplicate { receipt: FeedbackReceipt },
+    Prepared {
+        /// The thread the turn runs on (after one alias hop).
+        thread_id: String,
+        submission_id: String,
+        kind: ThreadKind,
+        route: Route,
+        /// The chat root, resolved.
+        root: PathBuf,
+        text: String,
+        images: Vec<InputImage>,
+        annotations: usize,
+        stale: bool,
+        artifact_name: String,
+    },
+}
+
+/// Checks, saves, and composes a coordinator's feedback (see
+/// [`PreparedFeedback`]).
+///
+/// # Errors
+/// The coded errors of [`Engine::feedback_submit`] but `in_flight` and
+/// `busy` (the coordinator's gate) and `conflict` (its queue).
+pub async fn prepare_feedback(request: FeedbackSubmit) -> Result<PreparedFeedback> {
+    let checked = check(request)?;
+    let Some(Composed {
+        saved,
+        text,
+        images,
+    }) = save_and_compose(&checked, ()).await?
+    else {
+        return Ok(PreparedFeedback::Duplicate {
+            receipt: duplicate(checked.effective),
+        });
+    };
+    Ok(PreparedFeedback::Prepared {
+        thread_id: checked.effective,
+        submission_id: checked.submission.submission_id.clone(),
+        kind: checked.kind,
+        route: checked.route,
+        root: checked.root,
+        text,
+        images,
+        annotations: saved.annotation_count,
+        stale: saved.stale,
+        artifact_name: saved.artifact_name,
+    })
+}
+
+/// Writes (`queued`) or removes the queued marker of a saved bundle, by its
+/// thread and `submission_id`.
+///
+/// # Errors
+/// `invalid` for an unusable id or a bundle that is not saved; else the
+/// marker's write error.
+pub fn mark_feedback(thread_id: &str, submission_id: &str, queued: bool) -> Result<()> {
+    validate_thread_id(thread_id)?;
+    if submission_id.is_empty()
+        || submission_id == "."
+        || submission_id == ".."
+        || submission_id.contains(['/', '\\', '\0'])
+    {
+        return Err(coded(ErrorCode::Invalid, "Invalid submission id"));
+    }
+    let dir = artifact_feedback::feedback_dir_for_thread(thread_id).join(submission_id);
+    if !dir.is_dir() {
+        return Err(coded(
+            ErrorCode::Invalid,
+            format!("no saved feedback {submission_id} for thread '{thread_id}'"),
+        ));
+    }
+    if queued {
+        artifact_feedback::mark_queued(&dir)
+    } else {
+        artifact_feedback::unmark_queued(&dir)
     }
 }
 

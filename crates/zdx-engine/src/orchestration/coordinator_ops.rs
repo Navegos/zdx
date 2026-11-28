@@ -89,6 +89,17 @@ enum CoordinatorOp {
     /// when it starts, `recover_mirrors`).
     #[serde(rename = "coordinator_worker_mirrors")]
     WorkerMirrors,
+    /// Checks, saves, and composes Mini App feedback, up to the queue step
+    /// ([`super::feedback::prepare_feedback`]); the coordinator queues it.
+    #[serde(rename = "coordinator_feedback_prepare")]
+    FeedbackPrepare(super::feedback::FeedbackSubmit),
+    /// Writes or removes a saved feedback bundle's queued marker.
+    #[serde(rename = "coordinator_feedback_mark")]
+    FeedbackMark {
+        thread_id: String,
+        submission_id: String,
+        queued: bool,
+    },
 }
 
 /// A worker control of [`CoordinatorOp::WorkerControl`].
@@ -185,8 +196,36 @@ pub async fn answer(line: &str, worker_exec: Option<u32>) -> Option<Value> {
     })
 }
 
+/// The feedback operations of [`run`].
+async fn feedback(op: CoordinatorOp) -> Result<Value> {
+    match op {
+        CoordinatorOp::FeedbackPrepare(request) => {
+            let prepared = super::feedback::prepare_feedback(request).await?;
+            let mut reply = serde_json::to_value(prepared)?;
+            reply["reply"] = json!("feedback_prepared");
+            Ok(reply)
+        }
+        CoordinatorOp::FeedbackMark {
+            thread_id,
+            submission_id,
+            queued,
+        } => {
+            tokio::task::spawn_blocking(move || {
+                super::feedback::mark_feedback(&thread_id, &submission_id, queued)
+            })
+            .await
+            .context("feedback marker task")??;
+            Ok(json!({"reply": "feedback_marked"}))
+        }
+        _ => bail!("not a feedback operation"),
+    }
+}
+
 async fn run(op: CoordinatorOp) -> Result<Value> {
     match op {
+        op @ (CoordinatorOp::FeedbackPrepare(_) | CoordinatorOp::FeedbackMark { .. }) => {
+            feedback(op).await
+        }
         CoordinatorOp::OpenProfileThread {
             thread_id,
             root,

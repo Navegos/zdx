@@ -300,7 +300,8 @@ pub async fn thread_op(
     Ok(())
 }
 
-/// The engine-service requests `thread-op` answers, as their `op`, in the
+/// The requests `thread-op` answers, as their `op` (engine-service ones,
+/// and the coordinator's own that a relayed operation needs), in the
 /// reply to `{"op":"coordinator_runner_ops"}` (no model call, no write). A
 /// Go coordinator checks at start that its runner answers every operation
 /// it relays, so it never reports a capability its runner refuses. Keep it
@@ -333,6 +334,8 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "prepare_photo",
     "transcribe_audio",
     "record_delivery",
+    "coordinator_feedback_prepare",
+    "coordinator_feedback_mark",
 ];
 
 /// A coordinator's `record_delivery`, under the thread's run lease when it

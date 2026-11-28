@@ -317,6 +317,8 @@ fn test_thread_op_lists_the_operations_it_answers() {
         "active_agents",
         "workspaces",
         "usage_report",
+        "coordinator_feedback_prepare",
+        "coordinator_feedback_mark",
     ] {
         assert!(ops.contains(&op), "{op} is not listed: {ops:?}");
     }
@@ -349,6 +351,10 @@ fn test_thread_op_lists_the_operations_it_answers() {
         json!({"op":"active_agents"}),
         json!({"op":"workspaces"}),
         json!({"op":"usage_report","days":0}),
+        json!({"op":"coordinator_feedback_prepare","thread_id":"telegram-7","user_id":7,
+            "root":root,"submission":"{not json"}),
+        json!({"op":"coordinator_feedback_mark","thread_id":"telegram-7","submission_id":"s",
+            "queued":true}),
     ];
     let mut answered: Vec<&str> = vec!["transcribe_audio"];
     for request in &requests {
