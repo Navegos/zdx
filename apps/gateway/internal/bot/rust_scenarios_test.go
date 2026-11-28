@@ -150,8 +150,8 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	r.eng = engine.NewClient(socket)
 	needed := append(realCaps, engine.CapRerun)
 	if r.coordinator != "" {
-		// The coordinator serves no reruns; it must hold the delivery.
-		needed = append(realCaps, engine.CapHoldTokens)
+		// The coordinator must hold the delivery too.
+		needed = append(needed, engine.CapHoldTokens)
 	}
 	if err := r.eng.RequireAll(context.Background(), needed...); err != nil {
 		t.Fatalf("stale binary %s (rebuild it): %v", bin, err)
@@ -441,6 +441,7 @@ func TestRealRustRetryReruns(t *testing.T) {
 	if d := r.events(realThread, "delivery"); len(d) != 2 {
 		t.Fatalf("only the answered turn delivers: %v", d)
 	}
+	r.requireRunner(realThread, 2)
 }
 
 // Cancel stops the running turn in the service; the status says so and the
@@ -505,6 +506,10 @@ func TestRealRustSteerRunsAsNextTurnThroughTheRenderer(t *testing.T) {
 	if d := r.events(realThread, "delivery"); len(d) != 4 {
 		t.Fatalf("two turns, two records each: %d", len(d))
 	}
+	if users := r.messages("user"); len(users) != 2 || !strings.Contains(users[1], "second") {
+		t.Fatalf("the late steer is saved once, as the next turn's message: %q", users)
+	}
+	r.requireRunner(realThread, 2)
 }
 
 // A persistent-profile topic resolves as profile and is submitted without
