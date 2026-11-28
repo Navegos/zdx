@@ -11,8 +11,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -200,6 +202,8 @@ type realGateway struct {
 	// closed (releaseSlow).
 	slow     chan struct{}
 	slowOnce sync.Once
+	// failing makes the mock refuse every model request.
+	failing atomic.Bool
 
 	mu      sync.Mutex
 	prompts []string
@@ -207,6 +211,18 @@ type realGateway struct {
 
 // slowMark in a message keeps its model requests waiting (realGateway.slow).
 const slowMark = "SLOW-SYNTHETIC"
+
+// unserved are the preflight problems the service under test must give:
+// none for the Rust service, coordinatorUnserved for the coordinator.
+func (g *realGateway) unserved() []string {
+	var out []string
+	if g.coordinator {
+		for _, c := range coordinatorUnserved {
+			out = append(out, "engine service lacks capability "+c+"; update and restart it")
+		}
+	}
+	return out
+}
 
 func (g *realGateway) releaseSlow() { g.slowOnce.Do(func() { close(g.slow) }) }
 
@@ -240,6 +256,12 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 		g.prompts = append(g.prompts, string(b))
 		n := len(g.prompts)
 		g.mu.Unlock()
+		if g.failing.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			io.WriteString(w, `{"type":"error","error":{"type":"invalid_request_error","message":"synthetic refusal"}}`)
+			return
+		}
 		if strings.Contains(string(b), slowMark) {
 			select {
 			case <-g.slow:
@@ -258,8 +280,11 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 		cmd = exec.Command(coordinator, "coordinator", "--root", g.root, "serve", "--runner", bin)
 	}
 	cmd.Dir = g.root
+	// Every non-loopback request goes to a closed loopback port (the
+	// proxy guard): only the mock answers a model request.
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + home, "ZDX_HOME=" + home,
-		"ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL=" + provider.URL}
+		"ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL=" + provider.URL,
+		"HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127.0.0.1:9", "ALL_PROXY=http://127.0.0.1:9", "NO_PROXY=127.0.0.1,localhost"}
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -452,8 +477,9 @@ func TestRealGatewayCommandFlows(t *testing.T) {
 	t.Run("preflight is ready against this service", func(t *testing.T) {
 		env := []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + g.home, "ZDX_HOME=" + g.home}
 		r := Preflight(context.Background(), PreflightOptions{Home: g.home, Root: g.root, Zdx: os.Getenv("ZDX_GATEWAY_RUST_ZDX"), Env: env})
-		if !r.Ready || len(r.Problems) != 0 || len(r.Warnings) != 0 {
-			t.Fatalf("preflight %+v", r)
+		want := g.unserved()
+		if r.Ready != (len(want) == 0) || !slices.Equal(r.Problems, want) || len(r.Warnings) != 0 {
+			t.Fatalf("preflight %+v, want problems %q", r, want)
 		}
 	})
 

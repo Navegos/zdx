@@ -18,7 +18,7 @@ import (
 // coordinatorUnserved are the service capabilities the Go coordinator does
 // not serve yet: against it, preflight must name exactly these, so the
 // gateway refuses it until they are served.
-var coordinatorUnserved = []string{engine.CapFeedbackSubmit, engine.CapGenerate, engine.CapArtifactViews, engine.CapMonitorViews}
+var coordinatorUnserved = []string{engine.CapFeedbackSubmit, engine.CapArtifactViews, engine.CapMonitorViews}
 
 func sendTo(chat float64, prefix string) func(flowCall) bool {
 	return func(c flowCall) bool {
@@ -32,7 +32,8 @@ func sendTo(chat float64, prefix string) func(flowCall) bool {
 // that zdx as its runner. The same checks pass on both, so the
 // coordinator's answers are the service's. Preflight is ready against the
 // Rust service and names exactly coordinatorUnserved against the
-// coordinator. No step uses an operation outside those.
+// coordinator. A recap whose helper model fails shows the helper's error.
+// No step uses an operation the coordinator does not serve.
 func TestRealGatewayEngineOps(t *testing.T) {
 	// Every helper model is the mock's: nothing may pick a default
 	// provider.
@@ -47,12 +48,7 @@ func TestRealGatewayEngineOps(t *testing.T) {
 	t.Run("preflight", func(t *testing.T) {
 		env := []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + g.home, "ZDX_HOME=" + g.home}
 		r := Preflight(ctx, PreflightOptions{Home: g.home, Root: g.root, Zdx: os.Getenv("ZDX_GATEWAY_RUST_ZDX"), Env: env})
-		var want []string
-		if g.coordinator {
-			for _, c := range coordinatorUnserved {
-				want = append(want, "engine service lacks capability "+c+"; update and restart it")
-			}
-		}
+		want := g.unserved()
 		if r.Ready != (len(want) == 0) || !slices.Equal(r.Problems, want) || len(r.Warnings) != 0 {
 			t.Fatalf("preflight %+v, want problems %q", r, want)
 		}
@@ -196,6 +192,24 @@ func TestRealGatewayEngineOps(t *testing.T) {
 		if _, err := g.eng.View(ctx, engine.View{Op: engine.ViewThreadRoot, ThreadID: ptrTo("../escape")}); err == nil {
 			t.Fatal("thread_root took an invalid id")
 		}
+	})
+
+	t.Run("a failed recap shows the helper's error and the topic goes on", func(t *testing.T) {
+		const thread = "telegram--100-topic-5"
+		from := g.mark()
+		g.failing.Store(true)
+		g.say(5, "/tldr")
+		failed := g.wait("the failed recap", from, editTo("⚠️ TLDR failed:"))
+		g.failing.Store(false)
+		if !strings.Contains(flowText(failed), "synthetic refusal") {
+			t.Fatalf("the recap error %q", flowText(failed))
+		}
+		from = g.mark()
+		g.say(5, "/tldr")
+		g.wait("the recap", from, editTo("📝 <b>TLDR</b>"))
+		g.say(5, "after the recap")
+		g.wait("the answer", from, sendIn(5, "MOCK-"))
+		g.waitSettled(thread)
 	})
 
 	if g.coordinator {
