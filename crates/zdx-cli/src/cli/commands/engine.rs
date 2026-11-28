@@ -104,7 +104,8 @@ pub async fn chat_turn(
 /// `reset_thread`, `set_chat_model`, `topic_start`, `btw_seed`, `generate`
 /// (helper text through the chat root's helper models), thread view
 /// (`thread_views`: `threads_list`, `thread_view`, `thread_trajectory`,
-/// `thread_workers`; and `thread_root`), `resolve_thread`,
+/// `thread_workers`; `thread_root`; `artifact_views` and `monitor_views`),
+/// `resolve_thread`,
 /// `compose_user_text`, `reply_parts`, a media operation, or
 /// `record_delivery` request line on stdin, answered here as the engine
 /// service answers it (the same functions), never through a running
@@ -118,7 +119,10 @@ pub async fn chat_turn(
 /// the record with its pending items `unknown`. Catalogs and views read as in the service, keeping the thread
 /// index (a derived cache) in sync, so a thread written since is seen; they
 /// write no thread. Views are built for `views_root` from files on disk
-/// with no live workers (a coordinator that runs this manages none). An update makes a thread a persistent
+/// with no live workers, and the service's in-process view state (the usage
+/// cache, the image-read permits, the artifact version hashes) starts empty
+/// on each call: the coordinator holds the usage cache and the image-read
+/// limit. An update makes a thread a persistent
 /// profile only with this build's `worker_exec` (a coordinator that runs profile turns and their workers).
 ///
 /// # Errors
@@ -222,7 +226,15 @@ pub async fn thread_op(
             | ViewRequest::ThreadView { .. }
             | ViewRequest::ThreadTrajectory { .. }
             | ViewRequest::ThreadWorkers { .. }
-            | ViewRequest::ThreadRoot { .. }),
+            | ViewRequest::ThreadRoot { .. }
+            | ViewRequest::ArtifactsList { .. }
+            | ViewRequest::ArtifactResolve { .. }
+            | ViewRequest::ArtifactVersion { .. }
+            | ViewRequest::ArtifactCanonical { .. }
+            | ViewRequest::MonitorSnapshot
+            | ViewRequest::ActiveAgents
+            | ViewRequest::Workspaces
+            | ViewRequest::UsageReport { .. }),
         )) => match EngineViews::local(views_root.to_path_buf())
             .view(request)
             .await
@@ -306,6 +318,14 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "thread_trajectory",
     "thread_workers",
     "thread_root",
+    "artifacts_list",
+    "artifact_resolve",
+    "artifact_version",
+    "artifact_canonical",
+    "monitor_snapshot",
+    "active_agents",
+    "workspaces",
+    "usage_report",
     "resolve_thread",
     "compose_user_text",
     "reply_parts",

@@ -193,6 +193,40 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
         assert_eq!(same(refused.clone())["code"], code, "{refused}");
     }
 
+    // The artifact and monitor views, as the service builds them.
+    let artifacts = same(json!({"op":"artifacts_list","thread_id":source}));
+    assert_eq!(artifacts["reply"], "view", "{artifacts}");
+    for refused in [
+        json!({"op":"artifact_resolve","thread_id":source,"path":"/etc/hosts"}),
+        json!({"op":"artifact_version","thread_id":source,"path":"nope.txt"}),
+        json!({"op":"artifact_canonical","thread_id":source,"path":"../x.png"}),
+        json!({"op":"artifacts_list","thread_id":"../escape"}),
+    ] {
+        assert_eq!(same(refused.clone())["reply"], "error", "{refused}");
+    }
+    let usage = same(json!({"op":"usage_report","days":30}));
+    assert_eq!(usage["body"]["days"], 30, "{usage}");
+    assert_eq!(
+        same(json!({"op":"usage_report","days":0}))["code"],
+        "invalid"
+    );
+    same(json!({"op":"workspaces"}));
+    same(json!({"op":"active_agents"}));
+    let snapshot = |reply: Value| {
+        let mut keys: Vec<String> = reply["body"].as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        (
+            reply["reply"].clone(),
+            keys,
+            reply["body"]["config"].clone(),
+        )
+    };
+    let line = json!({"op":"monitor_snapshot"});
+    assert_eq!(
+        snapshot(thread_op(home, root, &line)),
+        snapshot(service_call(home, &line))
+    );
+
     let undefined = same(json!({"op":"set_chat_model","root":root,"model":"mode:gone"}));
     assert_eq!(undefined["code"], "invalid", "{undefined}");
     assert!(!root.join(".zdx").exists());
@@ -275,6 +309,14 @@ fn test_thread_op_lists_the_operations_it_answers() {
         "prepare_photo",
         "transcribe_audio",
         "record_delivery",
+        "artifacts_list",
+        "artifact_resolve",
+        "artifact_version",
+        "artifact_canonical",
+        "monitor_snapshot",
+        "active_agents",
+        "workspaces",
+        "usage_report",
     ] {
         assert!(ops.contains(&op), "{op} is not listed: {ops:?}");
     }
@@ -299,6 +341,14 @@ fn test_thread_op_lists_the_operations_it_answers() {
         json!({"op":"prepare_image","path":path}),
         json!({"op":"prepare_photo","path":path}),
         json!({"op":"record_delivery","thread_id":"none","record":{"id":"r","surface":"telegram","items":[]}}),
+        json!({"op":"artifacts_list","thread_id":"none"}),
+        json!({"op":"artifact_resolve","thread_id":"none","path":"x.txt"}),
+        json!({"op":"artifact_version","thread_id":"none","path":"x.txt"}),
+        json!({"op":"artifact_canonical","thread_id":"none","path":"x.png"}),
+        json!({"op":"monitor_snapshot"}),
+        json!({"op":"active_agents"}),
+        json!({"op":"workspaces"}),
+        json!({"op":"usage_report","days":0}),
     ];
     let mut answered: Vec<&str> = vec!["transcribe_audio"];
     for request in &requests {
@@ -314,6 +364,10 @@ fn test_thread_op_lists_the_operations_it_answers() {
     let mut listed = ops.clone();
     listed.sort_unstable();
     assert_eq!(listed, answered, "every listed operation is exercised here");
-    let refused = thread_op(home, root, &json!({"op":"feedback_submit"}));
+    let refused = thread_op(
+        home,
+        root,
+        &json!({"op":"thread_context","thread_id":"none"}),
+    );
     assert_eq!(refused["code"], "invalid", "{refused}");
 }
