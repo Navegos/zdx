@@ -101,12 +101,16 @@ pub async fn chat_turn(
 }
 
 /// `zdx engine thread-op` (internal): one `catalog`, `update_thread`,
-/// thread view (`thread_views`: `threads_list`, `thread_view`,
-/// `thread_trajectory`, `thread_workers`), `resolve_thread`,
-/// `compose_user_text`, `reply_parts`, or `record_delivery` request line on
-/// stdin, answered here as the engine service answers it (the same
-/// functions), never through a running service; prints the reply line, an
-/// `error` reply included. A `record_delivery` writes the record to the
+/// `reset_thread`, `set_chat_model`, `topic_start`, `btw_seed`, thread view
+/// (`thread_views`: `threads_list`, `thread_view`, `thread_trajectory`,
+/// `thread_workers`; and `thread_root`), `resolve_thread`,
+/// `compose_user_text`, `reply_parts`, a media operation, or
+/// `record_delivery` request line on stdin, answered here as the engine
+/// service answers it (the same functions), never through a running
+/// service; prints the reply line, an `error` reply included. A
+/// `reset_thread` takes the thread's run lease itself (`conflict` while any
+/// run holds it); the coordinator refuses it first while it has work for
+/// the thread, as the service does. A `record_delivery` writes the record to the
 /// thread file; the coordinator checks the hold's turn and holder first, and
 /// passes the thread's run lease (`run_lease_fd`, checked to be that
 /// thread's) while it holds the thread for the delivery. `interrupted` writes
@@ -129,7 +133,7 @@ pub async fn thread_op(
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
     use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _, ViewRequest};
-    use zdx_engine::orchestration::{catalog, thread_ops};
+    use zdx_engine::orchestration::{catalog, helpers, thread_ops};
 
     anyhow::ensure!(
         protocol == CHILD_PROTOCOL,
@@ -163,11 +167,41 @@ pub async fn thread_op(
             Ok(updated) => Reply::ThreadUpdated(updated),
             Err(err) => coded_reply(&err),
         },
+        Ok(Request::ResetThread { thread_id }) => {
+            match tokio::task::spawn_blocking(move || thread_ops::reset_thread(&thread_id)).await {
+                Ok(Ok(())) => Reply::Ok,
+                Ok(Err(err)) => coded_reply(&err),
+                Err(err) => coded_reply(&anyhow::anyhow!("reset thread: {err}")),
+            }
+        }
+        Ok(Request::SetChatModel { root, model }) => {
+            match tokio::task::spawn_blocking(move || catalog::set_chat_model(&root, &model)).await
+            {
+                Ok(Ok(selection)) => Reply::ChatModel { selection },
+                Ok(Err(err)) => coded_reply(&err),
+                Err(err) => coded_reply(&anyhow::anyhow!("set chat model: {err}")),
+            }
+        }
+        Ok(Request::TopicStart(request)) => {
+            match tokio::task::spawn_blocking(move || helpers::topic_start(&request)).await {
+                Ok(Ok(reply)) => Reply::TopicStart(reply),
+                Ok(Err(err)) => coded_reply(&err),
+                Err(err) => coded_reply(&anyhow::anyhow!("topic start: {err}")),
+            }
+        }
+        Ok(Request::BtwSeed {
+            thread_id,
+            question,
+        }) => match helpers::btw_seed(&thread_id, &question) {
+            Ok(text) => Reply::Text { text },
+            Err(err) => coded_reply(&err),
+        },
         Ok(Request::View(
             request @ (ViewRequest::ThreadsList { .. }
             | ViewRequest::ThreadView { .. }
             | ViewRequest::ThreadTrajectory { .. }
-            | ViewRequest::ThreadWorkers { .. }),
+            | ViewRequest::ThreadWorkers { .. }
+            | ViewRequest::ThreadRoot { .. }),
         )) => match EngineViews::local(views_root.to_path_buf())
             .view(request)
             .await
@@ -221,7 +255,8 @@ pub async fn thread_op(
         },
         Ok(_) => error(
             ErrorCode::Invalid,
-            "thread-op answers catalog, update_thread, the thread views, resolve_thread, \
+            "thread-op answers catalog, update_thread, reset_thread, set_chat_model, \
+             topic_start, btw_seed, the thread views, thread_root, resolve_thread, \
              compose_user_text, reply_parts, prepare_image, prepare_photo, transcribe_audio, \
              and record_delivery only"
                 .to_string(),

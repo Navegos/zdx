@@ -39,6 +39,8 @@ mod responses_usage;
 mod service;
 mod stream_stall;
 mod subagent_continuation;
+#[cfg(unix)]
+mod thread_op_commands;
 mod thread_op_media;
 mod thread_schema;
 mod threads_export;
