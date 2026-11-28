@@ -10,6 +10,7 @@
 //	zdx-go coordinator inputs
 //	zdx-go coordinator discard INPUT
 //	zdx-go coordinator [--root ROOT] serve [--runner PATH]
+//	zdx-go coordinator check [--runner PATH]
 //
 // `serve` answers the home's engine socket ($ZDX_HOME/run/engine.sock) for
 // ordinary chat and editor turns (status, submit, subscribe, cancel,
@@ -29,6 +30,13 @@
 // --rerun answers it again), 4 ambiguous (kept; reconcile it, or discard
 // it), 2 invalid or refused request (nothing kept or changed), 1 other
 // error. `inputs` prints one JSON line per kept input.
+//
+// `check` runs the checks `serve` runs before it takes the socket (the
+// runner pinned through symlinks, its child protocol and worker exec
+// contract, every relayed operation) against an empty temporary home, and
+// prints the pinned runner: exit 0 when `serve` would accept it, 1 when not.
+// It reads and changes nothing of $ZDX_HOME; installing a generation runs it
+// first (`zdx-go service generations stage`).
 package cli
 
 import (
@@ -110,6 +118,17 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 			*runner, _ = lookup(RunnerEnv)
 		}
 		return serve(ctx, zdxHome, *root, *runner, stderr)
+	case "check":
+		fs := flag.NewFlagSet("check", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		runner := fs.String("runner", "", "absolute path of the zdx runner to check (default $"+RunnerEnv+")")
+		if err := fs.Parse(rest[1:]); err != nil {
+			return 2
+		}
+		if *runner == "" {
+			*runner, _ = lookup(RunnerEnv)
+		}
+		return check(ctx, *runner, stdout, stderr)
 	case "discard":
 		if len(rest) != 2 {
 			fmt.Fprintln(stderr, "usage: zdx-go coordinator discard INPUT")
@@ -123,6 +142,31 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 	}
 	fmt.Fprintf(stderr, "zdx-go coordinator: unknown command %q\n", rest[0])
 	return 2
+}
+
+// check runs Server.Prepare on an empty temporary home and views root.
+func check(ctx context.Context, runner string, stdout, stderr io.Writer) int {
+	if runner == "" || !filepath.IsAbs(runner) {
+		fmt.Fprintf(stderr, "zdx-go coordinator: check needs an absolute runner: pass --runner or set $%s\n", RunnerEnv)
+		return 2
+	}
+	tmp, err := os.MkdirTemp("", "zdx-coordinator-check-")
+	if err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
+	defer os.RemoveAll(tmp)
+	s := &coordinator.Server{Home: filepath.Join(tmp, "home"), Runner: runner, Root: tmp}
+	if err := os.Mkdir(s.Home, 0o700); err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
+	if err := s.Prepare(ctx); err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "runner %s serves this coordinator (child protocol %d, worker exec %d)\n", s.Runner, coordinator.Protocol, coordinator.WorkerExec)
+	return 0
 }
 
 func turn(ctx context.Context, args []string, root, zdxHome string, stdout, stderr io.Writer, lookup func(string) (string, bool)) int {

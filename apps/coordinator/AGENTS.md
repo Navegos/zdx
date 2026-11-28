@@ -1,6 +1,6 @@
 # apps/coordinator
 
-Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary turns through a pinned Rust runner, one at a time or served on the engine socket (`serve`), (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"), including Telegram-routed text turns and their delivery holds for the bot. Nothing in `zdx` execs it, and it changes no running service. Orchestrator (persistent-profile) turns run with the six thread controls and real local workers. Worker events, the bot's worker operations, and legacy mirror topics are served. Images on ordinary and routed turns and the media operations (`prepare_image`, `transcribe_audio`, `prepare_photo`, relayed to the runner) are served, as are `set_chat_model`, `topic_start`, `btw_seed`, `thread_root`, `generate`, the artifact and monitor views (relayed; `longOps` bounds; `views.go` keeps the service's image-read limit and usage cache), `reset_thread` and a profile `update_thread` (checked here, written by the runner). `feedback_submit` is served (`feedback.go`). Not in scope: batched worker updates, images on profile turns, `thread_context`.
+Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`; the engine service runs it only after `zdx service install engine --engine coordinator`, through `zdx engine launch`): ordinary turns through a pinned Rust runner, one at a time or served on the engine socket (`serve`), (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"), including Telegram-routed text turns and their delivery holds for the bot. Nothing else in `zdx` execs it. Orchestrator (persistent-profile) turns run with the six thread controls and real local workers. Worker events, the bot's worker operations, and legacy mirror topics are served. Images on ordinary and routed turns and the media operations (`prepare_image`, `transcribe_audio`, `prepare_photo`, relayed to the runner) are served, as are `set_chat_model`, `topic_start`, `btw_seed`, `thread_root`, `generate`, the artifact and monitor views (relayed; `longOps` bounds; `views.go` keeps the service's image-read limit and usage cache), `reset_thread` and a profile `update_thread` (checked here, written by the runner). `feedback_submit` is served (`feedback.go`). Not in scope: batched worker updates, images on profile turns, `thread_context`.
 
 ## Files
 
@@ -15,7 +15,7 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary t
 - `startup.go`: `serve`'s reconciliation at start of the `pending` inputs left by coordinators that no longer run (`owner`), per thread under its lease, bounded (`StartupLimit`, `StartupLeaseWait`).
 - `inputs.go`: the durable input store, `$ZDX_HOME/state/coordinator/inputs/<id>.json` (`0600`, it holds the user's text).
 - `proc_unix.go` / `proc_other.go`: the run-lease `flock`, the runner's process group, signals.
-- `cli/`: `zdx-go coordinator [--root ROOT] turn|reconcile|inputs|discard|serve` (exit codes in the package doc).
+- `cli/`: `zdx-go coordinator [--root ROOT] turn|reconcile|inputs|discard|serve|check` (exit codes in the package doc; `check` is `Server.Prepare` on an empty temp home, run by `zdx service generations stage|use|check` and the engine's switch).
 
 ## Rules
 
