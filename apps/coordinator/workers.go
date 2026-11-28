@@ -941,10 +941,13 @@ func (s *Server) settleWorkerSteers(w *worker, res execResult, cancelled bool) [
 	return out
 }
 
-// queueWorkerUpdate queues a finished prompt's `[worker update]` (Rust's
-// text, from its completed event) on the orchestrator thread that queued
-// it, as its own turn: routed to the owner's route and held for the
-// renderer, never steered into a running turn (update_delivery = "queue").
+// queueWorkerUpdate delivers a finished prompt's `[worker update]` (Rust's
+// text, from its completed event) to the orchestrator thread that queued
+// it, as the engine service's queue_worker_update does: with
+// update_delivery = "steer", into that thread's running turn when it still
+// takes steers (source worker_update); otherwise queued, routed to the
+// owner's route and held for the renderer, and batched with the results
+// waiting beside it.
 func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawMessage) {
 	defer func() {
 		s.mu.Lock()
@@ -993,6 +996,11 @@ func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawM
 	}
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in, kind: "worker_update"}
+	if s.updateDelivery == "steer" && s.admitSteer(th, q) {
+		s.mu.Unlock()
+		log.Printf("zdx-go coordinator: thread %s: worker %s's update %d steered into the running turn", owner, w.id, q.id)
+		return
+	}
 	th.queue = append(th.queue, q)
 	start := th.running == nil && th.held == nil
 	s.mu.Unlock()

@@ -25,9 +25,15 @@ type steer struct {
 	injected bool
 }
 
-// steerLine is q's line in the running turn's steer file.
+// steerLine is q's line in the running turn's steer file: a user's
+// message (source user), or a worker's result (source worker_update, Rust
+// SOURCE_WORKER_UPDATE).
 func steerLine(seq uint64, q *queued) []byte {
-	data, _ := json.Marshal(SteerLine{Seq: seq, Text: q.turn.Text, ID: strconv.FormatUint(q.id, 10), Source: "user"})
+	source := "user"
+	if q.kind == "worker_update" {
+		source = "worker_update"
+	}
+	data, _ := json.Marshal(SteerLine{Seq: seq, Text: q.turn.Text, ID: strconv.FormatUint(q.id, 10), Source: source})
 	return append(data, '\n')
 }
 
@@ -92,9 +98,10 @@ func (r *running) steerFile(path string) {
 // Rust service settles them: a steer the runner reported is part of the
 // turn, and its input goes once the turn is saved (a turn whose runner
 // stopped first keeps it ambiguous: it may be saved, and is never sent
-// again on its own). An unreported steer is dropped when the turn was
-// cancelled, else it runs as the next turn, in arrival order. Returns the
-// dropped input ids.
+// again on its own). An unreported steer is dropped when the cancel
+// cleared the queue, and a user's one when the turn was cancelled; else it
+// runs as the next turn, in arrival order (a worker result then joins the
+// worker results waiting there). Returns the dropped input ids.
 func (s *Server) settleSteers(th *threadState, r *running, out Outcome, reported bool) []uint64 {
 	saved := out.Result == Saved || (reported && out.Result == Recorded)
 	var dropped []uint64
@@ -104,7 +111,7 @@ func (s *Server) settleSteers(th *threadState, r *running, out Outcome, reported
 			_ = remove(s.Home, st.q.input.ID)
 		case st.injected:
 			keep(st.q.turn, st.q.input, StateAmbiguous, "it was added to a turn whose runner stopped before the turn was saved")
-		case r.cancelled:
+		case r.dropSteers || (r.cancelled && st.q.kind != "worker_update"):
 			dropped = append(dropped, st.q.id)
 			_ = remove(s.Home, st.q.input.ID)
 		default:
