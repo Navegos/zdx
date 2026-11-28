@@ -302,6 +302,7 @@ fn test_thread_op_lists_the_operations_it_answers() {
         "thread_view",
         "thread_trajectory",
         "thread_workers",
+        "thread_context",
         "resolve_thread",
         "compose_user_text",
         "reply_parts",
@@ -319,6 +320,7 @@ fn test_thread_op_lists_the_operations_it_answers() {
         "usage_report",
         "coordinator_feedback_prepare",
         "coordinator_feedback_mark",
+        "coordinator_service_config",
     ] {
         assert!(ops.contains(&op), "{op} is not listed: {ops:?}");
     }
@@ -337,6 +339,7 @@ fn test_thread_op_lists_the_operations_it_answers() {
         json!({"op":"thread_view","thread_id":"none"}),
         json!({"op":"thread_trajectory","thread_id":"none"}),
         json!({"op":"thread_workers","thread_id":"none"}),
+        json!({"op":"thread_context","thread_id":"none"}),
         json!({"op":"resolve_thread","chat_id":-1,"topic_id":2}),
         json!({"op":"compose_user_text","text":"hi"}),
         json!({"op":"reply_parts","final_text":"hi"}),
@@ -355,6 +358,7 @@ fn test_thread_op_lists_the_operations_it_answers() {
             "root":root,"submission":"{not json"}),
         json!({"op":"coordinator_feedback_mark","thread_id":"telegram-7","submission_id":"s",
             "queued":true}),
+        json!({"op":"coordinator_service_config","root":root}),
     ];
     let mut answered: Vec<&str> = vec!["transcribe_audio"];
     for request in &requests {
@@ -370,10 +374,6 @@ fn test_thread_op_lists_the_operations_it_answers() {
     let mut listed = ops.clone();
     listed.sort_unstable();
     assert_eq!(listed, answered, "every listed operation is exercised here");
-    let refused = thread_op(
-        home,
-        root,
-        &json!({"op":"thread_context","thread_id":"none"}),
-    );
+    let refused = thread_op(home, root, &json!({"op":"no_such_view","thread_id":"none"}));
     assert_eq!(refused["code"], "invalid", "{refused}");
 }
