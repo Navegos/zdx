@@ -25,7 +25,28 @@ const (
 	// that cannot run the Go coordinator's workers (from before the worker
 	// exec contract), for the coordinator's runner pairing checks.
 	OldRunnersEnv = "ZDX_GATEWAY_RUST_OLD_RUNNERS"
+	// ZdxGoEnv names the absolute zdx-go built with the zdx of
+	// RustBinaryEnv, for tests whose zdx execs zdx-go (`zdx service`).
+	// Unset, CoordinatorEnv is used.
+	ZdxGoEnv = "ZDX_GATEWAY_RUST_ZDX_GO"
 )
+
+// ZdxGo is the zdx-go paired with RustBinary (ZdxGoEnv, else
+// CoordinatorEnv); it skips (strict: fails) when neither is set.
+func ZdxGo(t testing.TB) string {
+	t.Helper()
+	bin := os.Getenv(ZdxGoEnv)
+	if bin == "" {
+		bin = os.Getenv(CoordinatorEnv)
+	}
+	if bin == "" {
+		RustFeatureMissing(t, ZdxGoEnv+" (or "+CoordinatorEnv+") not set")
+	}
+	if bin[0] != '/' {
+		t.Fatalf("%s=%q: want an absolute path", ZdxGoEnv, bin)
+	}
+	return bin
+}
 
 // OldRunners are the builds of OldRunnersEnv; it skips (strict: fails)
 // when none is set.

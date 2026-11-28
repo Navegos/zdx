@@ -158,11 +158,11 @@ func TestQueuedRestartsPollAnnounceAndExit(t *testing.T) {
 
 // The real CLI in a temp home: no request means status none; queueing is
 // refused while no live supervised bot holds run/bot.pid. Neither reaches
-// launchctl.
+// launchctl. `zdx service` execs the paired zdx-go (ZDX_GO).
 func TestLifecycleWithRealZdx(t *testing.T) {
 	bin := sandbox.RustBinary(t)
 	home := t.TempDir()
-	env := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "ZDX_HOME=" + home}
+	env := []string{"PATH=/usr/bin:/bin", "HOME=" + home, "ZDX_HOME=" + home, "ZDX_GO=" + sandbox.ZdxGo(t)}
 	l := &Lifecycle{Home: home, Run: ExecRunner(bin, env), Exit: func() {}}
 	q := &QueuedRestarts{Lifecycle: l, Log: quiet}
 	if q.tick(context.Background()) {
