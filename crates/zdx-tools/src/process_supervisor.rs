@@ -87,6 +87,7 @@ pub struct SupervisedCommand {
     cwd: PathBuf,
     env_overrides: Vec<(OsString, OsString)>,
     stdin_null: bool,
+    stdin_pipe: bool,
     passed_fd: Option<RawFd>,
 }
 
@@ -98,6 +99,7 @@ impl SupervisedCommand {
             cwd: PathBuf::from("."),
             env_overrides: Vec::new(),
             stdin_null: false,
+            stdin_pipe: false,
             passed_fd: None,
         }
     }
@@ -128,6 +130,13 @@ impl SupervisedCommand {
         self
     }
 
+    /// Gives the target a pipe as stdin; its write end is
+    /// [`SupervisedChild::stdin`]. Takes precedence over [`Self::stdin_null`].
+    pub fn stdin_pipe(&mut self) -> &mut Self {
+        self.stdin_pipe = true;
+        self
+    }
+
     /// Hands the target a duplicate of `fd` as its descriptor 3, without
     /// close-on-exec. The supervisor keeps no copy, so the open file is
     /// shared by the caller and the target only. `fd` must stay open until
@@ -153,6 +162,8 @@ impl SupervisedCommand {
 
 /// Invocation-owned target plus the lease held only by its owner.
 pub struct SupervisedChild {
+    /// The write end of the target's stdin, with [`SupervisedCommand::stdin_pipe`].
+    pub stdin: Option<std::io::PipeWriter>,
     pub stdout: Option<tokio::process::ChildStdout>,
     pub stderr: Option<tokio::process::ChildStderr>,
     /// OS identity of the target, for registering it outside this handle.
@@ -425,7 +436,12 @@ async fn spawn(
     let (exec_error_owner, exec_error_target) = StdUnixStream::pair()?;
     let (gate_supervisor, gate_target) = StdUnixStream::pair()?;
 
-    let stdin_file = if command.stdin_null {
+    let mut stdin_owner = None;
+    let stdin_file = if command.stdin_pipe {
+        let (read, write) = std::io::pipe()?;
+        stdin_owner = Some(write);
+        File::from(OwnedFd::from(read))
+    } else if command.stdin_null {
         File::open("/dev/null")?
     } else {
         duplicate_stdin_or_null()?
@@ -506,6 +522,7 @@ async fn spawn(
     ))?;
 
     Ok(SupervisedChild {
+        stdin: stdin_owner,
         stdout: Some(stdout),
         stderr: Some(stderr),
         identity,
@@ -1224,6 +1241,30 @@ mod tests {
             "the supervisor or the target kept a copy of the passed descriptor"
         );
         child.cancel();
+        let _ = child.wait().await;
+    }
+
+    /// The target reads what the owner writes, then end of file once the
+    /// owner drops the write end: the supervisor keeps no copy of it.
+    #[tokio::test]
+    async fn a_stdin_pipe_carries_lines_and_its_end() {
+        use std::io::Write as _;
+
+        use tokio::io::AsyncReadExt as _;
+        let mut command = SupervisedCommand::new("/bin/sh");
+        command.args(["-c", "read line; echo \"got $line\"; cat; echo eof"]);
+        command.stdin_pipe();
+        let mut child = command.spawn(Duration::from_secs(1)).await.unwrap();
+        let mut stdin = child.stdin.take().expect("a stdin pipe");
+        stdin.write_all(b"go\n").unwrap();
+        drop(stdin);
+        let mut out = String::new();
+        let mut stdout = child.stdout.take().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), stdout.read_to_string(&mut out))
+            .await
+            .expect("the target saw the end of its stdin")
+            .unwrap();
+        assert_eq!(out, "got go\neof\n");
         let _ = child.wait().await;
     }
 

@@ -1546,10 +1546,11 @@ async fn test_child_death_after_the_saved_turn_keeps_its_result() {
     service.process.kill().await.ok();
 }
 
-/// The child fails before it records the message (here: a build that
-/// refuses its arguments). The service saves the message and the failure,
-/// as a turn in the service saves a turn that could not start, so a rerun
-/// (the TUI's and the bot's retry) answers this message, not the one before.
+/// The child fails after the go but before it records the message (here: a
+/// build that answers the check and then crashes). The service saves the
+/// message and the failure, as a turn in the service saves a turn that could
+/// not start, so a rerun (the TUI's and the bot's retry) answers this
+/// message, not the one before.
 #[tokio::test]
 async fn test_child_failure_before_the_message_is_saved_saves_it_for_the_rerun() {
     if !can_bind_localhost() {
@@ -1579,7 +1580,8 @@ async fn test_child_failure_before_the_message_is_saved_saves_it_for_the_rerun()
 
     install_program(
         &program,
-        "#!/bin/sh\necho \"error: unexpected argument '--from-the-future'\" >&2\nexit 2\n",
+        "#!/bin/sh\nprintf '%s\\n' '{\"hello\":{\"protocol\":1}}'\nIFS= read -r go\n\
+         echo \"synthetic crash after the go\" >&2\nexit 3\n",
     );
     let mut conn = service
         .open(&service.submit(Some(&thread), "NEWER-MESSAGE", "turn"))
@@ -1708,4 +1710,189 @@ async fn test_child_telegram_turn_matches_the_in_process_turn() {
     assert_eq!(events.last().unwrap()["final_text"], "TOPIC-ANSWER");
     assert_eq!(child.log().matches(CHILD_LOG).count(), 1, "{}", child.log());
     child.process.kill().await.ok();
+}
+
+/// The service's log lines that say a child refused a turn.
+const REFUSED_LOG: &str = "refused the turn before it ran anything";
+
+/// A child that cannot run the turn exactly never gets the go, so it ran
+/// nothing, and the service runs the turn itself: a build from before the
+/// check (it rejects `--protocol`), a child that answers another protocol,
+/// and one that refuses. Each turn completes once, with one saved message
+/// and no failure, and a rerun answers the right message.
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // three refusals, a rerun, and the real build again
+async fn test_an_incompatible_child_never_runs_and_the_turn_runs_in_the_service() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            let mut bodies = seen.lock().unwrap();
+            bodies.push(String::from_utf8_lossy(&req.body).to_string());
+            sse_response(&text_sse(&format!("ANSWER-{}", bodies.len())))
+        })
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+    let started = bin.path().join("started");
+    let children = [
+        "#!/bin/sh\necho \"error: unexpected argument '--protocol' found\" >&2\nexit 2\n"
+            .to_string(),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' '{{\"hello\":{{\"protocol\":99}}}}'\nIFS= read -r go\n\
+             [ -n \"$go\" ] && touch '{}'\nexit 0\n",
+            started.display()
+        ),
+        "#!/bin/sh\nprintf '%s\\n' '{\"refused\":{\"reason\":\"synthetic refusal\"}}'\n"
+            .to_string(),
+    ];
+
+    let mut thread: Option<String> = None;
+    for (n, script) in children.iter().enumerate() {
+        install_program(&program, script);
+        let text = format!("MESSAGE-{n}");
+        let (reply, events) = service.chat_turn(thread.as_deref(), &text).await;
+        let id = reply["thread_id"].as_str().unwrap().to_string();
+        let last = events.last().unwrap();
+        assert_eq!(last["status"]["status"], "completed", "{events:?}");
+        assert_eq!(last["final_text"], format!("ANSWER-{}", n + 1));
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["type"] == "turn_finished")
+                .count(),
+            1
+        );
+        let saved = service.thread_events(&id);
+        assert_eq!(user_texts(&saved).last().unwrap(), &text, "{saved:?}");
+        assert_eq!(notices(&saved, "turn_failed"), 0, "{saved:?}");
+        thread = Some(id);
+    }
+    let thread = thread.unwrap();
+    assert!(
+        !started.exists(),
+        "a child that answered another protocol got the go"
+    );
+    let log = service.log();
+    for reason in [
+        "it exited before it answered the check",
+        "it speaks child protocol 99, this service 1",
+        "synthetic refusal",
+    ] {
+        assert!(
+            log.lines()
+                .any(|line| line.contains(REFUSED_LOG) && line.contains(reason)),
+            "{reason}: {log}"
+        );
+    }
+    assert_eq!(
+        service.log().matches(CHILD_LOG).count(),
+        0,
+        "{}",
+        service.log()
+    );
+
+    let mut rerun = service.submit(Some(&thread), "", "turn");
+    rerun["rerun"] = json!(true);
+    let mut conn = service.open(&rerun).await;
+    conn.submitted().await;
+    let again = conn.agent_events().await;
+    assert_eq!(again.last().unwrap()["final_text"], "ANSWER-4", "{again:?}");
+    let request: Value = serde_json::from_str(&bodies.lock().unwrap()[3]).unwrap();
+    let last_user = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rfind(|message| message["role"] == "user")
+        .unwrap();
+    assert!(last_user.to_string().contains("MESSAGE-2"), "{last_user}");
+    let saved = service.thread_events(&thread);
+    assert_eq!(user_texts(&saved), ["MESSAGE-0", "MESSAGE-1", "MESSAGE-2"]);
+    assert_eq!(
+        fs::read_dir(service.home.path().join("run").join("chat-turns")).map_or(0, Iterator::count),
+        0
+    );
+
+    // The real build again: the next turn runs in a child.
+    install_program(&program, "#!/bin/sh\nexec \"{real}\" \"$@\"\n");
+    let (_, events) = service.chat_turn(Some(&thread), "MESSAGE-3").await;
+    assert_eq!(events.last().unwrap()["final_text"], "ANSWER-5");
+    assert_eq!(
+        service.log().matches(CHILD_LOG).count(),
+        1,
+        "{}",
+        service.log()
+    );
+    service.process.kill().await.ok();
+}
+
+/// A child that sends turn lines without answering the check may have run
+/// part of the turn: the service stops it and fails the turn once (the
+/// message and the failure saved), and never runs the turn again itself.
+#[tokio::test]
+async fn test_a_child_that_skips_the_check_is_stopped_and_never_rerun() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |_: &Request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            sse_response(&text_sse("NEVER"))
+        })
+        .mount(&mock)
+        .await;
+    let bin = TempDir::new().unwrap();
+    let program = bin.path().join("zdx");
+    fs::copy(env!("CARGO_BIN_EXE_zdx"), &program).unwrap();
+    let mut service = Service::start_program("child", "", &mock, program.clone()).await;
+    install_program(
+        &program,
+        "#!/bin/sh\nprintf '%s\\n' '{\"event\":{\"type\":\"assistant_delta\",\"text\":\"x\"}}'\nsleep 30\n",
+    );
+    let mut conn = service
+        .open(&service.submit(None, "UNCHECKED", "turn"))
+        .await;
+    let thread = conn.submitted().await["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let events = conn.agent_events().await;
+    assert_eq!(
+        events.len(),
+        1,
+        "no event of the unchecked child: {events:?}"
+    );
+    assert_eq!(events[0]["status"]["status"], "failed", "{events:?}");
+    let saved = service.thread_events(&thread);
+    assert_eq!(user_texts(&saved), ["UNCHECKED"], "{saved:?}");
+    assert_eq!(notices(&saved, "turn_failed"), 1, "{saved:?}");
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "the turn ran again in the service"
+    );
+    wait_until(|| !child_turn_running(&thread)).await;
+
+    install_program(&program, "#!/bin/sh\nexec \"{real}\" \"$@\"\n");
+    let (_, events) = service.chat_turn(Some(&thread), "NEXT").await;
+    assert_eq!(
+        events.last().unwrap()["final_text"],
+        "NEVER",
+        "the lease is free"
+    );
+    service.process.kill().await.ok();
 }

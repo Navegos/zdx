@@ -390,7 +390,9 @@ impl Engine {
                 if chat_turns == crate::config::ChatTurnRunner::Child
                     && super::child_turn::eligible(&request)
                 {
-                    super::child_turn::run_in_child(request).await;
+                    if let Some(request) = super::child_turn::run_in_child(request).await {
+                        run_ordinary_turn(request).await;
+                    }
                 } else if request.ordinary {
                     run_ordinary_turn(request).await;
                 } else {

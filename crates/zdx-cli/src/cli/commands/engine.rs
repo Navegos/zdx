@@ -71,6 +71,7 @@ pub async fn chat_turn(
     input: PathBuf,
     steer_file: PathBuf,
     run_lease_fd: i32,
+    protocol: Option<u32>,
 ) -> Result<()> {
     #[cfg(unix)]
     {
@@ -80,6 +81,7 @@ pub async fn chat_turn(
                 input,
                 steer_file,
                 run_lease_fd,
+                protocol,
             },
         )
         .await;
@@ -93,7 +95,7 @@ pub async fn chat_turn(
     }
     #[cfg(not(unix))]
     {
-        let _ = (thread_id, input, steer_file, run_lease_fd);
+        let _ = (thread_id, input, steer_file, run_lease_fd, protocol);
         bail!("child chat turns need Unix")
     }
 }

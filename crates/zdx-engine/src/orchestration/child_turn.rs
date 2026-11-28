@@ -23,6 +23,13 @@
 //!   service.
 //! - **Cancel.** `SIGINT` to the child, which ends the turn as interrupted
 //!   and saves it; after [`CANCEL_GRACE`] the supervisor stops it.
+//! - **Compatibility.** The service passes `--protocol` [`CHILD_PROTOCOL`]
+//!   and a pipe as stdin. The child reads its input, then answers
+//!   [`ChildLine::Hello`] with the same number, or [`ChildLine::Refused`],
+//!   and runs nothing until the service writes [`GO_LINE`]. A child that
+//!   refuses, exits, or answers another number never got the go, so it ran
+//!   nothing and the service runs the turn itself. Builds from before the
+//!   check reject `--protocol` as an unknown argument, so they never start.
 //!
 //! Only ordinary-thread turns of the chat TUI, editors (ACP), and the bot's
 //! Telegram topics run here ([`eligible`]); persistent-profile turns stay in
@@ -53,11 +60,26 @@ const CANCEL_GRACE: Duration = Duration::from_secs(15);
 const STEER_POLL: Duration = Duration::from_millis(50);
 /// After a stop request, how long the supervisor waits before it kills.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+/// How long the service waits for the child's answer to the check.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The service/child protocol this build speaks. Bump it with any change to
+/// the input file, to the meaning or order of the lines, or to the go: a
+/// service and a child with different numbers never run a turn together.
+pub const CHILD_PROTOCOL: u32 = 1;
+
+/// The line the service writes on the child's stdin to start the turn.
+pub const GO_LINE: &[u8] = b"\"go\"\n";
 
 /// One line of a child turn's stdout.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChildLine {
+    /// The child reads its input and can run it with this protocol; it
+    /// waits for [`GO_LINE`].
+    Hello { protocol: u32 },
+    /// The child will not run the turn, and ran nothing.
+    Refused { reason: String },
     /// An agent event of the turn, in order. `TurnFinished` comes last, and
     /// only once the turn is on disk.
     Event(Box<AgentEvent>),
@@ -69,9 +91,35 @@ pub enum ChildLine {
 /// service's value as is, so config layers resolve the same; `client` picks
 /// the instruction layer and the surface, as in the service; so does
 /// `route`, which only a Telegram turn of the bot has. A rerun has no text
-/// or images (the service refuses them).
-#[derive(Debug, Serialize, Deserialize)]
+/// or images (the service refuses them). A field this build does not know
+/// refuses the turn: it could change what the turn means.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ChildInput {
+    text: String,
+    route: Option<Route>,
+    images: Vec<InputImage>,
+    rerun: bool,
+    config_root: PathBuf,
+    client: OrdinaryClient,
+}
+
+/// [`ChildInput`] as the service writes it.
+#[derive(Serialize)]
+struct ChildInputRef<'a> {
+    text: &'a str,
+    route: Option<&'a Route>,
+    images: &'a [InputImage],
+    rerun: bool,
+    config_root: &'a std::path::Path,
+    client: OrdinaryClient,
+}
+
+/// The input a pilot service from before the check writes (no
+/// `--protocol`). The first pilot sent chat TUI turns only, with no
+/// `client`; later ones added the client, then route, images, and rerun.
+#[derive(Deserialize)]
+struct LegacyChildInput {
     text: String,
     #[serde(default)]
     route: Option<Route>,
@@ -80,7 +128,25 @@ struct ChildInput {
     #[serde(default)]
     rerun: bool,
     config_root: PathBuf,
+    #[serde(default = "legacy_client")]
     client: OrdinaryClient,
+}
+
+fn legacy_client() -> OrdinaryClient {
+    OrdinaryClient::Chat
+}
+
+impl From<LegacyChildInput> for ChildInput {
+    fn from(input: LegacyChildInput) -> Self {
+        Self {
+            text: input.text,
+            route: input.route,
+            images: input.images,
+            rerun: input.rerun,
+            config_root: input.config_root,
+            client: input.client,
+        }
+    }
 }
 
 /// Whether `request` runs in a child: a turn on an ordinary thread of the
@@ -98,45 +164,108 @@ pub fn eligible(request: &TurnRequest) -> bool {
 
 /// The service side: runs `request` as a child turn and resolves once the
 /// turn is saved (or the child is gone). The child keeps running afterwards
-/// while it waits for its background commands.
-pub async fn run_in_child(request: TurnRequest) {
+/// while it waits for its background commands. Returns the request when the
+/// child refused it before it ran anything: the caller runs it in process.
+pub async fn run_in_child(request: TurnRequest) -> Option<TurnRequest> {
     #[cfg(unix)]
     {
         let events = request.events.clone();
-        if let Err(err) = run_in_child_unix(request).await {
-            tracing::error!(err = %format!("{err:#}"), "Chat turn in a child process failed");
-            let _ = events.send(Arc::new(failed(format!("{err:#}"))));
+        match run_in_child_unix(request).await {
+            Ok(back) => back,
+            Err(err) => {
+                tracing::error!(err = %format!("{err:#}"), "Chat turn in a child process failed");
+                let _ = events.send(Arc::new(failed(format!("{err:#}"))));
+                None
+            }
         }
     }
     #[cfg(not(unix))]
     {
-        let _ = request
-            .events
-            .send(Arc::new(failed("child chat turns need Unix".to_string())));
+        Some(request)
     }
 }
 
+/// How the compatibility check of a child ended.
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    /// It got the go and runs the turn.
+    Accepted,
+    /// It never got the go, so it ran nothing.
+    Refused(String),
+    /// It sent turn lines without the check: it may have run part of the
+    /// turn, so the turn must not run again.
+    Ungated,
+}
+
+/// Waits for the child's answer, then writes the go when it speaks this
+/// protocol. Lines it does not know are skipped.
 #[cfg(unix)]
-#[allow(clippy::too_many_lines)] // one turn's spawn, relay, cancel, and cleanup
-async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
+async fn open_gate(
+    lines: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    stdin: Option<std::io::PipeWriter>,
+    cancel: &CancellationToken,
+    thread_id: &str,
+) -> Gate {
+    use std::io::Write as _;
+    let answer = async {
+        loop {
+            let Ok(Some(line)) = lines.next_line().await else {
+                return Gate::Refused("it exited before it answered the check".to_string());
+            };
+            match serde_json::from_str::<ChildLine>(&line) {
+                Ok(ChildLine::Hello { protocol }) if protocol == CHILD_PROTOCOL => {
+                    return Gate::Accepted;
+                }
+                Ok(ChildLine::Hello { protocol }) => {
+                    return Gate::Refused(format!(
+                        "it speaks child protocol {protocol}, this service {CHILD_PROTOCOL}"
+                    ));
+                }
+                Ok(ChildLine::Refused { reason }) => return Gate::Refused(reason),
+                Ok(ChildLine::Event(_) | ChildLine::Persisted) => return Gate::Ungated,
+                Err(err) => {
+                    tracing::warn!(thread = %thread_id, %err, "Skipped an unknown chat turn line");
+                }
+            }
+        }
+    };
+    let gate = tokio::select! {
+        gate = answer => gate,
+        () = cancel.cancelled() => Gate::Refused("the turn was cancelled before it started".to_string()),
+        () = tokio::time::sleep(HELLO_TIMEOUT) => Gate::Refused("it did not answer the check in time".to_string()),
+    };
+    if gate != Gate::Accepted {
+        return gate;
+    }
+    // A write to a pipe whose reader is gone fails, so a child that did not
+    // get the go cannot be taken for one that did.
+    match stdin.map(|mut stdin| stdin.write_all(GO_LINE)) {
+        Some(Ok(())) => Gate::Accepted,
+        Some(Err(err)) => Gate::Refused(format!("it went away before the go: {err}")),
+        None => Gate::Refused("no stdin to start it".to_string()),
+    }
+}
+
+/// The last lines of a child's stderr, for an error message.
+fn stderr_tail(stderr: &str) -> String {
+    stderr
+        .lines()
+        .rev()
+        .take(5)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(unix)]
+#[allow(clippy::too_many_lines)] // one turn's spawn, check, relay, cancel, and cleanup
+async fn run_in_child_unix(mut request: TurnRequest) -> Result<Option<TurnRequest>> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
     use zdx_tools::process_supervisor::SupervisedCommand;
 
-    let TurnRequest {
-        thread_id,
-        client,
-        rerun,
-        config_root,
-        route,
-        text,
-        images,
-        events,
-        cancel,
-        steer,
-        run_lease,
-        ..
-    } = request;
-    let lease = super::runtime::lease_for_turn(&thread_id, run_lease)?;
+    let lease = super::runtime::lease_for_turn(&request.thread_id, request.run_lease.take())?;
 
     let dir = turn_files_dir();
     std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
@@ -145,17 +274,20 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         input: dir.join(format!("{name}.input.json")),
         steer: dir.join(format!("{name}.steer.jsonl")),
     };
-    let input = ChildInput {
-        text,
-        route,
-        images,
-        rerun,
-        config_root: config_root.clone(),
-        client,
+    let input = ChildInputRef {
+        text: &request.text,
+        route: request.route.as_ref(),
+        images: &request.images,
+        rerun: request.rerun,
+        config_root: &request.config_root,
+        client: request.client,
     };
     write_private(&files.input, &serde_json::to_vec(&input)?)
         .with_context(|| format!("write {}", files.input.display()))?;
 
+    let thread_id = request.thread_id.clone();
+    let config_root = request.config_root.clone();
+    let protocol = CHILD_PROTOCOL.to_string();
     let saved_lines = line_count(&thread_file(&thread_id));
     let program = std::env::current_exe().context("locate the zdx binary")?;
     let mut command = SupervisedCommand::new(&program);
@@ -173,16 +305,17 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
             files.steer.as_os_str(),
             "--run-lease-fd".as_ref(),
             "3".as_ref(),
+            "--protocol".as_ref(),
+            protocol.as_ref(),
         ])
         .current_dir(&config_root)
-        .stdin_null()
+        .stdin_pipe()
         .pass_fd3(lease.as_raw_fd());
     let mut child = command
         .spawn(SHUTDOWN_GRACE)
         .await
         .context("start the chat turn process")?;
     let pid = child.identity.pid;
-    tracing::info!(thread = %thread_id, pid, "Chat turn runs in a child process");
     let stdout = child.stdout.take().context("chat turn stdout")?;
     let mut stderr = child.stderr.take().context("chat turn stderr")?;
     let stderr_task = tokio::spawn(async move {
@@ -190,15 +323,52 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         let _ = stderr.read_to_string(&mut text).await;
         text
     });
+    let mut lines = BufReader::new(stdout).lines();
+
+    let gate = open_gate(&mut lines, child.stdin.take(), &request.cancel, &thread_id).await;
+    if let Gate::Refused(reason) = &gate {
+        child.cancel();
+        let _ = child.wait().await;
+        let stderr = stderr_task.await.unwrap_or_default();
+        files.remove();
+        tracing::warn!(
+            thread = %thread_id,
+            pid,
+            reason = %reason,
+            stderr = %stderr_tail(&stderr),
+            "The chat turn process refused the turn before it ran anything; the turn runs in the service"
+        );
+        request.run_lease = Some(lease);
+        return Ok(Some(request));
+    }
+    let TurnRequest {
+        client,
+        rerun,
+        route,
+        text,
+        images,
+        events,
+        cancel,
+        steer,
+        ..
+    } = request;
+    let ungated = gate == Gate::Ungated;
+    if ungated {
+        tracing::error!(thread = %thread_id, pid, "The chat turn process ran without the compatibility check; stopping it");
+    } else {
+        tracing::info!(thread = %thread_id, pid, "Chat turn runs in a child process");
+    }
 
     let bridge = SteerBridge::new(steer.clone(), files.steer.clone());
-    let mut lines = BufReader::new(stdout).lines();
     let mut injected: HashSet<String> = HashSet::new();
     let mut persisted = false;
     let mut finished = false;
     let mut interrupted_at: Option<tokio::time::Instant> = None;
     let mut steer_tick = tokio::time::interval(STEER_POLL);
     loop {
+        if ungated {
+            break;
+        }
         let grace = async {
             match interrupted_at {
                 Some(at) => tokio::time::sleep_until(at + CANCEL_GRACE).await,
@@ -222,6 +392,9 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
                     Ok(ChildLine::Persisted) => {
                         persisted = true;
                         break;
+                    }
+                    Ok(ChildLine::Hello { .. } | ChildLine::Refused { .. }) => {
+                        tracing::warn!(thread = %thread_id, "Skipped a check line after the go");
                     }
                     Err(err) => {
                         tracing::warn!(thread = %thread_id, %err, "Skipped an unknown chat turn line");
@@ -253,7 +426,7 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
             let _ = stderr_task.await;
             files.remove();
         });
-        return Ok(());
+        return Ok(None);
     }
     child.cancel();
     let _ = child.wait().await;
@@ -263,18 +436,16 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         // Its `TurnFinished` is the saved outcome; only the line after it
         // is missing.
         tracing::warn!(thread = %thread_id, "The chat turn process exited after its turn was saved");
-        return Ok(());
+        return Ok(None);
     }
-    let tail: String = stderr
-        .lines()
-        .rev()
-        .take(5)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect::<Vec<_>>()
-        .join("\n");
-    let err = anyhow::anyhow!("the chat turn process exited before the turn was saved: {tail}");
+    let err = if ungated {
+        anyhow::anyhow!("the chat turn process ran without the compatibility check")
+    } else {
+        anyhow::anyhow!(
+            "the chat turn process exited before the turn was saved: {}",
+            stderr_tail(&stderr)
+        )
+    };
     // The child is gone and the lease is still this turn's, so nothing else
     // wrote the thread since `saved_lines`.
     let written = events_after(&thread_file(&thread_id), saved_lines);
@@ -285,13 +456,12 @@ async fn run_in_child_unix(request: TurnRequest) -> Result<()> {
         matches!(event, ThreadEvent::Notice { kind, .. } if *kind == zdx_types::NoticeKind::TurnFailed)
     });
     if !failure_saved {
-        let unsaved =
-            (!input.rerun && !input_saved).then_some((input.text, input.images.as_slice()));
+        let unsaved = (!rerun && !input_saved).then_some((text, images.as_slice()));
         super::runtime::save_unfinished_turn(
             &thread_id,
             &config_root,
             client,
-            input.route.is_some(),
+            route.is_some(),
             unsaved,
             lease,
             &err,
@@ -458,6 +628,9 @@ pub struct ChildTurnArgs {
     pub input: PathBuf,
     pub steer_file: PathBuf,
     pub run_lease_fd: i32,
+    /// The protocol the service speaks; `None` from a pilot service from
+    /// before the compatibility check.
+    pub protocol: Option<u32>,
 }
 
 /// The child side: runs the chat turn with the inherited lease and writes
@@ -474,10 +647,33 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
         &args.thread_id,
         args.run_lease_fd,
     )?);
-    let input: ChildInput = serde_json::from_slice(
-        &std::fs::read(&args.input).with_context(|| format!("read {}", args.input.display()))?,
-    )
-    .context("parse the chat turn input")?;
+    let bytes =
+        std::fs::read(&args.input).with_context(|| format!("read {}", args.input.display()));
+    let input = match args.protocol {
+        None => ChildInput::from(
+            serde_json::from_slice::<LegacyChildInput>(&bytes?)
+                .context("parse the chat turn input")?,
+        ),
+        Some(protocol) => {
+            let checked = bytes.and_then(|bytes| check_input(protocol, &bytes));
+            let input = match checked {
+                Ok(input) => input,
+                Err(err) => {
+                    write_line(&ChildLine::Refused {
+                        reason: format!("{err:#}"),
+                    })?;
+                    return Ok(());
+                }
+            };
+            write_line(&ChildLine::Hello {
+                protocol: CHILD_PROTOCOL,
+            })?;
+            if !wait_for_go().await {
+                return Ok(());
+            }
+            input
+        }
+    };
 
     let cancel = CancellationToken::new();
     let on_interrupt = cancel.clone();
@@ -513,6 +709,29 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
     }
     write_line(&ChildLine::Persisted)?;
     Ok(())
+}
+
+/// The input of a service that speaks `protocol`, when this build can run
+/// it exactly.
+fn check_input(protocol: u32, bytes: &[u8]) -> Result<ChildInput> {
+    anyhow::ensure!(
+        protocol == CHILD_PROTOCOL,
+        "this build speaks child protocol {CHILD_PROTOCOL}, the service {protocol}"
+    );
+    serde_json::from_slice(bytes).context("parse the chat turn input")
+}
+
+/// Whether the service wrote the go on stdin; `false` once stdin ends
+/// without it.
+#[cfg(unix)]
+async fn wait_for_go() -> bool {
+    tokio::task::spawn_blocking(|| {
+        use std::io::BufRead as _;
+        let mut line = String::new();
+        std::io::stdin().lock().read_line(&mut line).is_ok() && line.as_bytes() == GO_LINE
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn write_line(line: &ChildLine) -> std::io::Result<()> {
@@ -634,6 +853,86 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(write_private(&path, b"{}").is_err());
+    }
+
+    /// Protocol 1 on the wire, byte for byte: the input the service writes,
+    /// the check lines, and the go. Another client (a coordinator in another
+    /// language) relies on them; a change here needs a new
+    /// [`CHILD_PROTOCOL`].
+    #[test]
+    fn protocol_one_wire_shape() {
+        assert_eq!(CHILD_PROTOCOL, 1);
+        let route = Route {
+            chat: -100,
+            topic: Some(5),
+        };
+        let image = InputImage {
+            mime_type: "image/png".to_string(),
+            data: "AAAA".to_string(),
+        };
+        let input = ChildInputRef {
+            text: "hi",
+            route: Some(&route),
+            images: std::slice::from_ref(&image),
+            rerun: false,
+            config_root: std::path::Path::new("/r"),
+            client: OrdinaryClient::Service,
+        };
+        let json = serde_json::to_string(&input).unwrap();
+        assert_eq!(
+            json,
+            r#"{"text":"hi","route":{"chat":-100,"topic":5},"images":[{"mime_type":"image/png","data":"AAAA"}],"rerun":false,"config_root":"/r","client":"service"}"#
+        );
+        let read = check_input(1, json.as_bytes()).unwrap();
+        assert_eq!(read.text, "hi");
+        assert_eq!(read.route, Some(route));
+        assert_eq!(read.images.len(), 1);
+        assert_eq!(read.client, OrdinaryClient::Service);
+        assert_eq!(
+            serde_json::to_string(&ChildLine::Hello { protocol: 1 }).unwrap(),
+            r#"{"hello":{"protocol":1}}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ChildLine::Refused {
+                reason: "x".to_string()
+            })
+            .unwrap(),
+            r#"{"refused":{"reason":"x"}}"#
+        );
+        assert_eq!(GO_LINE, b"\"go\"\n");
+    }
+
+    /// A child refuses what it cannot run exactly: another protocol, a field
+    /// it does not know, or a missing one.
+    #[test]
+    fn a_child_refuses_an_input_it_cannot_run_exactly() {
+        let good = r#"{"text":"hi","route":null,"images":[],"rerun":false,"config_root":"/r","client":"chat"}"#;
+        assert!(check_input(1, good.as_bytes()).is_ok());
+        let other = check_input(2, good.as_bytes()).unwrap_err().to_string();
+        assert!(other.contains("protocol 1, the service 2"), "{other}");
+        let unknown = good.replace(r#""client":"chat""#, r#""client":"chat","selections":[]"#);
+        assert!(check_input(1, unknown.as_bytes()).is_err());
+        let missing = good.replace(r#""images":[],"#, "");
+        assert!(check_input(1, missing.as_bytes()).is_err());
+    }
+
+    /// The inputs of pilot services from before the check: the first one had
+    /// no `client` (it sent chat TUI turns only), the next no route, images,
+    /// or rerun.
+    #[test]
+    fn legacy_inputs_read_as_their_service_meant_them() {
+        let first: ChildInput =
+            serde_json::from_str::<LegacyChildInput>(r#"{"text":"hi","config_root":"/r"}"#)
+                .unwrap()
+                .into();
+        assert_eq!(first.client, OrdinaryClient::Chat);
+        assert!(first.route.is_none() && first.images.is_empty() && !first.rerun);
+        let editor: ChildInput = serde_json::from_str::<LegacyChildInput>(
+            r#"{"text":"hi","config_root":"/r","client":"acp"}"#,
+        )
+        .unwrap()
+        .into();
+        assert_eq!(editor.client, OrdinaryClient::Acp);
     }
 
     #[test]
