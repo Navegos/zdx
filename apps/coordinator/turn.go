@@ -97,6 +97,9 @@ type Turn struct {
 	Root     string
 	ThreadID string
 	Text     string
+	// Images are the message's inline images (Rust InputImage objects,
+	// `{mime_type, data}`), as the client sent them; none for a rerun.
+	Images []json.RawMessage
 	// Client picks the runner's instruction layer: service (the
 	// non-interactive layer), chat, or acp.
 	Client string
@@ -169,7 +172,7 @@ func (t *Turn) validate() error {
 		return fmt.Errorf("root %q must be absolute", t.Root)
 	case !filepath.IsAbs(t.Runner):
 		return fmt.Errorf("runner %q must be an absolute path", t.Runner)
-	case t.Rerun && t.Text != "":
+	case t.Rerun && (t.Text != "" || len(t.Images) > 0):
 		return errors.New("a rerun sends no message")
 	case t.Route != nil && t.Client != "service":
 		return errors.New("a routed turn is a service turn, not a chat or editor one")
@@ -222,7 +225,7 @@ func Accept(t Turn) (Turn, Input, error) {
 		return t, Input{}, err
 	}
 	stamp := now()
-	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Profile: t.Profile, Text: t.Text,
+	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Profile: t.Profile, Text: t.Text, Images: t.Images,
 		State: StatePending, Runner: t.Runner, Owner: os.Getpid(), CreatedAt: stamp, UpdatedAt: stamp}
 	if err := save(t.Home, in); err != nil {
 		return t, Input{}, fmt.Errorf("keep the input: %w", err)
@@ -259,9 +262,9 @@ func Retry(ctx context.Context, t Turn, id string, rerun bool) (Outcome, error) 
 		return Outcome{}, fmt.Errorf("input %s is %s: reconcile it first (%s)", id, in.State, in.Reason)
 	}
 	t.ThreadID, t.Root, t.Client, t.Route, t.Profile = in.ThreadID, in.Root, in.Client, in.Route, in.Profile
-	t.Text = in.Text
+	t.Text, t.Images = in.Text, in.Images
 	if t.Rerun {
-		t.Text = ""
+		t.Text, t.Images = "", nil
 	}
 	if t.Runner == "" {
 		t.Runner = in.Runner
@@ -286,12 +289,12 @@ func keep(t Turn, in Input, state, reason string) Outcome {
 // childInput is the runner's input file (protocol 2; the runner refuses a
 // field it does not know, or a missing one).
 type childInput struct {
-	Text       string     `json:"text"`
-	Route      *Route     `json:"route"`
-	Images     []struct{} `json:"images"`
-	Rerun      bool       `json:"rerun"`
-	ConfigRoot string     `json:"config_root"`
-	Client     string     `json:"client"`
+	Text       string            `json:"text"`
+	Route      *Route            `json:"route"`
+	Images     []json.RawMessage `json:"images"`
+	Rerun      bool              `json:"rerun"`
+	ConfigRoot string            `json:"config_root"`
+	Client     string            `json:"client"`
 	// Profile is the workers of a persistent-profile turn (null for an
 	// ordinary one).
 	Profile        *[]json.RawMessage `json:"profile"`
@@ -461,7 +464,11 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	if t.Profile {
 		workerExec = WorkerExec
 	}
-	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client, Profile: profile, ThreadControls: controls, WorkerExec: workerExec})
+	images := t.Images
+	if images == nil || t.Rerun {
+		images = []json.RawMessage{}
+	}
+	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: images, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client, Profile: profile, ThreadControls: controls, WorkerExec: workerExec})
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}

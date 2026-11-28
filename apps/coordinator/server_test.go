@@ -272,7 +272,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "thread_context", "monitor_views"} {
+	for _, capability := range []string{"generate", "thread_context", "monitor_views", "feedback_submit", "reset_thread"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -284,12 +284,11 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		`{"op":"generate","kind":"title","text":"x"}`:               `does not serve "generate"`,
 		`{"op":"release","thread_id":"thread-1","turn_id":1}`:       "`holder` token",
 		`{"op":"monitor_snapshot"}`:                                 `does not serve "monitor_snapshot"`,
-		`{"op":"prepare_photo","path":"/x.png"}`:                    `does not serve "prepare_photo"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
 		`{"op":"subscribe","renderer":true,"thread_id":"thread-1"}`: "applies only to observers",
 		`not json`:                               "not a JSON object",
 		submit(`,"route":{"chat":-1,"topic":2}`): "without a route",
-		submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`): "images",
+		strings.Replace(submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`), `"ordinary":true,"chat":true`, `"ordinary":false`, 1): "persistent-profile",
 		submit(`,"rerun":true`):                                                        "send no text",
 		submit(`,"model":"anthropic:x"`):                                               "model",
 		submit(`,"follow":"settled"`):                                                  "follow settled",
@@ -583,5 +582,69 @@ func TestServerStopKeepsAQueuedRerunRecorded(t *testing.T) {
 	}
 	if in, err := LoadInput(f.home, "new1"); err != nil || in.State != StateNotStarted {
 		t.Fatalf("the queued message: %+v %v", in, err)
+	}
+}
+
+// A message with inline images: the runner's input carries them as the
+// client sent them, and the kept input holds them, so a message that never
+// ran is sent again whole (a retry of a not_started input). A steer with
+// images waits in the queue, as the engine service queues one.
+func TestServerSendsAMessagesImagesToTheRunner(t *testing.T) {
+	f := newFixture(t)
+	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runner := f.runner(`cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input-$$.json"
+` + echoRunner)
+	_, c := served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
+	ctx := context.Background()
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	image := chat.Image{MimeType: "image/png", Data: "AAAA"}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "one", Images: []chat.Image{image}}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 200 && !strings.Contains(f.read("log"), "start one"); i++ {
+		time.Sleep(20 * time.Millisecond)
+	}
+	steer, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "two", Images: []chat.Image{image}, Steer: true})
+	if err != nil || steer.InTurn {
+		t.Fatalf("a steer with images is queued: %+v %v", steer, err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 2)
+	inputs, _ := filepath.Glob(filepath.Join(f.dir, "input-*.json"))
+	if len(inputs) != 2 {
+		t.Fatalf("two runner inputs: %v", inputs)
+	}
+	for _, path := range inputs {
+		data, _ := os.ReadFile(path)
+		if !strings.Contains(string(data), `"images":[{"mime_type":"image/png","data":"AAAA"}]`) {
+			t.Fatalf("the runner gets the images: %s", data)
+		}
+	}
+
+	// A kept not_started input with an image runs again with it.
+	g := newFixture(t)
+	stamp := now()
+	in := Input{ID: "img1", ThreadID: "thread-1", Root: g.root, Client: "chat", Text: "hello",
+		Images: []json.RawMessage{json.RawMessage(`{"mime_type":"image/png","data":"BBBB"}`)}, State: StateNotStarted,
+		Runner: "/absent", CreatedAt: stamp, UpdatedAt: stamp}
+	if err := save(g.home, in); err != nil {
+		t.Fatal(err)
+	}
+	retry := g.runner(`cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input.json"
+` + helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
+`)
+	out, err := Retry(ctx, g.turn(retry), "img1", false)
+	if err != nil || out.Result != Saved {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if got := g.read("input.json"); !strings.Contains(got, `"images":[{"mime_type":"image/png","data":"BBBB"}]`) || !strings.Contains(got, `"text":"hello"`) {
+		t.Fatalf("the retry sends the message whole: %s", got)
 	}
 }

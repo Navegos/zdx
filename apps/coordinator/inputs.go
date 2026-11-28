@@ -45,9 +45,12 @@ type Input struct {
 	// Profile: a persistent-profile (orchestrator) thread's input.
 	Profile bool   `json:"profile,omitempty"`
 	Text    string `json:"text"`
-	State   string `json:"state"`
-	Reason  string `json:"reason,omitempty"`
-	Runner  string `json:"runner"`
+	// Images are the message's inline images, kept so a message that never
+	// ran is sent again whole.
+	Images []json.RawMessage `json:"images,omitempty"`
+	State  string            `json:"state"`
+	Reason string            `json:"reason,omitempty"`
+	Runner string            `json:"runner"`
 	// SinceLines is the thread file's line count when the attempt that may
 	// record the message started (taken under the run lease, before the
 	// runner starts): the message, once saved, is the first user message

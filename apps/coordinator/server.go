@@ -38,10 +38,20 @@ var Capabilities = []string{
 	"catalog", "update_thread", "reopen_thread", "thread_views",
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 	"touched_workers", "worker_mirror_route",
+	"prepare_image", "transcribe_audio", "prepare_photo",
 }
 
-// runnerOps are the read-only operations the runner answers as they are.
-var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true}
+// runnerOps are the operations the runner answers as they are: catalogs
+// and thread metadata, and the media operations (an incoming image made
+// ready for a turn, an incoming audio file transcribed with the chat
+// root's config, a reply photo made ready for sendPhoto), with the engine
+// service's own functions.
+var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true,
+	"prepare_image": true, "transcribe_audio": true, "prepare_photo": true}
+
+// TranscribeTimeout bounds a transcribe_audio (a provider call that can
+// take minutes, as the bot's client allows).
+const TranscribeTimeout = 5 * time.Minute
 
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
@@ -53,8 +63,9 @@ const ThreadOpTimeout = 30 * time.Second
 // turn; a submit past it is refused with `busy`.
 const MaxQueued = 8
 
-// requestLimit bounds one request line.
-const requestLimit = 1 << 20
+// requestLimit bounds one request line, as the engine service's
+// MAX_REQUEST_BYTES does (a submit carries its inline images).
+const requestLimit = 64 << 20
 
 // Server is a long-running coordinator: it serves the engine socket of a
 // ZDX home for ordinary chat and editor turns, and runs each turn through
@@ -397,7 +408,15 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.workerOp(conn, head.Op, line)
 	default:
 		if threadViews[head.Op] || runnerOps[head.Op] {
-			s.threadOp(ctx, conn, line)
+			opCtx := ctx
+			if head.Op == "transcribe_audio" {
+				// Beyond ThreadOpTimeout: runThreadOpWith keeps the shorter
+				// of the two deadlines, so this one is set here.
+				var cancel context.CancelFunc
+				opCtx, cancel = context.WithTimeout(context.WithValue(ctx, longOp{}, true), TranscribeTimeout)
+				defer cancel()
+			}
+			s.threadOp(opCtx, conn, line)
 			return
 		}
 		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, and the thread views)", head.Op))
@@ -572,8 +591,8 @@ func (r submitRequest) refusal() string {
 		return "a submit is chat or acp, not both"
 	case r.Rerun && (r.Text != "" || len(r.Images) > 0):
 		return "`rerun` runs the persisted history; send no text or images"
-	case len(r.Images) > 0:
-		return "images are not served here"
+	case len(r.Images) > 0 && !r.Ordinary:
+		return "images are not served for a persistent-profile turn here"
 	case len(r.Selection) > 0 && string(r.Selection) != "null" && string(r.Selection) != "[]":
 		return "code selections are not served here"
 	case r.Model != nil:
@@ -605,7 +624,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	case req.Route != nil || !req.Ordinary:
 		client = "service"
 	}
-	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Client: client, Route: req.Route,
+	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Images: req.Images, Client: client, Route: req.Route,
 		Profile: !req.Ordinary, Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
 	if t.Profile {
 		// The thread is opened (created as an orchestrator thread when it
@@ -662,7 +681,8 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	// A steer joins the running turn at its next safe point; a closing or
 	// absent turn means the normal queue. Admitted, the connection closes
 	// after the reply: the running turn has its own follower.
-	if req.Delivery == "steer" && !req.Rerun && s.admitSteer(th, q) {
+	// A steer with images is queued, as the engine service queues one.
+	if req.Delivery == "steer" && !req.Rerun && len(req.Images) == 0 && s.admitSteer(th, q) {
 		s.mu.Unlock()
 		log.Printf("zdx-go coordinator: thread %s: steer %d accepted for the running turn", t.ThreadID, q.id)
 		reply["queued_ahead"], reply["in_turn"] = 0, true
@@ -1054,9 +1074,16 @@ func (s *Server) runWorkerOp(ctx context.Context, line []byte) ([]byte, error) {
 	return reply, nil
 }
 
+// longOp marks a context whose own deadline bounds a thread-op instead of
+// ThreadOpTimeout (a transcription).
+type longOp struct{}
+
 func (s *Server) runThreadOpWith(ctx context.Context, line []byte, lease *os.File, interrupted bool, extra []string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, ThreadOpTimeout)
-	defer cancel()
+	if ctx.Value(longOp{}) == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, ThreadOpTimeout)
+		defer cancel()
+	}
 	if err := runnable(s.Runner); err != nil {
 		return nil, err
 	}

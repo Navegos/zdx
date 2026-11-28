@@ -60,9 +60,9 @@ func (s *Server) retryTarget(t Turn) (Turn, Input, error) {
 	if in.Client != t.Client || (in.Route == nil) != (t.Route == nil) {
 		return t, Input{}, codedError{"invalid", fmt.Sprintf("the failed message of thread %s came from another client (%s); retry it there", t.ThreadID, in.Client)}
 	}
-	t.Root, t.Route, t.Client, t.Text, t.Rerun = in.Root, in.Route, in.Client, in.Text, false
+	t.Root, t.Route, t.Client, t.Text, t.Images, t.Rerun = in.Root, in.Route, in.Client, in.Text, in.Images, false
 	if in.State == StateRecorded {
-		t.Rerun, t.Text = true, ""
+		t.Rerun, t.Text, t.Images = true, "", nil
 	}
 	if err := t.validate(); err != nil {
 		return t, Input{}, err

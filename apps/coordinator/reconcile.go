@@ -68,7 +68,7 @@ func reconcileLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Rec
 	if err := runnable(t.Runner); err != nil {
 		return Reconciled{}, err
 	}
-	files, err := writeTurnFiles(t.Home, childInput{Text: in.Text, Route: in.Route, Images: []struct{}{}, ConfigRoot: in.Root, Client: in.Client})
+	files, err := writeTurnFiles(t.Home, childInput{Text: in.Text, Route: in.Route, Images: []json.RawMessage{}, ConfigRoot: in.Root, Client: in.Client})
 	if err != nil {
 		return Reconciled{}, err
 	}
