@@ -268,7 +268,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "thread_context", "monitor_views", "touched_workers"} {
+	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "thread_context", "monitor_views"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -420,9 +420,16 @@ if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain end
 	if strings.Count(f.read("log"), "saved") != 2 || strings.Contains(f.read("log"), "drain ended") {
 		t.Fatalf("log %q", f.read("log"))
 	}
-	s.mu.Lock()
-	draining := len(s.draining)
-	s.mu.Unlock()
+	// The second runner exits right after its turn; the first one drains.
+	draining := 0
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		s.mu.Lock()
+		draining = len(s.draining)
+		s.mu.Unlock()
+		if draining == 1 || time.Now().After(deadline) {
+			break
+		}
+	}
 	if draining != 1 {
 		t.Fatalf("%d runners draining", draining)
 	}

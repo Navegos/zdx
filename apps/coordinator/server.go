@@ -29,11 +29,15 @@ import (
 // `resolve_thread`, `compose_user_text`, `reply_parts`, and the write of a
 // `record_delivery` are answered by the runner (`zdx engine thread-op`),
 // with the engine service's own functions; holds and their tokens
-// (`hold_tokens`) are this server's (holds.go).
+// (`hold_tokens`) are this server's (holds.go). `touched_workers` is
+// turn_ended's list of the workers a turn created or messaged;
+// `worker_mirror_route` the mirror topic in a worker's snapshot
+// (workers.go).
 var Capabilities = []string{
 	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread", "rerun",
 	"catalog", "update_thread", "reopen_thread", "thread_views",
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
+	"touched_workers", "worker_mirror_route",
 }
 
 // runnerOps are the read-only operations the runner answers as they are.
@@ -220,10 +224,11 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.subs = map[*subscriber]struct{}{}
 		s.draining = map[chan struct{}]func(){}
 		s.changed = make(chan struct{})
-		s.workers = workerState{byID: map[string]*worker{}, updating: map[string]int{}}
+		s.workers = workerState{byID: map[string]*worker{}, mirrors: map[string]*workerMirror{}, updating: map[string]int{}}
 	}
 	s.ctx = ctx
 	s.mu.Unlock()
+	s.recoverMirrors(ctx)
 	s.reconcileAtStart(ctx)
 	go func() {
 		<-ctx.Done()
@@ -343,12 +348,61 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.releaseOp(conn, line)
 	case "record_delivery":
 		s.recordDelivery(ctx, conn, line)
+	case "workers", "worker", "cancel_worker", "enqueue_from_topic":
+		s.workerOp(conn, head.Op, line)
 	default:
 		if threadViews[head.Op] || runnerOps[head.Op] {
 			s.threadOp(ctx, conn, line)
 			return
 		}
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, and the thread views)", head.Op))
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, and the thread views)", head.Op))
+	}
+}
+
+// workerOp answers the bot's worker operations as the engine service does:
+// `workers` (all, or one owner's: most recently touched first), `worker`
+// (one, or null when not managed), and `cancel_worker` and
+// `enqueue_from_topic` (workers.go workerControl).
+func (s *Server) workerOp(conn net.Conn, op string, line []byte) {
+	var req struct {
+		Owner    *string `json:"owner_thread_id"`
+		ThreadID *string `json:"thread_id"`
+		Worker   *string `json:"worker_thread_id"`
+		Prompt   *string `json:"prompt"`
+	}
+	err := json.Unmarshal(line, &req)
+	// The fields the engine service requires (its request types).
+	switch {
+	case err != nil:
+	case (op == "worker" || op == "cancel_worker") && req.ThreadID == nil:
+		err = errors.New("missing field `thread_id`")
+	case op == "enqueue_from_topic" && req.Worker == nil:
+		err = errors.New("missing field `worker_thread_id`")
+	case op == "enqueue_from_topic" && req.Prompt == nil:
+		err = errors.New("missing field `prompt`")
+	}
+	if err != nil {
+		write(conn, errorReply("invalid", "decode %s: %v", op, err))
+		return
+	}
+	switch op {
+	case "workers":
+		s.mu.Lock()
+		workers := s.listWorkers(req.Owner)
+		s.mu.Unlock()
+		write(conn, map[string]any{"reply": "workers", "workers": workers})
+	case "worker":
+		s.mu.Lock()
+		var worker any
+		if w := s.workers.byID[*req.ThreadID]; w != nil {
+			worker = w.snapshot(s.workers.mirrors[w.id])
+		}
+		s.mu.Unlock()
+		write(conn, map[string]any{"reply": "worker", "worker": worker})
+	case "cancel_worker":
+		write(conn, s.workerControl("cancel", *req.ThreadID, ""))
+	case "enqueue_from_topic":
+		write(conn, s.workerControl("enqueue_from_topic", *req.Worker, *req.Prompt))
 	}
 }
 
@@ -387,21 +441,31 @@ func (s *Server) status(conn net.Conn, line []byte) {
 	s.mu.Lock()
 	threads := []map[string]any{}
 	settled := true
+	// settled is the whole server's (Rust settled(None)), whichever
+	// thread the request names.
 	for id, th := range s.threads {
-		if req.ThreadID != nil && *req.ThreadID != id {
-			continue
-		}
 		st := threadStatus(id, th)
-		st["workers"] = s.ownerWorkers(id)
 		if s.ownerBusy(id) {
 			st["settled"] = false
 		}
-		threads = append(threads, st)
 		settled = settled && st["settled"] == true
+		if req.ThreadID != nil && *req.ThreadID != id {
+			continue
+		}
+		st["workers"] = s.ownerWorkers(id)
+		threads = append(threads, st)
 	}
 	if req.ThreadID != nil && len(threads) == 0 {
-		threads = append(threads, threadStatus(*req.ThreadID, &threadState{}))
+		st := threadStatus(*req.ThreadID, &threadState{})
+		st["workers"] = s.ownerWorkers(*req.ThreadID)
+		if s.ownerBusy(*req.ThreadID) {
+			st["settled"] = false
+		}
+		threads = append(threads, st)
 	}
+	// No worker runs or waits anywhere, and no result is still being
+	// queued (Rust all_idle), a self-owned one included.
+	settled = settled && !s.workersBusy()
 	s.mu.Unlock()
 	write(conn, map[string]any{"reply": "status", "report": map[string]any{
 		"protocol": 2, "capabilities": Capabilities, "settled": settled, "threads": threads, "views_root": s.Root,
@@ -767,7 +831,7 @@ func (s *Server) emit(threadID string, inputID, turnID uint64, ev map[string]any
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sub := range s.subs {
-		if !sub.renderer && sub.thread != threadID && !(sub.input == inputID && sub.input != 0 && (sub.turn == turnID || sub.turn == 0)) {
+		if !sub.renderer && (threadID == "" || sub.thread != threadID) && !(sub.input == inputID && sub.input != 0 && (sub.turn == turnID || sub.turn == 0)) {
 			continue
 		}
 		select {

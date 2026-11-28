@@ -71,12 +71,22 @@ func (f *fixture) script(body string) string {
 	return path
 }
 
+// mirrorsCase answers a fake runner's `coordinator_worker_mirrors` (a
+// server asks it when it starts) with none, then runs the script again on
+// any other thread-op line, so the rest of the script reads it as before.
+const mirrorsCase = `case " $* " in *" thread-op "*) if [ -z "$FAKE_REPLAYED" ]; then
+IFS= read -r req
+case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;; esac
+printf '%s\n' "$req" | FAKE_REPLAYED=1 "$0" "$@"; exit $?
+fi;; esac
+`
+
 // runnerWith is runner with a `reconcile-turn` body; it records its
 // arguments in $DIR/rargs and its input file in $DIR/rinput.json.
 func (f *fixture) runnerWith(body, reconcile string) string {
 	f.t.Helper()
 	path := filepath.Join(f.dir, "zdx")
-	script := "#!/bin/sh\nDIR='" + f.dir + "'\ncase \" $* \" in *\" reconcile-turn \"*)\n" +
+	script := "#!/bin/sh\nDIR='" + f.dir + "'\n" + mirrorsCase + "case \" $* \" in *\" reconcile-turn \"*)\n" +
 		"printf '%s\\n' \"$@\" > \"$DIR/rargs\"\ncp \"$(sed -n '/^--input$/{n;p;}' \"$DIR/rargs\")\" \"$DIR/rinput.json\"\n" +
 		reconcile + "\nexit 0;;\nesac\nprintf '%s\\n' \"$@\" > \"$DIR/args\"\n" + body
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {

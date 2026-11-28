@@ -3,7 +3,7 @@
 package coordinator
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,9 +11,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // ServedThreadControls are the orchestrator tools this coordinator runs
@@ -52,6 +54,30 @@ type worker struct {
 	cancelling bool
 	// run is the steering of the running prompt, nil when it takes none.
 	run *runSteer
+	// touched orders the workers newest first (Rust touched_at): set when
+	// the worker is created, attached, or prompted, and when a prompt
+	// starts or ends.
+	touched uint64
+	// tools are the running prompt's calls in flight, in start order (the
+	// newest is current_tool); lastActivity and turnStarted time it.
+	tools        []workerTool
+	lastActivity time.Time
+	turnStarted  time.Time
+	// requester is the thread that queued the running prompt (Rust
+	// running_requester): its result is owed there.
+	requester string
+}
+
+// workerTool is one tool call in flight (Rust WorkerTool).
+type workerTool struct {
+	id, name, input string
+}
+
+// workerMirror is a worker's legacy mirror topic (Rust WorkerMirror) and
+// its link, as the runner reads them (`coordinator_worker_mirrors`).
+type workerMirror struct {
+	mirror json.RawMessage
+	url    *string
 }
 
 // runSteer is one running prompt's steering, as the engine service's
@@ -61,6 +87,8 @@ type runSteer struct {
 	path    string
 	open    bool
 	pending []pendingSteer
+	// injected are the steers the child reported as added so far.
+	injected map[string]bool
 }
 
 type pendingSteer struct {
@@ -76,8 +104,9 @@ type queuedPrompt struct {
 	SteerID   *uint64 `json:"steer_id,omitempty"`
 }
 
-// snapshot is the worker as Rust's WorkerSnapshot.
-func (w *worker) snapshot() json.RawMessage {
+// snapshot is the worker as Rust's WorkerSnapshot, with its mirror topic
+// when it has one.
+func (w *worker) snapshot(m *workerMirror) json.RawMessage {
 	queue := w.queue
 	if queue == nil {
 		queue = []queuedPrompt{}
@@ -88,11 +117,83 @@ func (w *worker) snapshot() json.RawMessage {
 		"mirror_url": nil, "current_tool": nil, "current_tool_input": nil,
 		"seconds_since_last_activity": nil, "turn_elapsed_seconds": nil,
 	}
+	if m != nil {
+		v["mirror_url"], v["mirror"] = m.url, m.mirror
+	}
+	if n := len(w.tools); n > 0 {
+		v["current_tool"] = w.tools[n-1].name
+		if in := w.tools[n-1].input; in != "" {
+			v["current_tool_input"] = in
+		}
+	}
+	if !w.lastActivity.IsZero() {
+		v["seconds_since_last_activity"] = int64(time.Since(w.lastActivity).Seconds())
+	}
+	if !w.turnStarted.IsZero() {
+		v["turn_elapsed_seconds"] = int64(time.Since(w.turnStarted).Seconds())
+	}
 	if len(w.steers) > 0 {
-		v["steers"] = w.steers
+		v["steers"] = w.steerReceipts()
 	}
 	data, _ := json.Marshal(v)
 	return data
+}
+
+// steerReceipts are the receipts with the running prompt's reports
+// applied: a pending steer the child already added shows as injected
+// (Rust steer_receipts).
+func (w *worker) steerReceipts() []json.RawMessage {
+	if w.run == nil || len(w.run.injected) == 0 {
+		return w.steers
+	}
+	out := make([]json.RawMessage, 0, len(w.steers))
+	for _, r := range w.steers {
+		var head struct {
+			SteerID uint64 `json:"steer_id"`
+			State   string `json:"state"`
+		}
+		if json.Unmarshal(r, &head) == nil && head.State == "pending" && w.run.injected[strconv.FormatUint(head.SteerID, 10)] {
+			var full map[string]json.RawMessage
+			_ = json.Unmarshal(r, &full)
+			full["state"] = json.RawMessage(`"injected"`)
+			r, _ = json.Marshal(full)
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// recordActivity applies one activity of the running prompt (Rust
+// record_activity; the runner already cut the input to its preview).
+func (w *worker) recordActivity(activity json.RawMessage) {
+	var a struct {
+		Kind string `json:"kind"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+		Arg  string `json:"arg"`
+	}
+	if json.Unmarshal(activity, &a) != nil {
+		return
+	}
+	w.lastActivity = time.Now()
+	switch a.Kind {
+	case "tool_started":
+		w.tools = append(w.tools, workerTool{id: a.ID, name: a.Name})
+	case "tool_finished":
+		kept := w.tools[:0]
+		for _, t := range w.tools {
+			if t.id != a.ID {
+				kept = append(kept, t)
+			}
+		}
+		w.tools = kept
+	case "tool_input":
+		for i := range w.tools {
+			if w.tools[i].id == a.ID {
+				w.tools[i].input = a.Arg
+			}
+		}
+	}
 }
 
 // receipt is one steer receipt (Rust SteerReceipt).
@@ -134,6 +235,10 @@ func (w *worker) recordReceipt(r json.RawMessage) {
 type workerState struct {
 	byID         map[string]*worker
 	nextPromptID uint64
+	// mirrors are the workers' legacy mirror topics, read when the server
+	// starts (Rust recover_mirrors), managed or not.
+	mirrors map[string]*workerMirror
+	touch   uint64
 	// ctl is held while a thread-control call is answered and applied:
 	// no worker starts or ends a prompt meanwhile, so the runner decides
 	// on the workers exactly as they are.
@@ -146,27 +251,136 @@ type workerState struct {
 
 // ownerWorkers are owner's workers as Rust snapshots (s.mu held).
 func (s *Server) ownerWorkers(owner string) []json.RawMessage {
-	out := []json.RawMessage{}
+	return s.listWorkers(&owner)
+}
+
+// listWorkers are the workers (of owner, when set) as Rust snapshots, most
+// recently touched first, then by thread id (Rust list_where; s.mu held).
+func (s *Server) listWorkers(owner *string) []json.RawMessage {
+	var ws []*worker
 	for _, w := range s.workers.byID {
-		if w.owner == owner {
-			out = append(out, w.snapshot())
+		if owner == nil || w.owner == *owner {
+			ws = append(ws, w)
 		}
+	}
+	sort.Slice(ws, func(i, j int) bool {
+		if ws[i].touched != ws[j].touched {
+			return ws[i].touched > ws[j].touched
+		}
+		return ws[i].id < ws[j].id
+	})
+	out := []json.RawMessage{}
+	for _, w := range ws {
+		out = append(out, w.snapshot(s.workers.mirrors[w.id]))
 	}
 	return out
 }
 
-// ownerBusy reports whether owner has a worker queued or running, or a
-// result not yet queued as its update (s.mu held).
+// touchWorker marks w as just touched (s.mu held).
+func (s *Server) touchWorker(w *worker) {
+	s.workers.touch++
+	w.touched = s.workers.touch
+}
+
+// workerEvent sends one worker event (Rust WorkerEvent) on the engine
+// socket, as the engine service's handle_worker_event does: to the
+// renderer and the owner's subscribers, with the owner's route. The owner
+// of a created or completed worker is the event's own (the thread that
+// queued the prompt); of the others, the worker's owner now, none when it
+// is not managed (s.mu not held).
+func (s *Server) workerEvent(ev json.RawMessage) {
+	var head struct {
+		Kind   string `json:"kind"`
+		Owner  string `json:"owner_thread_id"`
+		Worker string `json:"worker_thread_id"`
+	}
+	if json.Unmarshal(ev, &head) != nil {
+		return
+	}
+	s.mu.Lock()
+	var owner *string
+	switch head.Kind {
+	case "created", "completed":
+		owner = &head.Owner
+	default:
+		if w := s.workers.byID[head.Worker]; w != nil {
+			o := w.owner
+			owner = &o
+		}
+	}
+	var route *Route
+	thread := ""
+	if owner != nil {
+		thread = *owner
+		if th := s.threads[thread]; th != nil {
+			route = th.route
+		}
+	}
+	s.mu.Unlock()
+	s.emit(thread, 0, 0, map[string]any{"type": "worker", "owner_thread_id": owner, "route": route, "event": ev})
+}
+
+// ownerBusy reports whether a result is still owed to owner: a prompt it
+// queued runs or waits on a worker, a steer it sent waits in a running
+// prompt, or a result is not yet queued as its update (Rust
+// idle_for_requester; results go to the requester, whoever owns the
+// worker now; s.mu held).
 func (s *Server) ownerBusy(owner string) bool {
 	if s.workers.updating[owner] > 0 {
 		return true
 	}
 	for _, w := range s.workers.byID {
-		if w.owner == owner && (w.status == "queued" || w.status == "running") {
+		if w.status == "running" && w.requester == owner {
+			return true
+		}
+		for _, p := range w.queue {
+			if p.Requester == owner {
+				return true
+			}
+		}
+		if w.run != nil {
+			for _, st := range w.run.pending {
+				if st.requester == owner {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// workersBusy reports whether any worker runs or waits, or a result is
+// not yet queued (Rust all_idle; s.mu held).
+func (s *Server) workersBusy() bool {
+	for _, n := range s.workers.updating {
+		if n > 0 {
+			return true
+		}
+	}
+	for _, w := range s.workers.byID {
+		if w.status == "running" || len(w.queue) > 0 {
 			return true
 		}
 	}
 	return false
+}
+
+// plannedWorkers are every worker as the runner gets them for a thread or
+// worker control, in list order, with the ones being cancelled and every
+// known mirror topic (s.mu held).
+func (s *Server) plannedWorkers() ([]json.RawMessage, []string, map[string]json.RawMessage) {
+	cancelling := []string{}
+	for _, w := range s.workers.byID {
+		if w.cancelling {
+			cancelling = append(cancelling, w.id)
+		}
+	}
+	sort.Strings(cancelling)
+	mirrors := map[string]json.RawMessage{}
+	for id, m := range s.workers.mirrors {
+		mirrors[id] = m.mirror
+	}
+	return s.listWorkers(nil), cancelling, mirrors
 }
 
 // threadControl runs one thread-control call of threadID's running
@@ -185,14 +399,9 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 	s.workers.ctl.Lock()
 	defer s.workers.ctl.Unlock()
 	s.mu.Lock()
-	workers := []json.RawMessage{}
-	cancelling := []string{}
+	workers, cancelling, mirrors := s.plannedWorkers()
 	steerFiles := map[string]string{}
 	for _, w := range s.workers.byID {
-		workers = append(workers, w.snapshot())
-		if w.cancelling {
-			cancelling = append(cancelling, w.id)
-		}
 		if w.run != nil && w.run.open && !w.cancelling && w.status == "running" {
 			steerFiles[w.id] = w.run.path
 		}
@@ -200,40 +409,84 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 	next := s.workers.nextPromptID + 1
 	s.mu.Unlock()
 	line, _ := json.Marshal(map[string]any{"op": "coordinator_thread_control", "owner_thread_id": threadID, "config_root": configRoot,
-		"tool": tool, "input": input, "workers": workers, "cancelling": cancelling, "steer_files": steerFiles, "next_prompt_id": next})
+		"tool": tool, "input": input, "workers": workers, "cancelling": cancelling, "steer_files": steerFiles, "mirrors": mirrors, "next_prompt_id": next})
 	reply, err := s.runThreadOp(context.Background(), line, nil, false)
 	if err != nil {
 		// The call may have written (a worker thread, a title): never run
 		// again; the tool says it failed.
 		return refuse("internal", err.Error())
 	}
-	var answer struct {
-		Reply        string          `json:"reply"`
-		Message      string          `json:"message"`
-		Output       json.RawMessage `json:"output"`
-		NextPromptID uint64          `json:"next_prompt_id"`
-		Workers      []struct {
-			ThreadID string            `json:"thread_id"`
-			Owner    string            `json:"owner_thread_id"`
-			Root     string            `json:"root"`
-			Status   string            `json:"status"`
-			Queue    []queuedPrompt    `json:"queue"`
-			Steers   []json.RawMessage `json:"steers"`
-		} `json:"workers"`
-		Effects []struct {
-			Effect    string  `json:"effect"`
-			ThreadID  string  `json:"thread_id"`
-			Root      string  `json:"root"`
-			ExecModel *string `json:"exec_model"`
-			SteerID   uint64  `json:"steer_id"`
-			Text      string  `json:"text"`
-			Requester string  `json:"requester_thread_id"`
-		} `json:"effects"`
-	}
+	var answer workerAnswer
 	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "thread_control" {
 		return refuse("internal", "the runner did not run the thread control: "+answer.Message)
 	}
 	s.mu.Lock()
+	s.applyWorkerAnswer(answer)
+	// The workers the turn created or prompted (Rust's touched_worker_id).
+	var out struct {
+		OK   bool `json:"ok"`
+		Data struct {
+			ThreadID string `json:"thread_id"`
+			Worker   struct {
+				ThreadID string `json:"thread_id"`
+			} `json:"worker"`
+		} `json:"data"`
+	}
+	if (strings.EqualFold(tool, "Create_Thread") || strings.EqualFold(tool, "Send_Thread_Message")) && json.Unmarshal(answer.Output, &out) == nil && out.OK {
+		if id := out.Data.ThreadID; id != "" {
+			touched(id)
+		} else if id := out.Data.Worker.ThreadID; id != "" {
+			touched(id)
+		}
+	}
+	s.startWorkers()
+	s.mu.Unlock()
+	// Under the worker lock: no prompt of a worker this call started runs
+	// before its created and prompted events are out.
+	for _, ev := range answer.Events {
+		s.workerEvent(ev)
+	}
+	return answer.Output
+}
+
+// workerAnswer is the runner's answer to a thread control or a worker
+// control: the output (or error), each worker it changed, the effects to
+// apply, the worker events to send, and the next prompt id.
+type workerAnswer struct {
+	Reply   string          `json:"reply"`
+	Message string          `json:"message"`
+	Code    *string         `json:"code"`
+	Output  json.RawMessage `json:"output"`
+	Worker  json.RawMessage `json:"worker"`
+	Error   *struct {
+		Message string  `json:"message"`
+		Code    *string `json:"code"`
+	} `json:"error"`
+	NextPromptID uint64 `json:"next_prompt_id"`
+	Workers      []struct {
+		ThreadID string            `json:"thread_id"`
+		Owner    string            `json:"owner_thread_id"`
+		Root     string            `json:"root"`
+		Status   string            `json:"status"`
+		Queue    []queuedPrompt    `json:"queue"`
+		Steers   []json.RawMessage `json:"steers"`
+	} `json:"workers"`
+	Effects []struct {
+		Effect    string  `json:"effect"`
+		ThreadID  string  `json:"thread_id"`
+		Root      string  `json:"root"`
+		ExecModel *string `json:"exec_model"`
+		SteerID   uint64  `json:"steer_id"`
+		Text      string  `json:"text"`
+		Requester string  `json:"requester_thread_id"`
+	} `json:"effects"`
+	Events  []json.RawMessage `json:"events"`
+	Touched []string          `json:"touched"`
+}
+
+// applyWorkerAnswer takes each worker the runner changed as it describes
+// it and applies the effects (s.mu and the worker lock held).
+func (s *Server) applyWorkerAnswer(answer workerAnswer) {
 	if answer.NextPromptID > 0 {
 		s.workers.nextPromptID = answer.NextPromptID - 1
 	}
@@ -255,6 +508,11 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 		// A running prompt's status is this coordinator's own.
 		if !(w.status == "running" && c.Status == "running") {
 			w.status = c.Status
+		}
+	}
+	for _, id := range answer.Touched {
+		if w := s.workers.byID[id]; w != nil {
+			s.touchWorker(w)
 		}
 	}
 	for _, e := range answer.Effects {
@@ -282,22 +540,13 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 			}
 		}
 	}
-	// The workers the turn created or prompted (Rust's touched_worker_id).
-	var out struct {
-		OK   bool `json:"ok"`
-		Data struct {
-			ThreadID string `json:"thread_id"`
-			Worker   struct {
-				ThreadID string `json:"thread_id"`
-			} `json:"worker"`
-		} `json:"data"`
-	}
-	if (strings.EqualFold(tool, "Create_Thread") || strings.EqualFold(tool, "Send_Thread_Message")) && json.Unmarshal(answer.Output, &out) == nil && out.OK {
-		if id := out.Data.ThreadID; id != "" {
-			touched(id)
-		} else if id := out.Data.Worker.ThreadID; id != "" {
-			touched(id)
-		}
+}
+
+// startWorkers starts a prompt loop for each worker with waiting prompts
+// and none running, unless the server is stopping (s.mu held).
+func (s *Server) startWorkers() {
+	if s.ctx.Err() != nil {
+		return
 	}
 	for _, w := range s.workers.byID {
 		if len(w.queue) > 0 && !w.running {
@@ -306,8 +555,90 @@ func (s *Server) threadControl(threadID, configRoot, tool string, input json.Raw
 			go s.runWorker(w)
 		}
 	}
+}
+
+// workerControl answers the bot's cancel_worker and enqueue_from_topic
+// (action cancel or enqueue_from_topic) as the engine service's worker
+// manager does: the runner decides with this coordinator's workers as they
+// are (`thread-op` `coordinator_worker_control`), and its answer is
+// applied, as for a thread control. The reply is the engine socket's
+// `worker` reply or its error.
+func (s *Server) workerControl(action, workerID, prompt string) map[string]any {
+	s.workers.ctl.Lock()
+	defer s.workers.ctl.Unlock()
+	s.mu.Lock()
+	workers, cancelling, mirrors := s.plannedWorkers()
+	next := s.workers.nextPromptID + 1
 	s.mu.Unlock()
-	return answer.Output
+	line, _ := json.Marshal(map[string]any{"op": "coordinator_worker_control", "action": action, "worker_thread_id": workerID,
+		"prompt": prompt, "workers": workers, "cancelling": cancelling, "mirrors": mirrors, "next_prompt_id": next})
+	reply, err := s.runThreadOp(context.Background(), line, nil, false)
+	if err != nil {
+		return errorReply("internal", "%v", err)
+	}
+	var answer workerAnswer
+	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "worker_control" {
+		code := "internal"
+		if answer.Code != nil {
+			code = *answer.Code
+		}
+		return errorReply(code, "the runner did not run the worker control: %s", answer.Message)
+	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		// Stopping: the workers are being stopped, so nothing is applied.
+		s.mu.Unlock()
+		return errorReply("internal", "the coordinator is stopping")
+	}
+	s.applyWorkerAnswer(answer)
+	s.startWorkers()
+	var out map[string]any
+	if answer.Error != nil {
+		// The engine service's refusal: the message, and a code only when
+		// the error has one.
+		out = map[string]any{"reply": "error", "message": answer.Error.Message}
+		if answer.Error.Code != nil {
+			out["code"] = *answer.Error.Code
+		}
+	} else {
+		// The worker as it is now, the answer applied.
+		var worker any
+		if w := s.workers.byID[workerID]; w != nil {
+			worker = w.snapshot(s.workers.mirrors[w.id])
+		}
+		out = map[string]any{"reply": "worker", "worker": worker}
+	}
+	s.mu.Unlock()
+	for _, ev := range answer.Events {
+		s.workerEvent(ev)
+	}
+	return out
+}
+
+// recoverMirrors reads the workers' legacy mirror topics, as the engine
+// service does when it starts; a failure leaves none (logged).
+func (s *Server) recoverMirrors(ctx context.Context) {
+	reply, err := s.runThreadOp(ctx, []byte(`{"op":"coordinator_worker_mirrors"}`), nil, false)
+	var answer struct {
+		Reply   string `json:"reply"`
+		Mirrors []struct {
+			Worker string          `json:"worker_thread_id"`
+			URL    *string         `json:"mirror_url"`
+			Mirror json.RawMessage `json:"mirror"`
+		} `json:"mirrors"`
+	}
+	if err != nil || json.Unmarshal(reply, &answer) != nil || answer.Reply != "worker_mirrors" {
+		log.Printf("zdx-go coordinator: the worker mirror topics could not be read; none is fed (%v %s)", err, reply)
+		return
+	}
+	s.mu.Lock()
+	for _, m := range answer.Mirrors {
+		s.workers.mirrors[m.Worker] = &workerMirror{mirror: m.Mirror, url: m.URL}
+	}
+	s.mu.Unlock()
+	if len(answer.Mirrors) > 0 {
+		log.Printf("zdx-go coordinator: %d worker mirror topics", len(answer.Mirrors))
+	}
 }
 
 // runWorker runs w's prompts in order until its queue is empty.
@@ -326,6 +657,8 @@ func (s *Server) runWorker(w *worker) {
 		w.queue = w.queue[1:]
 		w.status = "running"
 		w.run = s.newRunSteer(w.id)
+		w.tools, w.lastActivity, w.turnStarted, w.requester = nil, time.Time{}, time.Now(), p.Requester
+		s.touchWorker(w)
 		s.mu.Unlock()
 		s.workers.ctl.Unlock()
 		res := s.execWorker(w, p)
@@ -347,15 +680,52 @@ func (s *Server) runWorker(w *worker) {
 			w.latestFinal, w.lastError = &text, nil
 		}
 		w.status, w.stop, w.cancelling = status, nil, false
+		w.tools, w.lastActivity, w.turnStarted, w.requester = nil, time.Time{}, time.Time{}, ""
+		s.touchWorker(w)
 		if w.run != nil {
 			_ = os.Remove(w.run.path)
 			w.run = nil
 		}
+		completion := completionEvent(w.id, p.Requester, status, text, err, steers, s.workers.mirrors[w.id])
+		// A self-owned worker (re-attached from its mirror topic) reports
+		// to no orchestrator: its result is only posted in the topic.
+		review := p.Requester != w.id
+		// Not settled until the result is out (and, reviewed, queued).
 		s.workers.updating[p.Requester]++
 		s.mu.Unlock()
+		// The notice of a result goes out before the turn that reviews it,
+		// and after the prompt's every activity (Rust handle_worker_event).
+		s.workerEvent(completion)
 		s.workers.ctl.Unlock()
-		s.queueWorkerUpdate(w, p.Requester, status, text, err, steers)
+		if review {
+			s.queueWorkerUpdate(w, p.Requester, completion)
+		} else {
+			s.mu.Lock()
+			s.workers.updating[p.Requester]--
+			s.mu.Unlock()
+		}
 	}
+}
+
+// completionEvent is a finished prompt's `completed` worker event (Rust
+// WorkerEvent::Completed: the CompletionEvent fields inline), which is also
+// the event its update text is written from.
+func completionEvent(worker, requester, status, text string, runErr error, steers []json.RawMessage, m *workerMirror) json.RawMessage {
+	event := map[string]any{"kind": "completed", "owner_thread_id": requester, "worker_thread_id": worker, "status": status,
+		"final_text": nil, "error": nil, "mirror_url": nil}
+	if m != nil {
+		event["mirror_url"] = m.url
+	}
+	if len(steers) > 0 {
+		event["steers"] = steers
+	}
+	if runErr != nil {
+		event["error"] = runErr.Error()
+	} else {
+		event["final_text"] = text
+	}
+	data, _ := json.Marshal(event)
+	return data
 }
 
 // execResult is how one worker prompt ended: its answer or error, and the
@@ -396,21 +766,30 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 	if w.model != "" {
 		args = append(args, "-m", w.model)
 	}
-	args = append(args, "--activity-kind", "worker", "--activity-parent-thread-id", w.owner)
+	// The parent is the thread that queued this prompt, as in Rust (its
+	// owner may be another thread by now).
+	args = append(args, "--activity-kind", "worker", "--activity-parent-thread-id", p.Requester, "--worker-activity")
 	cmd := exec.Command(s.Runner, args...)
 	cmd.Dir = w.root
-	if s.ctx.Err() != nil {
-		return fail(fmt.Errorf("the coordinator is stopping"))
-	}
 	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})
-	var stdout bytes.Buffer
 	stderr := &tail{}
-	cmd.Stdout, cmd.Stderr = &stdout, stderr
+	cmd.Stderr = stderr
 	prepare(cmd)
+	// Checked under the lock stopWorkers takes: a stop either sees this
+	// process's stop function, or this sees the stop.
 	s.mu.Lock()
 	if w.cancelling {
 		s.mu.Unlock()
 		return fail(fmt.Errorf("cancelled"))
+	}
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return fail(fmt.Errorf("the coordinator is stopping"))
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		s.mu.Unlock()
+		return fail(err)
 	}
 	if err := cmd.Start(); err != nil {
 		s.mu.Unlock()
@@ -418,8 +797,7 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 	}
 	w.stop = func() { kill(cmd) }
 	s.mu.Unlock()
-	log.Printf("zdx-go coordinator: worker %s of thread %s runs (pid %d)", w.id, w.owner, cmd.Process.Pid)
-	waitErr := cmd.Wait()
+	log.Printf("zdx-go coordinator: worker %s of thread %s runs (pid %d)", w.id, p.Requester, cmd.Process.Pid)
 	res := execResult{injected: map[string]bool{}}
 	var turn *struct {
 		Status struct {
@@ -428,41 +806,67 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 		} `json:"status"`
 		FinalText string `json:"final_text"`
 	}
-	for _, line := range strings.Split(stdout.String(), "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if line == steerClosedLine {
+	// Read as it comes: each activity goes out while the prompt runs, all
+	// of them before its completed event.
+	r := bufio.NewReader(stdout)
+	for {
+		raw, readErr := r.ReadBytes('\n')
+		line := strings.TrimSpace(string(raw))
+		switch {
+		case line == "":
+		case line == steerClosedLine:
 			res.closed = true
-			continue
-		}
-		var ev struct {
-			Type   string `json:"type"`
-			ID     string `json:"id"`
-			Status struct {
-				Status  string `json:"status"`
-				Message string `json:"message"`
-			} `json:"status"`
-			FinalText string `json:"final_text"`
-		}
-		if json.Unmarshal([]byte(line), &ev) != nil {
-			continue
-		}
-		switch ev.Type {
-		case "user_message_injected":
-			res.injected[ev.ID] = true
-		case "turn_finished":
-			t := ev
-			turn = &struct {
+		default:
+			var ev struct {
+				Type   string `json:"type"`
+				ID     string `json:"id"`
 				Status struct {
 					Status  string `json:"status"`
 					Message string `json:"message"`
 				} `json:"status"`
-				FinalText string `json:"final_text"`
-			}{Status: t.Status, FinalText: t.FinalText}
+				FinalText string          `json:"final_text"`
+				Activity  json.RawMessage `json:"activity"`
+			}
+			if json.Unmarshal([]byte(line), &ev) != nil {
+				break
+			}
+			switch ev.Type {
+			case "worker_activity":
+				// Under the worker lock, as a thread control's events: a
+				// steer's prompted goes out before activity it causes.
+				s.workers.ctl.Lock()
+				s.mu.Lock()
+				w.recordActivity(ev.Activity)
+				s.mu.Unlock()
+				event, _ := json.Marshal(map[string]any{"kind": "activity", "worker_thread_id": w.id, "activity": ev.Activity})
+				s.workerEvent(event)
+				s.workers.ctl.Unlock()
+			case "user_message_injected":
+				res.injected[ev.ID] = true
+				s.mu.Lock()
+				if w.run != nil {
+					if w.run.injected == nil {
+						w.run.injected = map[string]bool{}
+					}
+					w.run.injected[ev.ID] = true
+				}
+				s.mu.Unlock()
+			case "turn_finished":
+				t := ev
+				turn = &struct {
+					Status struct {
+						Status  string `json:"status"`
+						Message string `json:"message"`
+					} `json:"status"`
+					FinalText string `json:"final_text"`
+				}{Status: t.Status, FinalText: t.FinalText}
+			}
+		}
+		if readErr != nil {
+			break
 		}
 	}
+	waitErr := cmd.Wait()
 	switch {
 	case turn != nil && turn.Status.Status == "failed":
 		res.err = fmt.Errorf("Subagent turn failed: %s", turn.Status.Message)
@@ -537,25 +941,15 @@ func (s *Server) settleWorkerSteers(w *worker, res execResult, cancelled bool) [
 }
 
 // queueWorkerUpdate queues a finished prompt's `[worker update]` (Rust's
-// text) on the orchestrator thread that queued it, as its own turn: routed
-// to the owner's route and held for the renderer, never steered into a
-// running turn (update_delivery = "queue").
-func (s *Server) queueWorkerUpdate(w *worker, owner, status, text string, runErr error, steers []json.RawMessage) {
+// text, from its completed event) on the orchestrator thread that queued
+// it, as its own turn: routed to the owner's route and held for the
+// renderer, never steered into a running turn (update_delivery = "queue").
+func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawMessage) {
 	defer func() {
 		s.mu.Lock()
 		s.workers.updating[owner]--
 		s.mu.Unlock()
 	}()
-	event := map[string]any{"owner_thread_id": owner, "worker_thread_id": w.id, "status": status,
-		"final_text": nil, "error": nil, "mirror_url": nil}
-	if len(steers) > 0 {
-		event["steers"] = steers
-	}
-	if runErr != nil {
-		event["error"] = runErr.Error()
-	} else {
-		event["final_text"] = text
-	}
 	if s.ctx.Err() != nil {
 		// A stopping coordinator stops its workers; their results are not
 		// delivered, as a Rust service restart loses them.
@@ -572,7 +966,8 @@ func (s *Server) queueWorkerUpdate(w *worker, owner, status, text string, runErr
 		}
 	}
 	s.mu.Unlock()
-	line, _ := json.Marshal(map[string]any{"op": "coordinator_worker_update", "event": event, "config_root": root})
+	// Rust's CompletionEvent ignores the event's `kind`.
+	line, _ := json.Marshal(map[string]any{"op": "coordinator_worker_update", "event": completion, "config_root": root})
 	reply, err := s.runThreadOp(context.Background(), line, nil, false)
 	var answer struct {
 		Reply string `json:"reply"`

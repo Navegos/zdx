@@ -142,3 +142,43 @@ wait
 		t.Fatalf("the late call ran: %q", f.read("ops"))
 	}
 }
+
+// A worker event goes to the renderer and the owner's subscribers only:
+// one with no owner (a prompt for a thread that is not a managed worker)
+// reaches the renderer and no follower of any turn; an owned one also
+// reaches the owner's thread subscribers, with the owner's route.
+func TestWorkerEventsReachTheRendererAndTheOwnerOnly(t *testing.T) {
+	topic := int64(5)
+	s := &Server{threads: map[string]*threadState{"orc-1": {route: &Route{Chat: -100, Topic: &topic}}}, subs: map[*subscriber]struct{}{},
+		workers: workerState{byID: map[string]*worker{"w-1": {id: "w-1", owner: "orc-1"}}, mirrors: map[string]*workerMirror{}}}
+	sub := func(sb *subscriber) *subscriber {
+		sb.out, sb.done = make(chan []byte, 8), make(chan struct{})
+		s.subs[sb] = struct{}{}
+		return sb
+	}
+	renderer := sub(&subscriber{renderer: true})
+	follower := sub(&subscriber{input: 7})
+	owner := sub(&subscriber{thread: "orc-1"})
+	other := sub(&subscriber{thread: "orc-2"})
+	s.workerEvent(json.RawMessage(`{"kind":"prompted","worker_thread_id":"nobody","prompt":"x"}`))
+	s.workerEvent(json.RawMessage(`{"kind":"prompted","worker_thread_id":"w-1","prompt":"y"}`))
+	got := func(sb *subscriber) []string {
+		var out []string
+		for {
+			select {
+			case data := <-sb.out:
+				out = append(out, string(data))
+			default:
+				return out
+			}
+		}
+	}
+	r := got(renderer)
+	if len(r) != 2 || !strings.Contains(r[0], `"owner_thread_id":null`) || !strings.Contains(r[0], `"route":null`) ||
+		!strings.Contains(r[1], `"owner_thread_id":"orc-1"`) || !strings.Contains(r[1], `"route":{"chat":-100,"topic":5}`) {
+		t.Fatalf("renderer: %q", r)
+	}
+	if f, o, x := got(follower), got(owner), got(other); len(f) != 0 || len(o) != 1 || !strings.Contains(o[0], `"prompt":"y"`) || len(x) != 0 {
+		t.Fatalf("follower %q, owner %q, other %q", f, o, x)
+	}
+}
