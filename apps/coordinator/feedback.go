@@ -94,10 +94,17 @@ func (s *Server) feedbackSubmit(ctx context.Context, conn net.Conn, line []byte)
 		s.feedback.inFlight[key] = true
 	}
 	s.mu.Unlock()
+	// th is the thread while this submission counts against its settled
+	// state. The id leaves in_flight in the same step that thread can
+	// settle: a client that sees it settled never gets in_flight for it.
+	var th *threadState
 	defer func() {
 		s.mu.Lock()
 		<-s.feedback.permits
 		delete(s.feedback.inFlight, key)
+		if th != nil {
+			th.feedback--
+		}
 		s.mu.Unlock()
 	}()
 
@@ -141,18 +148,13 @@ func (s *Server) feedbackSubmit(ctx context.Context, conn net.Conn, line []byte)
 		}
 	}
 	s.mu.Lock()
-	th := s.threads[p.ThreadID]
+	th = s.threads[p.ThreadID]
 	if th == nil {
 		th = &threadState{}
 		s.threads[p.ThreadID] = th
 	}
 	th.feedback++
 	s.mu.Unlock()
-	defer func() {
-		s.mu.Lock()
-		th.feedback--
-		s.mu.Unlock()
-	}()
 	if err := s.markFeedback(ctx, p, true); err != nil {
 		s.unmarkFeedback(p)
 		write(conn, errorReply("internal", "%v", err))

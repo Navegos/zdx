@@ -1364,7 +1364,7 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 	s.mu.Lock()
 	th.exclusive = false
 	empty := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && !th.reconciling
-	if empty && (reset || created) && s.threads[id] == th {
+	if empty && th.feedback == 0 && (reset || created) && s.threads[id] == th {
 		delete(s.threads, id)
 	}
 	start := len(th.queue) > 0 && th.running == nil && th.held == nil
@@ -1413,7 +1413,7 @@ func (s *Server) updateThread(ctx context.Context, conn net.Conn, line []byte) {
 	reply, err := s.runWorkerOp(ctx, line)
 	s.mu.Lock()
 	th.exclusive = false
-	if created && th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && s.threads[req.ThreadID] == th {
+	if created && th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && th.feedback == 0 && s.threads[req.ThreadID] == th {
 		delete(s.threads, req.ThreadID)
 	}
 	start := len(th.queue) > 0 && th.running == nil && th.held == nil
