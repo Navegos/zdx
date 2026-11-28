@@ -16,7 +16,22 @@ const (
 	// (`[engine] chat_turns`): unset keeps the binary's default, else
 	// "in_process" or "child".
 	RustChatTurnsEnv = "ZDX_GATEWAY_RUST_CHAT_TURNS"
+	// CoordinatorEnv names an absolute zdx-go: the engine socket is then
+	// served by its Go coordinator (`zdx-go coordinator serve`), which runs
+	// every turn through the zdx of RustBinaryEnv as its pinned runner.
+	CoordinatorEnv = "ZDX_GATEWAY_RUST_COORDINATOR"
 )
+
+// Coordinator is the zdx-go whose coordinator serves the engine socket, or
+// "" for a Rust engine service.
+func Coordinator(t testing.TB) string {
+	t.Helper()
+	bin := os.Getenv(CoordinatorEnv)
+	if bin != "" && (bin[0] != '/' || os.Getenv(RustChatTurnsEnv) != "") {
+		t.Fatalf("%s=%q: want an absolute path, without %s", CoordinatorEnv, bin, RustChatTurnsEnv)
+	}
+	return bin
+}
 
 // RustChatTurns is the chat turn runner the run asks for: "" (unset),
 // "in_process", or "child". Any other value fails the test.
