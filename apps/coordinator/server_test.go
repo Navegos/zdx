@@ -434,6 +434,11 @@ if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain end
 	if elapsed := time.Since(start); elapsed > 15*time.Second {
 		t.Fatalf("the second turn waited for the first runner's drain (%v)", elapsed)
 	}
+	// Each runner logs "saved" after its "persisted" line, so the second
+	// one may log it after its turn has ended here.
+	for deadline := time.Now().Add(5 * time.Second); strings.Count(f.read("log"), "saved") < 2 && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
 	if strings.Count(f.read("log"), "saved") != 2 || strings.Contains(f.read("log"), "drain ended") {
 		t.Fatalf("log %q", f.read("log"))
 	}
