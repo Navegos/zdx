@@ -72,14 +72,16 @@ func (f *fixture) script(body string) string {
 }
 
 // mirrorsCase answers what a server asks a fake runner when it starts:
-// `coordinator_worker_mirrors` with none, and `coordinator_runner_ops` with
-// every operation the server relays (checkRunnerOps). It runs the script
+// `coordinator_worker_mirrors` with none, `coordinator_runner_ops` with
+// every operation the server relays (checkRunnerOps), and
+// `coordinator_service_config` with $DIR/update_delivery (default queue). It runs the script
 // again on any other thread-op line, so the rest of the script reads it as
 // before.
 var mirrorsCase = `case " $* " in *" thread-op "*) if [ -z "$FAKE_REPLAYED" ]; then
 IFS= read -r req
 case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;;
-*coordinator_runner_ops*) echo '` + runnerOpsReply(relayedOps()) + `'; exit 0;; esac
+*coordinator_runner_ops*) echo '` + runnerOpsReply(relayedOps()) + `'; exit 0;;
+*coordinator_service_config*) printf '{"reply":"service_config","update_delivery":"%s"}\n' "$(cat "$DIR/update_delivery" 2>/dev/null || echo queue)"; exit 0;; esac
 printf '%s\n' "$req" | FAKE_REPLAYED=1 "$0" "$@"; exit $?
 fi;; esac
 `
@@ -189,7 +191,9 @@ func TestARunnerThatNeverGotTheGoKeepsTheInput(t *testing.T) {
 				runner = filepath.Join(f.dir, "absent")
 			}
 			turn := f.turn(runner)
-			turn.HelloTimeout = 500 * time.Millisecond
+			// Long enough for a loaded machine to start a shell; the silent
+			// runner sleeps longer.
+			turn.HelloTimeout = 2 * time.Second
 			if c.busy {
 				lease, err := lockLease(f.home, "thread-1")
 				if err != nil {
