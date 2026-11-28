@@ -113,10 +113,17 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 	var releaseOnce sync.Once
 	open := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(open)
+	// blocked is closed once the running prompt's model request arrived.
+	blocked := make(chan struct{})
+	var blockedOnce sync.Once
 	var mu sync.Mutex
 	worker := ""
+	// midTurn, when set, is installed as the runner while the model
+	// request that calls Create_Thread waits (once).
+	midTurn := ""
 	var r *realRust
 	root := ""
+	path := filepath.Join(t.TempDir(), "zdx")
 	startOrchestrator(t, &r, func(ctx context.Context, n int, w http.ResponseWriter) {
 		r.mu.Lock()
 		body := r.requests[n]
@@ -124,7 +131,8 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, text, toolResult := lastTurn(body)
 		mu.Lock()
-		id := worker
+		id, swap := worker, midTurn
+		midTurn = ""
 		mu.Unlock()
 		call := func(toolID, name string, input any) {
 			data, _ := json.Marshal(input)
@@ -132,6 +140,7 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 		}
 		switch {
 		case !strings.Contains(body, "ZDX Orchestrator") && strings.Contains(text, "BLOCK-PROMPT"):
+			blockedOnce.Do(func() { close(blocked) })
 			select {
 			case <-release:
 			case <-ctx.Done():
@@ -144,6 +153,8 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 			io.WriteString(w, sse("QUEUED-TWO"))
 		case toolResult && lastToolUseID(body) == "toolu_send1":
 			call("toolu_send2", "Send_Thread_Message", map[string]any{"thread_id": id, "message": "SECOND-PROMPT"})
+		case toolResult && lastToolResult(body)["ok"] == false:
+			io.WriteString(w, sse("CREATE-REFUSED"))
 		case toolResult:
 			io.WriteString(w, sse("STARTED-WORKER"))
 		case strings.Contains(text, "[worker update]"):
@@ -151,13 +162,15 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 		case strings.Contains(text, "please queue two"):
 			call("toolu_send1", "Send_Thread_Message", map[string]any{"thread_id": id, "message": "BLOCK-PROMPT"})
 		case strings.Contains(text, "please start a worker"):
+			if swap != "" {
+				installRunner(t, swap, path)
+			}
 			call("toolu_create", "Create_Thread", map[string]any{"prompt": "PAIR-TASK", "title": "pair worker", "model": mockModel, "root": root})
 		default:
 			io.WriteString(w, sse("OK"))
 		}
 	})
 	root = r.h.RootForChat(-100)
-	path := filepath.Join(t.TempDir(), "zdx")
 	installRunner(t, current, path)
 	r.runner = path
 	r.restartService()
@@ -205,6 +218,28 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 		t.Fatalf("no worker: %+v %v", workers, err)
 	}
 
+	// 1b. Replaced during a turn the current build started: the thread
+	// control that would create the worker starts the old build, which
+	// refuses it before it acts. The model sees the failed tool and ends
+	// its turn; no worker exists, none ran, no worker event.
+	installRunner(t, current, path)
+	mu.Lock()
+	midTurn = old[0]
+	mu.Unlock()
+	before := r.pairingCounts()
+	send("please start a worker (mid-turn)")
+	r.waitFor("the refused tool's answer", 60*time.Second, func() bool { return r.sent("CREATE-REFUSED") })
+	settle("settled after the mid-turn refusal")
+	if after := r.pairingCounts(); after.workerThreads != 0 || after.workerEvents != before.workerEvents || after.notices != before.notices || after.requests != before.requests+2 {
+		t.Fatalf("the turn's two model requests only, no worker: %+v -> %+v", before, after)
+	}
+	r.mu.Lock()
+	toolOut := lastToolResult(r.requests[len(r.requests)-1])
+	r.mu.Unlock()
+	if !strings.Contains(fmt.Sprint(toolOut), "unexpected argument '--worker-exec'") {
+		t.Fatalf("the tool says why: %v", toolOut)
+	}
+
 	// 2. The current runner, installed without a restart: the next message
 	// runs, its worker once, its result reviewed once.
 	installRunner(t, current, path)
@@ -228,12 +263,16 @@ func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) 
 	// which refuses it.
 	send("please queue two")
 	r.waitFor("the orchestrator answer", 60*time.Second, func() bool { return r.sent("QUEUED-TWO") })
-	r.waitFor("the running prompt", 30*time.Second, func() bool {
-		w, err := r.eng.GetWorker(context.Background(), worker)
-		return err == nil && w != nil && w.Status == "running" && w.QueueDepth == 1
-	})
+	select {
+	case <-blocked:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the running prompt never asked the model")
+	}
+	if w, err := r.eng.GetWorker(context.Background(), worker); err != nil || w == nil || w.Status != "running" || w.QueueDepth != 1 {
+		t.Fatalf("one prompt runs, one waits: %+v %v", w, err)
+	}
 	installRunner(t, old[0], path)
-	before := r.pairingCounts()
+	before = r.pairingCounts()
 	from := r.tg.count()
 	open()
 	r.waitFor("both results", 60*time.Second, func() bool {
