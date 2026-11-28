@@ -306,10 +306,10 @@ enabled = true
 models = ["voxtral-mini-latest"]
 
 # Engine service settings (read when it starts).
-# chat_turns: where ordinary-thread turns of the chat TUI, editors (ACP),
-# and Telegram topics, and orchestrator turns, run. "in_process" (default)
-# runs them in the service; "child" (pilot) runs each such turn as a child
-# `zdx engine chat-turn` process (its worker tools still run in the service).
+# chat_turns: where the service's turns run. "in_process" (default) runs
+# them in the service; "child" (pilot) runs each turn as a child
+# `zdx engine chat-turn` process (orchestrator worker tools still run in the
+# service).
 # Contract: docs/SPEC.md §18.
 [engine]
 chat_turns = "in_process"
