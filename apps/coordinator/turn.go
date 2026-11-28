@@ -4,17 +4,20 @@
 // coordinator owns: the thread's run lease, the turn's input and steer
 // files, the runner process, the compatibility check, and the outcome.
 //
-// The runner is the only writer of the thread file. The coordinator never
-// writes a thread event, so it never needs a runner to save a failure for
-// it. Instead every input is written to its own durable store before
-// anything runs (Input) and removed only once the runner saved the turn.
-// An input whose runner never got the go is kept as not_started (safe to
-// submit again); one whose runner may have started is kept as ambiguous and
-// is never submitted again on its own.
+// The runner is the only writer of the thread file; the coordinator never
+// writes a thread event. Every input is written to its own durable store
+// before anything runs (Input) and removed only once its turn is saved.
+// When a runner stops after the go without a saved outcome, the same
+// runner reconciles the thread under the same lease (`zdx engine
+// reconcile-turn`, Reconcile): a message it never saved leaves the input
+// not_started (sent again as a new message); a saved message whose turn has
+// no answer gets its failure saved and leaves the input recorded (answered
+// again only by an explicit rerun, which sends no new message); a saved
+// answer removes the input; anything else stays ambiguous.
 //
 // Not in this slice: persistent-profile turns and their thread controls,
-// steering, images, reruns, routes and delivery holds, queues, and any
-// fallback that runs the turn somewhere else.
+// steering, images, routes and delivery holds, queues, and any fallback
+// that runs the turn somewhere else.
 package coordinator
 
 import (
@@ -52,8 +55,11 @@ const (
 	Saved = "saved"
 	// NotStarted: no runner got the go; the input is kept, retryable.
 	NotStarted = StateNotStarted
-	// Ambiguous: the runner may have started; the input is kept and is not
-	// retried on its own.
+	// Recorded: the message is saved and its turn ended without an answer;
+	// the input is kept for an explicit rerun.
+	Recorded = StateRecorded
+	// Ambiguous: what happened is unknown; the input is kept and is never
+	// sent again on its own.
 	Ambiguous = StateAmbiguous
 )
 
@@ -71,6 +77,9 @@ type Turn struct {
 	// Runner is the absolute path of the pinned Rust runner (a zdx
 	// binary). Never looked up on PATH, never this program.
 	Runner string
+	// Rerun answers the thread's saved last message (Retry of a recorded
+	// input); Text is then empty.
+	Rerun bool
 	// Env is the runner's environment; nil is this process's. ZDX_HOME is
 	// always set to Home.
 	Env          []string
@@ -88,7 +97,7 @@ type Outcome struct {
 	Status    string `json:"status,omitempty"`
 	FinalText string `json:"final_text,omitempty"`
 	Reason    string `json:"reason,omitempty"`
-	// Input is the id of the kept input (not_started, ambiguous).
+	// Input is the id of the kept input (not_started, recorded, ambiguous).
 	Input string `json:"input,omitempty"`
 }
 
@@ -106,9 +115,11 @@ func (t *Turn) validate() error {
 		return fmt.Errorf("root %q must be absolute", t.Root)
 	case !filepath.IsAbs(t.Runner):
 		return fmt.Errorf("runner %q must be an absolute path", t.Runner)
+	case t.Rerun && t.Text != "":
+		return errors.New("a rerun sends no message")
 	case !filepath.IsAbs(t.Home):
 		return fmt.Errorf("ZDX home %q must be absolute", t.Home)
-	case t.Text == "":
+	case !t.Rerun && t.Text == "":
 		return errors.New("empty message")
 	}
 	switch t.Client {
@@ -133,6 +144,7 @@ func (t *Turn) validate() error {
 // end but Saved keeps the input. Cancelling ctx before the runner got the
 // go runs nothing; after it, the runner is interrupted and saves the turn.
 func Run(ctx context.Context, t Turn) (Outcome, error) {
+	t.Rerun = false
 	if err := t.validate(); err != nil {
 		return Outcome{}, err
 	}
@@ -149,28 +161,41 @@ func Run(ctx context.Context, t Turn) (Outcome, error) {
 	return run(ctx, t, in), nil
 }
 
-// Retry submits a kept input again, with runner (or the one it was taken
-// with). An ambiguous or pending input is refused unless acceptTwice: its
-// turn may already have run.
-func Retry(ctx context.Context, t Turn, id string, acceptTwice bool) (Outcome, error) {
+// Retry sends a kept input again, with runner (or the one it was taken
+// with). A not_started input runs as a new message. A recorded input runs
+// only with rerun: it answers the saved message (no new message), after
+// the runner confirms under the lease that the message is still the
+// thread's last one and has no answer; part of its first turn may have
+// run, so tools can run twice. A pending or ambiguous input is refused:
+// Reconcile it first.
+func Retry(ctx context.Context, t Turn, id string, rerun bool) (Outcome, error) {
 	in, err := LoadInput(t.Home, id)
 	if err != nil {
 		return Outcome{}, err
 	}
-	if !in.Retryable() && !acceptTwice {
-		return Outcome{}, fmt.Errorf("input %s is %s: its turn may have run already (%s); pass --accept-ambiguous to send it again", id, in.State, in.Reason)
+	switch in.State {
+	case StateNotStarted:
+		t.Rerun = false
+	case StateRecorded:
+		if !rerun {
+			return Outcome{}, fmt.Errorf("input %s is recorded: its message is saved and part of its turn may have run (%s); pass --rerun to answer the saved message again", id, in.Reason)
+		}
+		t.Rerun = true
+	default:
+		return Outcome{}, fmt.Errorf("input %s is %s: reconcile it first (%s)", id, in.State, in.Reason)
 	}
-	t.ThreadID, t.Root, t.Client, t.Text = in.ThreadID, in.Root, in.Client, in.Text
+	t.ThreadID, t.Root, t.Client = in.ThreadID, in.Root, in.Client
+	t.Text = in.Text
+	if t.Rerun {
+		t.Text = ""
+	}
 	if t.Runner == "" {
 		t.Runner = in.Runner
 	}
 	if err := t.validate(); err != nil {
 		return Outcome{}, err
 	}
-	in.State, in.Reason, in.Runner, in.UpdatedAt = StatePending, "", t.Runner, now()
-	if err := save(t.Home, in); err != nil {
-		return Outcome{}, fmt.Errorf("keep the input: %w", err)
-	}
+	in.Runner = t.Runner
 	return run(ctx, t, in), nil
 }
 
@@ -272,29 +297,76 @@ const (
 	gateUnchecked
 )
 
+func runnable(path string) error {
+	if info, err := os.Stat(path); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return fmt.Errorf("runner %s is missing or not executable", path)
+	}
+	return nil
+}
+
+func runnerEnv(t Turn) []string {
+	env := t.Env
+	if env == nil {
+		env = os.Environ()
+	}
+	return append(append([]string(nil), env...), "ZDX_HOME="+t.Home)
+}
+
+// run is one attempt of in's turn. Until the runner gets the go, an end
+// leaves in as it was (not_started, or recorded for a rerun).
 func run(ctx context.Context, t Turn, in Input) Outcome {
+	untouched := StateNotStarted
+	if t.Rerun {
+		untouched = StateRecorded
+	}
 	lease, err := lockLease(t.Home, t.ThreadID)
 	if errors.Is(err, errBusy) {
-		return keep(t, in, StateNotStarted, "thread "+t.ThreadID+" is busy: "+err.Error())
+		return keep(t, in, untouched, "thread "+t.ThreadID+" is busy: "+err.Error())
 	}
 	if err != nil {
-		return keep(t, in, StateNotStarted, "take the run lease: "+err.Error())
+		return keep(t, in, untouched, "take the run lease: "+err.Error())
 	}
 	defer lease.Close()
-
-	if info, err := os.Stat(t.Runner); err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
-		return keep(t, in, StateNotStarted, fmt.Sprintf("runner %s is missing or not executable", t.Runner))
+	if err := runnable(t.Runner); err != nil {
+		return keep(t, in, untouched, err.Error())
+	}
+	if t.Rerun {
+		// The rerun answers the thread's last message: it must be this
+		// input's, saved, and without an answer. The check may save its
+		// failure first, so the rerun's history ends as a failed turn.
+		rec, err := reconcileLocked(ctx, t, in, lease)
+		switch {
+		case err != nil:
+			return keep(t, in, StateRecorded, "the rerun did not start: could not check the thread: "+err.Error())
+		case rec.State == recAnswered:
+			return settle(t, in, rec, nil, true)
+		case !rec.LastUser || (rec.State != recFailed && rec.State != recInterrupted):
+			out := settle(t, in, rec, nil, true)
+			out.Reason = "the rerun did not start: " + out.Reason
+			return out
+		}
+	} else {
+		since, err := countLines(threadFile(t.Home, t.ThreadID))
+		if err != nil {
+			return keep(t, in, untouched, "read the thread: "+err.Error())
+		}
+		in.SinceLines = &since
+	}
+	in.Rerun = t.Rerun
+	in.State, in.Reason, in.UpdatedAt = StatePending, "", now()
+	if err := save(t.Home, in); err != nil {
+		return keep(t, in, untouched, "keep the input: "+err.Error())
 	}
 
-	files, err := writeTurnFiles(t)
+	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client})
 	if err != nil {
-		return keep(t, in, StateNotStarted, "write the turn files: "+err.Error())
+		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
 	defer files.remove()
 
 	stdinR, stdinW, err := os.Pipe()
 	if err != nil {
-		return keep(t, in, StateNotStarted, err.Error())
+		return keep(t, in, untouched, err.Error())
 	}
 	defer stdinW.Close()
 	cmd := exec.Command(t.Runner,
@@ -305,11 +377,7 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		"--run-lease-fd", "3",
 		"--protocol", strconv.Itoa(Protocol))
 	cmd.Dir = t.Root
-	env := t.Env
-	if env == nil {
-		env = os.Environ()
-	}
-	cmd.Env = append(append([]string(nil), env...), "ZDX_HOME="+t.Home)
+	cmd.Env = runnerEnv(t)
 	cmd.Stdin = stdinR
 	cmd.ExtraFiles = []*os.File{lease} // descriptor 3
 	stderr := &tail{}
@@ -317,12 +385,12 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		stdinR.Close()
-		return keep(t, in, StateNotStarted, err.Error())
+		return keep(t, in, untouched, err.Error())
 	}
 	prepare(cmd)
 	if err := cmd.Start(); err != nil {
 		stdinR.Close()
-		return keep(t, in, StateNotStarted, "start the runner: "+err.Error())
+		return keep(t, in, untouched, "start the runner: "+err.Error())
 	}
 	stdinR.Close()
 
@@ -355,10 +423,10 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	switch g {
 	case gateRefused:
 		stop()
-		return keep(t, in, StateNotStarted, "the runner refused the turn before it ran anything: "+withStderr(reason, stderr))
+		return keep(t, in, untouched, "the runner refused the turn before it ran anything: "+withStderr(reason, stderr))
 	case gateCancelled:
 		stop()
-		return keep(t, in, StateNotStarted, "cancelled before the runner started the turn")
+		return keep(t, in, untouched, "cancelled before the runner started the turn")
 	case gateUnchecked:
 		stop()
 		return keep(t, in, StateAmbiguous, "the runner may have started without the compatibility check: "+withStderr(reason, stderr))
@@ -428,10 +496,26 @@ relay:
 		// Protocol 2: turn_finished comes only once the turn is on disk.
 		return saved(t, in, done)
 	}
-	return keep(t, in, StateAmbiguous, "the runner exited after the go before it saved the turn: "+stderr.lines(5))
+	// The runner got the go and stopped without a saved outcome: it has
+	// shown it speaks this protocol, so it reconciles the thread, still
+	// under this attempt's lease.
+	rec, err := reconcileLocked(context.WithoutCancel(ctx), t, in, lease)
+	out := settle(t, in, rec, err, t.Rerun)
+	if s := stderr.lines(3); s != "" && out.Result != Saved {
+		out.Reason += " (the runner stopped: " + s + ")"
+	}
+	return out
 }
 
+// saved ends an attempt whose turn the runner saved. A failed turn keeps
+// the input as recorded (its message is saved without an answer), for an
+// explicit rerun.
 func saved(t Turn, in Input, f *finished) Outcome {
+	if f != nil && f.Status.Status == "failed" {
+		out := keep(t, in, StateRecorded, "the turn failed: "+f.Status.Message)
+		out.Status = "failed"
+		return out
+	}
 	out := Outcome{Result: Saved}
 	if f != nil {
 		out.Status, out.FinalText = f.Status.Status, f.FinalText
@@ -505,8 +589,8 @@ func (f turnFiles) remove() {
 // writeTurnFiles writes the runner's input and an empty steer file, both
 // 0600 and new, under $ZDX_HOME/run/go-turns (not the Rust service's
 // run/chat-turns, which it clears when it starts).
-func writeTurnFiles(t Turn) (turnFiles, error) {
-	dir := filepath.Join(t.Home, "run", "go-turns")
+func writeTurnFiles(home string, input childInput) (turnFiles, error) {
+	dir := filepath.Join(home, "run", "go-turns")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return turnFiles{}, err
 	}
@@ -515,7 +599,7 @@ func writeTurnFiles(t Turn) (turnFiles, error) {
 		return turnFiles{}, err
 	}
 	files := turnFiles{input: filepath.Join(dir, name+".input.json"), steer: filepath.Join(dir, name+".steer.jsonl")}
-	data, err := json.Marshal(childInput{Text: t.Text, Images: []struct{}{}, ConfigRoot: t.Root, Client: t.Client})
+	data, err := json.Marshal(input)
 	if err != nil {
 		return turnFiles{}, err
 	}

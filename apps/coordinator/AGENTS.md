@@ -4,19 +4,21 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): one ordina
 
 ## Files
 
-- `turn.go`: `Run`/`Retry` (the turn: lease, turn files, runner, check, relay, outcome), the protocol 2 input file and stdout lines.
+- `turn.go`: `Run`/`Retry` (an attempt: lease, line count, turn files, runner, check, relay, outcome; a rerun of a recorded input), the protocol 2 input file and stdout lines.
+- `reconcile.go`: `Reconcile` and the attempt's own recovery: `zdx engine reconcile-turn` under the held lease, and what each answer leaves the input as.
 - `inputs.go`: the durable input store, `$ZDX_HOME/state/coordinator/inputs/<id>.json` (`0600`, it holds the user's text).
 - `proc_unix.go` / `proc_other.go`: the run-lease `flock`, the runner's process group, signals.
 - `cli/`: `zdx-go coordinator [--root ROOT] turn|inputs` (exit codes in the package doc).
 
 ## Rules
 
-- The runner is the only writer of a thread file. Never write a thread event here: the coordinator has no fallback that runs or saves a turn, so a failure keeps the input instead (`not_started`: no runner got the go, retryable; `ambiguous`/`pending`: a runner may have started, never retried without `--accept-ambiguous`).
-- The input is written before anything runs and removed only once the runner saved the turn (`turn_finished`, or `"persisted"`).
+- Rust is the only writer of a thread file (the runner, and `reconcile-turn` for a stopped runner's failure). Never write a thread event here: a failure keeps the input instead (`not_started`, `recorded`, `ambiguous`; SPEC §18 "Go coordinator").
+- Never run a turn whose message may already be saved, except as an explicit rerun (`--retry --rerun`) that `reconcile-turn` confirmed under the same lease. An answer the thread holds removes the input; anything the thread does not say stays `ambiguous`.
+- `since_lines` is saved before the runner starts, so a `pending` input without it never started one. Count lines as Rust's `line_count` does (`countLines`).
 - The runner is an explicit absolute path (`--runner`, `$ZDX_COORDINATOR_RUNNER`), never PATH and never this binary. The check runs on the started process; protocol bumps follow the Rust side (`CHILD_PROTOCOL` in `crates/zdx-engine/src/orchestration/child_turn.rs`, pinned by its `protocol_wire_shape` test).
 - The lease is Rust's (`zdx_engine::core::thread_lease`): an exclusive non-blocking `flock` on `$ZDX_HOME/run/thread-runs/<id>.lock`, passed as descriptor 3. Turn files go under `run/go-turns/`, never `run/chat-turns/` (the Rust service clears that one when it starts).
 
 ## Checks
 
 - `cd apps && go test -race ./coordinator/...` (fake runners, portable `sh`).
-- Real runners, opt-in (never built here): `ZDX_SHARED_TEST_RUNNER=<abs zdx, protocol 2> ZDX_SHARED_TEST_OLD_RUNNERS=<abs zdx>,… ZDX_SHARED_TEST_STRICT=1 go test -race -run TestReal ./coordinator/`.
+- Real runners, opt-in (never built here): `ZDX_SHARED_TEST_RUNNER=<abs zdx, protocol 2 with reconcile-turn> ZDX_SHARED_TEST_NO_RECONCILE_RUNNER=<abs zdx, protocol 2 without it> ZDX_SHARED_TEST_OLD_RUNNERS=<abs zdx>,… ZDX_SHARED_TEST_STRICT=1 go test -race -run TestReal ./coordinator/`.

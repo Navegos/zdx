@@ -19,14 +19,17 @@ import (
 )
 
 // Opt-in checks against real Rust runners (prebuilt zdx binaries; never
-// built here). RealRunnerEnv is a protocol 2 runner; OldRunnersEnv a
+// built here). RealRunnerEnv is a protocol 2 runner with reconcile-turn;
+// OldRunnersEnv a
 // comma-separated list of real builds that do not speak it (a pilot
 // without the check, a protocol 1 build, a release before the pilot).
 // Unset skips; with StrictEnv set a skip fails.
 const (
 	RealRunnerEnv = "ZDX_SHARED_TEST_RUNNER"
 	OldRunnersEnv = "ZDX_SHARED_TEST_OLD_RUNNERS"
-	StrictEnv     = "ZDX_SHARED_TEST_STRICT"
+	// NoReconcileRunnerEnv: a protocol 2 build from before reconcile-turn.
+	NoReconcileRunnerEnv = "ZDX_SHARED_TEST_NO_RECONCILE_RUNNER"
+	StrictEnv            = "ZDX_SHARED_TEST_STRICT"
 )
 
 func realRunner(t *testing.T) string {
@@ -173,36 +176,255 @@ func TestRealRunnerSavesTurns(t *testing.T) {
 	h.clean()
 }
 
-// A real runner killed after the go, while its model request runs: the
-// runner saved the message and nothing else; the coordinator writes no
-// thread event, keeps the input as ambiguous, frees the lease, and refuses
-// to send it again unless told to.
-func TestRealRunnerKilledAfterTheGoIsAmbiguous(t *testing.T) {
-	runner := realRunner(t)
-	var h *realHome
-	h = newRealHome(t, func(int) {
-		pid, _ := strconv.Atoi(strings.TrimSpace(h.read("pid")))
+// killFirstRequest kills the runner (pid in $DIR/pid) while its first
+// model request runs.
+func killFirstRequest(h **realHome) func(int) {
+	return func(n int) {
+		if n != 1 {
+			return
+		}
+		pid, _ := strconv.Atoi(strings.TrimSpace((*h).read("pid")))
 		if pid > 0 {
 			_ = syscall.Kill(pid, syscall.SIGKILL)
 			time.Sleep(200 * time.Millisecond)
 		}
-	})
-	wrapper := h.runner("echo $$ > \"$DIR/pid\"\nexec '" + runner + "' \"$@\"\n")
-	out := run1(t, h.turn(wrapper, "hello"))
-	if out.Result != Ambiguous || !strings.Contains(out.Reason, "before it saved") {
+	}
+}
+
+// pidWrapper runs the real runner, its chat turns with their pid in
+// $DIR/pid.
+func (h *realHome) pidWrapper(runner string) string {
+	return h.script("case \" $* \" in *\" chat-turn \"*) echo $$ > \"$DIR/pid\";; esac\nexec '" + runner + "' \"$@\"\n")
+}
+
+func (h *realHome) threadBytes() string {
+	b, _ := os.ReadFile(threadFile(h.home, "thread-1"))
+	return string(b)
+}
+
+func count(items []string, item string) int {
+	n := 0
+	for _, it := range items {
+		if it == item {
+			n++
+		}
+	}
+	return n
+}
+
+// lastUser is the last user text block of the last model request.
+func (h *realHome) lastUserOfLastRequest() string {
+	h.mu.Lock()
+	body := h.requests[len(h.requests)-1]
+	h.mu.Unlock()
+	var req struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal([]byte(body), &req)
+	for i := len(req.Messages) - 1; i >= 0; i-- {
+		if req.Messages[i].Role == "user" {
+			return string(req.Messages[i].Content)
+		}
+	}
+	return ""
+}
+
+// A real runner killed after the go, while its model request runs (the
+// message is saved, the turn has no outcome): the same runner reconciles
+// under the lease and saves the turn's failure once; the input is
+// recorded. A plain retry is refused; reconciling again writes nothing
+// more; a rerun answers the saved message without sending it again, and
+// the thread holds the message once and one answer.
+func TestRealRunnerKilledDuringItsRequestIsRecordedAndRerunsOnce(t *testing.T) {
+	runner := realRunner(t)
+	var h *realHome
+	h = newRealHome(t, killFirstRequest(&h))
+	out := run1(t, h.turn(h.pidWrapper(runner), "hello"))
+	if out.Result != Recorded || !strings.Contains(out.Reason, "its failure was saved") {
 		t.Fatalf("%+v", out)
 	}
-	in := h.kept(StateAmbiguous)
-	if got := h.saved(); strings.Join(got, "|") != "user:hello" {
+	in := h.kept(StateRecorded)
+	if got := strings.Join(h.saved(), "|"); got != "user:hello|notice:turn_failed" {
 		t.Fatalf("saved %q", got)
-	}
-	if h.count() != 1 {
-		t.Fatalf("requests %d", h.count())
 	}
 	h.clean()
 	if _, err := Retry(context.Background(), h.turn(runner, ""), in.ID, false); err == nil {
-		t.Fatal("an ambiguous input was sent again")
+		t.Fatal("a recorded input was sent again without --rerun")
 	}
+	before := h.threadBytes()
+	for i := 0; i < 2; i++ {
+		again, err := Reconcile(context.Background(), Turn{Home: h.home, Runner: runner, Env: h.env}, in.ID)
+		if err != nil || again.Result != Recorded || strings.Contains(again.Reason, "its failure was saved") {
+			t.Fatalf("reconcile %d: %+v %v", i+1, again, err)
+		}
+	}
+	if h.threadBytes() != before || h.count() != 1 {
+		t.Fatalf("reconciling again changed the thread or ran a request (%d)", h.count())
+	}
+	rerun := h.turn(runner, "")
+	done, err := Retry(context.Background(), rerun, in.ID, true)
+	if err != nil || done.Result != Saved || done.FinalText != "ANSWER-2" {
+		t.Fatalf("%+v %v", done, err)
+	}
+	if !strings.Contains(h.lastUserOfLastRequest(), "hello") {
+		t.Fatalf("the rerun answered %s", h.lastUserOfLastRequest())
+	}
+	saved := h.saved()
+	if strings.Join(saved, "|") != "user:hello|notice:turn_failed|assistant:ANSWER-2" || count(saved, "user:hello") != 1 {
+		t.Fatalf("saved %q", saved)
+	}
+	if inputs, _ := Inputs(h.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+	h.clean()
+}
+
+// A runner that stops after the go before it saves the message (here a
+// stand-in that takes the go and exits; its reconcile is the real one):
+// nothing is in the thread, so nothing ran, and the input is not_started;
+// a retry sends it as a new message, saved once.
+func TestRealReconcileOfARunnerThatStoppedBeforeTheMessage(t *testing.T) {
+	runner := realRunner(t)
+	h := newRealHome(t, nil)
+	stops := h.script("case \" $* \" in *\" reconcile-turn \"*) exec '" + runner + "' \"$@\";; esac\n" + helloAndGo + "exit 3\n")
+	out := run1(t, h.turn(stops, "hello"))
+	if out.Result != NotStarted || !strings.Contains(out.Reason, "nothing of the turn ran") {
+		t.Fatalf("%+v", out)
+	}
+	in := h.kept(StateNotStarted)
+	if h.count() != 0 || len(h.saved()) != 0 {
+		t.Fatalf("requests %d, saved %q", h.count(), h.saved())
+	}
+	again, err := Retry(context.Background(), h.turn(runner, ""), in.ID, false)
+	if err != nil || again.Result != Saved {
+		t.Fatalf("%+v %v", again, err)
+	}
+	if got := strings.Join(h.saved(), "|"); got != "user:hello|assistant:ANSWER-1" {
+		t.Fatalf("saved %q", got)
+	}
+}
+
+// The answer is saved but the coordinator never learns it: the runner is
+// killed as it reports turn_finished, or the coordinator stops before it
+// removes the input (a pending input left behind). Reconciliation finds
+// the saved answer: the input is removed, nothing runs again, and the
+// thread holds one message and one answer.
+func TestRealReconcileFindsASavedAnswer(t *testing.T) {
+	runner := realRunner(t)
+	t.Run("runner killed at turn_finished", func(t *testing.T) {
+		h := newRealHome(t, nil)
+		killer := h.script("case \" $* \" in *\" chat-turn \"*) ;; *) exec '" + runner + "' \"$@\";; esac\n" +
+			"exec /usr/bin/python3 -c '\nimport os, signal, subprocess, sys\np = subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE, pass_fds=(3,))\nfor line in p.stdout:\n    if b\"turn_finished\" in line:\n        os.kill(p.pid, signal.SIGKILL)\n        os._exit(0)\n    sys.stdout.buffer.write(line); sys.stdout.flush()\n' '" + runner + "' \"$@\"\n")
+		out := run1(t, h.turn(killer, "hello"))
+		if out.Result != Saved || out.Status != "answered" || out.FinalText != "ANSWER-1" {
+			t.Fatalf("%+v", out)
+		}
+		if inputs, _ := Inputs(h.home); len(inputs) != 0 {
+			t.Fatalf("kept %+v", inputs)
+		}
+		if got := strings.Join(h.saved(), "|"); got != "user:hello|assistant:ANSWER-1" || h.count() != 1 {
+			t.Fatalf("saved %q, requests %d", got, h.count())
+		}
+		h.clean()
+	})
+	t.Run("coordinator stopped before cleanup", func(t *testing.T) {
+		h := newRealHome(t, nil)
+		if out := run1(t, h.turn(runner, "hello")); out.Result != Saved {
+			t.Fatalf("%+v", out)
+		}
+		since := 0
+		stamp := now()
+		left := Input{ID: "cafe", ThreadID: "thread-1", Root: h.root, Client: "service", Text: "hello",
+			State: StatePending, Runner: runner, SinceLines: &since, CreatedAt: stamp, UpdatedAt: stamp}
+		if err := save(h.home, left); err != nil {
+			t.Fatal(err)
+		}
+		before := h.threadBytes()
+		out, err := Reconcile(context.Background(), Turn{Home: h.home, Env: h.env}, "cafe")
+		if err != nil || out.Result != Saved || out.FinalText != "ANSWER-1" {
+			t.Fatalf("%+v %v", out, err)
+		}
+		if _, err := LoadInput(h.home, "cafe"); err == nil {
+			t.Fatal("the input is still kept")
+		}
+		if h.threadBytes() != before || h.count() != 1 {
+			t.Fatal("reconciling a saved answer changed the thread or ran a request")
+		}
+	})
+}
+
+// A rerun never answers another message: once a later message follows the
+// recorded one, the rerun is refused before it runs (no request, no
+// thread change). A runner that cannot reconcile (a protocol 2 build from
+// before reconcile-turn), and a thread that ends in a cut line, leave the
+// input ambiguous and the thread unchanged.
+func TestRealReconcileRefusesWhatItCannotTell(t *testing.T) {
+	runner := realRunner(t)
+	t.Run("a later message", func(t *testing.T) {
+		var h *realHome
+		h = newRealHome(t, killFirstRequest(&h))
+		in := run1(t, h.turn(h.pidWrapper(runner), "hello"))
+		if in.Result != Recorded {
+			t.Fatalf("%+v", in)
+		}
+		if out := run1(t, h.turn(runner, "LATER")); out.Result != Saved {
+			t.Fatalf("%+v", out)
+		}
+		before, requests := h.threadBytes(), h.count()
+		out, err := Retry(context.Background(), h.turn(runner, ""), in.Input, true)
+		if err != nil || out.Result != Recorded || !strings.Contains(out.Reason, "a later message follows") {
+			t.Fatalf("%+v %v", out, err)
+		}
+		if h.threadBytes() != before || h.count() != requests {
+			t.Fatal("a refused rerun changed the thread or ran a request")
+		}
+	})
+	t.Run("a runner that cannot reconcile", func(t *testing.T) {
+		old := os.Getenv(NoReconcileRunnerEnv)
+		if old == "" {
+			missing(t, NoReconcileRunnerEnv+" not set")
+		}
+		var h *realHome
+		h = newRealHome(t, killFirstRequest(&h))
+		out := run1(t, h.turn(h.pidWrapper(old), "hello"))
+		if out.Result != Ambiguous || !strings.Contains(out.Reason, "cannot reconcile") {
+			t.Fatalf("%+v", out)
+		}
+		in := h.kept(StateAmbiguous)
+		if got := strings.Join(h.saved(), "|"); got != "user:hello" {
+			t.Fatalf("saved %q", got)
+		}
+		if _, err := Retry(context.Background(), h.turn(runner, ""), in.ID, true); err == nil {
+			t.Fatal("an ambiguous input was sent again")
+		}
+		// A runner that can reconcile settles it later.
+		later, err := Reconcile(context.Background(), Turn{Home: h.home, Runner: runner, Env: h.env}, in.ID)
+		if err != nil || later.Result != Recorded {
+			t.Fatalf("%+v %v", later, err)
+		}
+	})
+	t.Run("a cut last line", func(t *testing.T) {
+		var h *realHome
+		h = newRealHome(t, killFirstRequest(&h))
+		in := run1(t, h.turn(h.pidWrapper(runner), "hello"))
+		f, err := os.OpenFile(threadFile(h.home, "thread-1"), os.O_APPEND|os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.WriteString(`{"type":"message","role":"assis`)
+		f.Close()
+		before := h.threadBytes()
+		out, err := Reconcile(context.Background(), Turn{Home: h.home, Runner: runner, Env: h.env}, in.Input)
+		if err != nil || out.Result != Ambiguous || !strings.Contains(out.Reason, "cut line") {
+			t.Fatalf("%+v %v", out, err)
+		}
+		if h.threadBytes() != before {
+			t.Fatal("reconcile wrote after a cut line")
+		}
+	})
 }
 
 // Real builds that do not speak protocol 2 never get the go: nothing runs

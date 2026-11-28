@@ -13,31 +13,45 @@ import (
 )
 
 // Input states. An input is written as StatePending before anything runs
-// and removed once the runner saved its turn; any other end keeps it.
+// and removed once its turn is saved with an answer or an outcome the
+// runner reported; any other end keeps it.
 const (
-	// StatePending: the coordinator took the input and had not finished
-	// with it. Read later, it means the coordinator stopped mid-turn, so
-	// it is as unclear as StateAmbiguous.
+	// StatePending: an attempt was under way. Read later, the coordinator
+	// stopped mid-attempt: Reconcile finds out what the thread holds.
 	StatePending = "pending"
-	// StateNotStarted: no runner got the go, so nothing ran and nothing
-	// was saved. Safe to submit again.
+	// StateNotStarted: the message is not in the thread and nothing of its
+	// turn ran. Retry sends it as a new message.
 	StateNotStarted = "not_started"
-	// StateAmbiguous: a runner may have started the turn and did not report
-	// it saved. The thread may hold the message or part of the turn.
+	// StateRecorded: the message is in the thread (the runner saved it),
+	// and its turn ended without an answer: a failure or an interruption
+	// is saved after it. Part of the turn (model requests, tools) may have
+	// run, so it is never run again on its own; Retry with rerun answers
+	// the saved message, without sending it again.
+	StateRecorded = "recorded"
+	// StateAmbiguous: the thread does not say what happened (a runner that
+	// skipped the check or cannot reconcile, a cut or unreadable thread
+	// line). Reconcile again with a runner that can, or Discard.
 	StateAmbiguous = "ambiguous"
 )
 
 // Input is one message the coordinator took, kept until a runner saved its
 // turn. The file holds the user's text, so only the user can read it.
 type Input struct {
-	ID        string `json:"id"`
-	ThreadID  string `json:"thread_id"`
-	Root      string `json:"root"`
-	Client    string `json:"client"`
-	Text      string `json:"text"`
-	State     string `json:"state"`
-	Reason    string `json:"reason,omitempty"`
-	Runner    string `json:"runner"`
+	ID       string `json:"id"`
+	ThreadID string `json:"thread_id"`
+	Root     string `json:"root"`
+	Client   string `json:"client"`
+	Text     string `json:"text"`
+	State    string `json:"state"`
+	Reason   string `json:"reason,omitempty"`
+	Runner   string `json:"runner"`
+	// SinceLines is the thread file's line count when the attempt that may
+	// record the message started (taken under the run lease, before the
+	// runner starts): the message, once saved, is the first user message
+	// after it. Absent: no runner was started for the input yet.
+	SinceLines *int `json:"since_lines,omitempty"`
+	// Rerun: the last attempt answered the saved message (no new message).
+	Rerun     bool   `json:"rerun,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 }
@@ -139,6 +153,17 @@ func Inputs(home string) ([]Input, error) {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
 	return out, errors.Join(errs...)
+}
+
+// Discard drops a kept input. It changes no thread.
+func Discard(home, id string) error {
+	if !validName(id) {
+		return fmt.Errorf("invalid input id %q", id)
+	}
+	if _, err := LoadInput(home, id); err != nil {
+		return err
+	}
+	return remove(home, id)
 }
 
 func remove(home, id string) error {

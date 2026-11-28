@@ -5,18 +5,22 @@
 // Usage:
 //
 //	zdx-go coordinator [--root ROOT] turn --thread ID [--runner PATH] [--client service|chat|acp] -p TEXT
-//	zdx-go coordinator [--root ROOT] turn --retry INPUT [--runner PATH] [--accept-ambiguous]
+//	zdx-go coordinator turn --retry INPUT [--runner PATH] [--rerun]
+//	zdx-go coordinator reconcile INPUT [--runner PATH]
 //	zdx-go coordinator inputs
+//	zdx-go coordinator discard INPUT
 //
 // The ZDX home is $ZDX_HOME, else ~/.zdx. The runner is --runner, else
-// $ZDX_COORDINATOR_RUNNER: an absolute path, never looked up on PATH.
+// $ZDX_COORDINATOR_RUNNER (for a retry or reconcile, else the input's own):
+// an absolute path, never looked up on PATH.
 //
 // `turn` prints one JSON line per agent event ({"event": …}), then one
-// {"outcome": …} line. Exit status: 0 saved, 3 not started (the input is
-// kept and can be retried), 4 ambiguous (kept, never retried on its own),
-// 2 invalid request or refused retry (nothing kept or changed), 1 other
-// error. `inputs` prints one JSON
-// line per kept input.
+// {"outcome": …} line; `reconcile` prints the outcome line only. Exit
+// status: 0 saved, 3 not started (kept; --retry sends it as a new message),
+// 5 recorded (kept; its message is saved without an answer, and --retry
+// --rerun answers it again), 4 ambiguous (kept; reconcile it, or discard
+// it), 2 invalid or refused request (nothing kept or changed), 1 other
+// error. `inputs` prints one JSON line per kept input.
 package cli
 
 import (
@@ -85,6 +89,18 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 		return 0
 	case "turn":
 		return turn(ctx, rest[1:], *root, zdxHome, stdout, stderr, lookup)
+	case "reconcile":
+		return reconcile(ctx, rest[1:], zdxHome, stdout, stderr, lookup)
+	case "discard":
+		if len(rest) != 2 {
+			fmt.Fprintln(stderr, "usage: zdx-go coordinator discard INPUT")
+			return 2
+		}
+		if err := coordinator.Discard(zdxHome, rest[1]); err != nil {
+			fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+			return 2
+		}
+		return 0
 	}
 	fmt.Fprintf(stderr, "zdx-go coordinator: unknown command %q\n", rest[0])
 	return 2
@@ -98,7 +114,7 @@ func turn(ctx context.Context, args []string, root, zdxHome string, stdout, stde
 	runner := fs.String("runner", "", "absolute path of the pinned zdx runner (default $"+RunnerEnv+")")
 	client := fs.String("client", "service", "instruction layer: service, chat, or acp")
 	retry := fs.String("retry", "", "send a kept input again")
-	acceptAmbiguous := fs.Bool("accept-ambiguous", false, "with --retry: send an input whose turn may have run already")
+	rerun := fs.Bool("rerun", false, "with --retry of a recorded input: answer its saved message again (tools may run twice)")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -122,7 +138,7 @@ func turn(ctx context.Context, args []string, root, zdxHome string, stdout, stde
 	var out coordinator.Outcome
 	var err error
 	if *retry != "" {
-		out, err = coordinator.Retry(ctx, t, *retry, *acceptAmbiguous)
+		out, err = coordinator.Retry(ctx, t, *retry, *rerun)
 	} else {
 		if *runner == "" {
 			fmt.Fprintf(stderr, "zdx-go coordinator: no runner: pass --runner or set $%s\n", RunnerEnv)
@@ -134,15 +150,48 @@ func turn(ctx context.Context, args []string, root, zdxHome string, stdout, stde
 		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
 		return 2
 	}
+	return report(enc, stderr, out)
+}
+
+func reconcile(ctx context.Context, args []string, zdxHome string, stdout, stderr io.Writer, lookup func(string) (string, bool)) int {
+	fs := flag.NewFlagSet("reconcile", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	runner := fs.String("runner", "", "absolute path of the zdx runner that reconciles (default $"+RunnerEnv+", else the input's)")
+	if len(args) == 0 {
+		fmt.Fprintln(stderr, "usage: zdx-go coordinator reconcile INPUT [--runner PATH]")
+		return 2
+	}
+	id := args[0]
+	if err := fs.Parse(args[1:]); err != nil {
+		return 2
+	}
+	if *runner == "" {
+		*runner, _ = lookup(RunnerEnv)
+	}
+	out, err := coordinator.Reconcile(ctx, coordinator.Turn{Home: zdxHome, Runner: *runner}, id)
+	if err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 2
+	}
+	enc := json.NewEncoder(stdout)
+	enc.SetEscapeHTML(false)
+	return report(enc, stderr, out)
+}
+
+// report prints the outcome line and says what to do with a kept input.
+func report(enc *json.Encoder, stderr io.Writer, out coordinator.Outcome) int {
 	_ = enc.Encode(map[string]coordinator.Outcome{"outcome": out})
 	switch out.Result {
 	case coordinator.Saved:
 		return 0
 	case coordinator.NotStarted:
-		fmt.Fprintf(stderr, "zdx-go coordinator: the turn did not start: %s\nThe message is kept as input %s; send it again with: zdx-go coordinator turn --retry %s --runner PATH\n", out.Reason, out.Input, out.Input)
+		fmt.Fprintf(stderr, "zdx-go coordinator: the turn did not start: %s\nThe message is kept as input %s; send it again with: zdx-go coordinator turn --retry %s\n", out.Reason, out.Input, out.Input)
 		return 3
+	case coordinator.Recorded:
+		fmt.Fprintf(stderr, "zdx-go coordinator: %s\nInput %s is kept; answer the saved message again with: zdx-go coordinator turn --retry %s --rerun\n", out.Reason, out.Input, out.Input)
+		return 5
 	default:
-		fmt.Fprintf(stderr, "zdx-go coordinator: the turn may have run and was not saved: %s\nThe message is kept as input %s; check its thread before sending it again (--retry %s --accept-ambiguous)\n", out.Reason, out.Input, out.Input)
+		fmt.Fprintf(stderr, "zdx-go coordinator: what happened to the turn is unknown: %s\nInput %s is kept; reconcile it with a runner that can (zdx-go coordinator reconcile %s --runner PATH), or discard it\n", out.Reason, out.Input, out.Input)
 		return 4
 	}
 }

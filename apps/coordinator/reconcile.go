@@ -1,0 +1,184 @@
+package coordinator
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"time"
+)
+
+// ReconcileTimeout bounds one `zdx engine reconcile-turn`.
+const ReconcileTimeout = 30 * time.Second
+
+// Reconciled is what `zdx engine reconcile-turn` found (child_turn.rs
+// `Reconciled`). The runner reads the thread under the lease the
+// coordinator passes and saves a failure after a message whose turn has
+// no outcome; it never runs a turn.
+type Reconciled struct {
+	Protocol     int    `json:"protocol"`
+	State        string `json:"state"`
+	WroteFailure bool   `json:"wrote_failure"`
+	LastUser     bool   `json:"last_user"`
+	FinalText    string `json:"final_text"`
+	Reason       string `json:"reason"`
+}
+
+// Reconciled states.
+const (
+	recNotRecorded = "not_recorded"
+	recAnswered    = "answered"
+	recFailed      = "failed"
+	recInterrupted = "interrupted"
+	recSuperseded  = "superseded"
+	recUnknown     = "unknown"
+)
+
+func threadFile(home, threadID string) string {
+	return filepath.Join(home, "threads", threadID+".jsonl")
+}
+
+// countLines counts the thread file's lines as Rust's child_turn
+// `line_count` does: every '\n'-ended line, and a cut last one. A missing
+// file has none.
+func countLines(path string) (int, error) {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	n := bytes.Count(data, []byte{'\n'})
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		n++
+	}
+	return n, nil
+}
+
+// reconcileLocked asks the runner what the thread holds for in's message,
+// under lease (held by the caller). An error means it could not tell.
+func reconcileLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Reconciled, error) {
+	if in.SinceLines == nil {
+		return Reconciled{}, errors.New("no attempt started for this input")
+	}
+	if err := runnable(t.Runner); err != nil {
+		return Reconciled{}, err
+	}
+	files, err := writeTurnFiles(t.Home, childInput{Text: in.Text, Images: []struct{}{}, ConfigRoot: in.Root, Client: in.Client})
+	if err != nil {
+		return Reconciled{}, err
+	}
+	defer files.remove()
+	ctx, cancel := context.WithTimeout(ctx, ReconcileTimeout)
+	defer cancel()
+	cmd := exec.Command(t.Runner,
+		"--root", in.Root, "engine", "reconcile-turn",
+		"--thread", in.ThreadID,
+		"--input", files.input,
+		"--since-lines", strconv.Itoa(*in.SinceLines),
+		"--run-lease-fd", "3",
+		"--protocol", strconv.Itoa(Protocol))
+	cmd.Dir = in.Root
+	cmd.Env = runnerEnv(t)
+	cmd.ExtraFiles = []*os.File{lease}
+	var stdout bytes.Buffer
+	stderr := &tail{}
+	cmd.Stdout, cmd.Stderr = &stdout, stderr
+	prepare(cmd)
+	if err := cmd.Start(); err != nil {
+		return Reconciled{}, fmt.Errorf("start the runner: %w", err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- cmd.Wait() }()
+	select {
+	case err = <-waited:
+	case <-ctx.Done():
+		kill(cmd)
+		<-waited
+		return Reconciled{}, errors.New("the runner did not reconcile in time")
+	}
+	if err != nil {
+		return Reconciled{}, fmt.Errorf("the runner cannot reconcile: %v: %s", err, stderr.lines(3))
+	}
+	var line struct {
+		Reconciled *Reconciled `json:"reconciled"`
+	}
+	if json.Unmarshal(bytes.TrimSpace(stdout.Bytes()), &line) != nil || line.Reconciled == nil {
+		return Reconciled{}, errors.New("the runner's reconcile answer cannot be read")
+	}
+	rec := *line.Reconciled
+	if rec.Protocol != Protocol {
+		return Reconciled{}, fmt.Errorf("the runner reconciled with child protocol %d, this coordinator %d", rec.Protocol, Protocol)
+	}
+	switch rec.State {
+	case recNotRecorded, recAnswered, recFailed, recInterrupted, recSuperseded, recUnknown:
+	default:
+		return Reconciled{}, fmt.Errorf("the runner reconciled to an unknown state %q", rec.State)
+	}
+	return rec, nil
+}
+
+// settle records what reconciliation found. messageSaved: an earlier
+// attempt saved the message, so it cannot be missing now.
+func settle(t Turn, in Input, rec Reconciled, err error, messageSaved bool) Outcome {
+	if err != nil {
+		return keep(t, in, StateAmbiguous, "could not reconcile the turn: "+err.Error())
+	}
+	switch rec.State {
+	case recNotRecorded:
+		if messageSaved {
+			return keep(t, in, StateAmbiguous, "the saved message is no longer where it was in the thread")
+		}
+		return keep(t, in, StateNotStarted, "the runner stopped before it saved the message; nothing of the turn ran")
+	case recAnswered:
+		return saved(t, in, &finished{Status: struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		}{Status: "answered"}, FinalText: rec.FinalText})
+	case recFailed, recInterrupted, recSuperseded:
+		reason := "the message is saved and its turn ended " + rec.State + " without an answer; part of it may have run"
+		if rec.WroteFailure {
+			reason = "the message is saved; the runner stopped before the turn's outcome, so its failure was saved; part of the turn may have run"
+		}
+		if !rec.LastUser {
+			reason += "; a later message follows it, so a rerun would answer that one"
+		}
+		return keep(t, in, StateRecorded, reason)
+	}
+	return keep(t, in, StateAmbiguous, "the thread does not say what happened: "+rec.Reason)
+}
+
+// Reconcile finds out what happened to a kept input whose attempt ended
+// without a saved outcome (pending or ambiguous), with runner (or the one
+// it was taken with), under the thread's run lease. It never runs a turn;
+// it may save the turn's failure after its saved message. Calling it
+// again changes nothing more.
+func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
+	in, err := LoadInput(t.Home, id)
+	if err != nil {
+		return Outcome{}, err
+	}
+	if in.State == StateNotStarted {
+		return Outcome{Result: NotStarted, Reason: in.Reason, Input: in.ID}, nil
+	}
+	if in.SinceLines == nil {
+		// The runner starts only after since_lines is saved.
+		return keep(t, in, StateNotStarted, "no runner was started for it"), nil
+	}
+	if t.Runner == "" {
+		t.Runner = in.Runner
+	}
+	lease, err := lockLease(t.Home, in.ThreadID)
+	if err != nil {
+		return Outcome{}, fmt.Errorf("thread %s: %w", in.ThreadID, err)
+	}
+	defer lease.Close()
+	rec, err := reconcileLocked(ctx, t, in, lease)
+	return settle(t, in, rec, err, in.State == StateRecorded || in.Rerun), nil
+}

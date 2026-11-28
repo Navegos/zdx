@@ -51,11 +51,30 @@ func newFixture(t *testing.T) *fixture {
 }
 
 // runner writes a fake runner script; $DIR is the fixture's scratch
-// directory, and the script records its arguments in $DIR/args.
+// directory, and the script records its arguments in $DIR/args. Its
+// `reconcile-turn` fails (an old build), unless runnerWith gives one.
 func (f *fixture) runner(body string) string {
+	return f.runnerWith(body, "echo \"error: unrecognized subcommand 'reconcile-turn'\" >&2\nexit 2\n")
+}
+
+// script writes a runner script that is only body ($DIR set).
+func (f *fixture) script(body string) string {
 	f.t.Helper()
 	path := filepath.Join(f.dir, "zdx")
-	script := "#!/bin/sh\nDIR='" + f.dir + "'\nprintf '%s\\n' \"$@\" > \"$DIR/args\"\n" + body
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nDIR='"+f.dir+"'\n"+body), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	return path
+}
+
+// runnerWith is runner with a `reconcile-turn` body; it records its
+// arguments in $DIR/rargs and its input file in $DIR/rinput.json.
+func (f *fixture) runnerWith(body, reconcile string) string {
+	f.t.Helper()
+	path := filepath.Join(f.dir, "zdx")
+	script := "#!/bin/sh\nDIR='" + f.dir + "'\ncase \" $* \" in *\" reconcile-turn \"*)\n" +
+		"printf '%s\\n' \"$@\" > \"$DIR/rargs\"\ncp \"$(sed -n '/^--input$/{n;p;}' \"$DIR/rargs\")\" \"$DIR/rinput.json\"\n" +
+		reconcile + "\nexit 0;;\nesac\nprintf '%s\\n' \"$@\" > \"$DIR/args\"\n" + body
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		f.t.Fatal(err)
 	}
@@ -227,8 +246,9 @@ cp "$input" "$DIR/input.json"
 
 // After the go: turn_finished then an exit without "persisted" is the
 // saved outcome (protocol 2 sends it only once the turn is on disk); an
-// exit before turn_finished may have run part of the turn (ambiguous); a
-// turn line before the hello is unchecked (ambiguous). None is retried.
+// exit before turn_finished with a runner that cannot reconcile, and a turn
+// line before the hello (never reconciled with that runner), stay
+// ambiguous. Neither is sent again: a retry asks for a reconcile.
 func TestEndsAfterTheGo(t *testing.T) {
 	cases := map[string]struct {
 		body   string
@@ -236,7 +256,7 @@ func TestEndsAfterTheGo(t *testing.T) {
 		reason string
 	}{
 		"finished, no persisted": {body: helloAndGo + "printf '%s\\n' '" + finishedLine + "'\nkill -9 $$\n", result: Saved},
-		"dies after the go":      {body: helloAndGo + "echo 'synthetic crash' >&2\nexit 3\n", result: Ambiguous, reason: "synthetic crash"},
+		"dies after the go":      {body: helloAndGo + "echo 'synthetic crash' >&2\nexit 3\n", result: Ambiguous, reason: "cannot reconcile"},
 		"line before hello":      {body: "printf '%s\\n' '{\"event\":{\"type\":\"assistant_delta\",\"text\":\"x\"}}'\nsleep 5\n", result: Ambiguous, reason: "before its hello"},
 	}
 	for name, c := range cases {
@@ -251,7 +271,7 @@ func TestEndsAfterTheGo(t *testing.T) {
 				if in.Retryable() {
 					t.Fatal("an ambiguous input is retryable")
 				}
-				if _, err := Retry(context.Background(), f.turn(""), in.ID, false); err == nil || !strings.Contains(err.Error(), "may have run") {
+				if _, err := Retry(context.Background(), f.turn(""), in.ID, true); err == nil || !strings.Contains(err.Error(), "reconcile it first") {
 					t.Fatalf("retry of an ambiguous input: %v", err)
 				}
 			}
@@ -373,5 +393,189 @@ func TestGoWriteToAGoneReaderWroteNothing(t *testing.T) {
 	n, err := w.Write(goLine)
 	if !nothingWritten(n, err) {
 		t.Fatalf("n=%d err=%v (EPIPE %v)", n, err, syscall.EPIPE)
+	}
+}
+
+// reconciled is a fake runner's reconcile answer.
+func reconciled(state string, wrote, lastUser bool, protocol int) string {
+	line, _ := json.Marshal(map[string]any{"reconciled": map[string]any{
+		"protocol": protocol, "state": state, "wrote_failure": wrote, "last_user": lastUser, "final_text": "SAVED-ANSWER", "reason": "synthetic",
+	}})
+	return "printf '%s\\n' '" + string(line) + "'"
+}
+
+const diesAfterTheGo = helloAndGo + "exit 3\n"
+
+// A runner that stopped after the go reconciles the thread under the
+// lease, with the line count the thread had before the runner started; the
+// coordinator keeps what it found and runs nothing more.
+func TestARunnerThatStoppedAfterTheGoIsReconciled(t *testing.T) {
+	cases := map[string]struct {
+		reconcile string
+		result    string
+		reason    string
+	}{
+		"nothing saved":     {reconciled("not_recorded", false, true, 2), NotStarted, "nothing of the turn ran"},
+		"answer saved":      {reconciled("answered", false, true, 2), Saved, ""},
+		"message saved":     {reconciled("failed", true, true, 2), Recorded, "its failure was saved"},
+		"failure saved":     {reconciled("failed", false, true, 2), Recorded, "ended failed"},
+		"later message":     {reconciled("superseded", false, false, 2), Recorded, "a later message follows"},
+		"thread unclear":    {reconciled("unknown", false, false, 2), Ambiguous, "does not say"},
+		"other protocol":    {reconciled("answered", false, true, 1), Ambiguous, "child protocol 1"},
+		"unknown state":     {reconciled("from_the_future", false, true, 2), Ambiguous, "unknown state"},
+		"unreadable answer": {"echo nonsense", Ambiguous, "cannot be read"},
+		"cannot reconcile":  {"exit 2", Ambiguous, "cannot reconcile"},
+	}
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			threads := filepath.Join(f.home, "threads")
+			if err := os.MkdirAll(threads, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			// Two whole lines and a cut one: three, as Rust counts them.
+			if err := os.WriteFile(filepath.Join(threads, "thread-1.jsonl"), []byte("{}\n{}\n{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := run1(t, f.turn(f.runnerWith(diesAfterTheGo, c.reconcile)))
+			if out.Result != c.result || !strings.Contains(out.Reason, c.reason) {
+				t.Fatalf("outcome %+v, want %s with %q", out, c.result, c.reason)
+			}
+			rargs := strings.Split(strings.TrimSpace(f.read("rargs")), "\n")
+			want := []string{"--root", f.root, "engine", "reconcile-turn", "--thread", "thread-1", "--input"}
+			if len(rargs) != 14 || strings.Join(rargs[:7], " ") != strings.Join(want, " ") ||
+				rargs[8] != "--since-lines" || rargs[9] != "3" || rargs[10] != "--run-lease-fd" || rargs[11] != "3" || rargs[13] != "2" {
+				t.Fatalf("reconcile args %q", rargs)
+			}
+			if !strings.Contains(f.read("rinput.json"), `"text":"hello"`) {
+				t.Fatalf("reconcile input %s", f.read("rinput.json"))
+			}
+			inputs, _ := Inputs(f.home)
+			if c.result == Saved {
+				if len(inputs) != 0 || out.FinalText != "SAVED-ANSWER" || out.Status != "answered" {
+					t.Fatalf("a saved answer keeps no input: %+v %+v", inputs, out)
+				}
+			} else {
+				in := f.kept(c.result)
+				if in.SinceLines == nil || *in.SinceLines != 3 {
+					t.Fatalf("since %v", in.SinceLines)
+				}
+			}
+			f.clean()
+		})
+	}
+}
+
+// A recorded input is answered again only with rerun, and only after the
+// runner confirms under the lease that its message is the thread's last
+// one without an answer: the rerun sends no message (rerun: true, no
+// text). Otherwise nothing runs.
+func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T) {
+	record := func(f *fixture) Input {
+		run1(t, f.turn(f.runnerWith(diesAfterTheGo, reconciled("failed", true, true, 2))))
+		in := f.kept(StateRecorded)
+		os.Remove(filepath.Join(f.dir, "args"))
+		return in
+	}
+	saves := helloAndGo + "input=$(sed -n '/^--input$/{n;p;}' \"$DIR/args\")\ncp \"$input\" \"$DIR/input.json\"\nprintf '%s\\n' '" + finishedLine + "' '\"persisted\"'\n"
+
+	t.Run("without rerun", func(t *testing.T) {
+		f := newFixture(t)
+		in := record(f)
+		if _, err := Retry(context.Background(), f.turn(""), in.ID, false); err == nil || !strings.Contains(err.Error(), "--rerun") {
+			t.Fatalf("%v", err)
+		}
+		f.kept(StateRecorded)
+	})
+	t.Run("last and unanswered", func(t *testing.T) {
+		f := newFixture(t)
+		in := record(f)
+		out, err := Retry(context.Background(), f.turn(f.runnerWith(saves, reconciled("failed", false, true, 2))), in.ID, true)
+		if err != nil || out.Result != Saved || out.FinalText != "FAKE" {
+			t.Fatalf("%+v %v", out, err)
+		}
+		var input map[string]any
+		_ = json.Unmarshal([]byte(f.read("input.json")), &input)
+		if input["rerun"] != true || input["text"] != "" {
+			t.Fatalf("rerun input %v", input)
+		}
+		if !strings.Contains(f.read("rinput.json"), `"text":"hello"`) {
+			t.Fatal("the check did not name the saved message")
+		}
+		if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+			t.Fatalf("kept %+v", inputs)
+		}
+	})
+	for name, c := range map[string]struct {
+		reconcile string
+		result    string
+	}{
+		"a later message":  {reconciled("failed", false, false, 2), Recorded},
+		"already answered": {reconciled("answered", false, true, 2), Saved},
+		"thread unclear":   {reconciled("unknown", false, false, 2), Ambiguous},
+		"cannot check":     {"exit 2", Recorded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			in := record(f)
+			out, err := Retry(context.Background(), f.turn(f.runnerWith(saves, c.reconcile)), in.ID, true)
+			if err != nil || out.Result != c.result {
+				t.Fatalf("%+v %v", out, err)
+			}
+			if f.exists("args") {
+				t.Fatal("the rerun ran")
+			}
+			if c.result != Saved {
+				f.kept(c.result)
+			}
+		})
+	}
+}
+
+// Reconcile of an input whose coordinator stopped mid-attempt: without a
+// line count, no runner was started, so nothing ran (no runner needed);
+// with one, the runner reconciles. A failed turn the runner saved keeps
+// the input as recorded; Discard drops an input and changes no thread.
+func TestReconcileAndDiscard(t *testing.T) {
+	f := newFixture(t)
+	stamp := now()
+	early := Input{ID: "aaaa", ThreadID: "thread-1", Root: f.root, Client: "service", Text: "hello", State: StatePending, Runner: "/absent", CreatedAt: stamp, UpdatedAt: stamp}
+	if err := save(f.home, early); err != nil {
+		t.Fatal(err)
+	}
+	out, err := Reconcile(context.Background(), Turn{Home: f.home}, "aaaa")
+	if err != nil || out.Result != NotStarted {
+		t.Fatalf("%+v %v", out, err)
+	}
+	since := 0
+	late := early
+	late.ID, late.SinceLines = "bbbb", &since
+	if err := save(f.home, late); err != nil {
+		t.Fatal(err)
+	}
+	runner := f.runnerWith("exit 0\n", reconciled("answered", false, true, 2))
+	out, err = Reconcile(context.Background(), Turn{Home: f.home, Runner: runner}, "bbbb")
+	if err != nil || out.Result != Saved {
+		t.Fatalf("%+v %v", out, err)
+	}
+	if _, err := LoadInput(f.home, "bbbb"); err == nil {
+		t.Fatal("a reconciled answer keeps its input")
+	}
+	failedLine := `{"event":{"type":"turn_finished","status":{"status":"failed","message":"synthetic provider error"},"final_text":"","messages":[],"prior_message_count":0}}`
+	out = run1(t, f.turn(f.runner(helloAndGo+"printf '%s\\n' '"+failedLine+"' '\"persisted\"'\n")))
+	if out.Result != Recorded || out.Status != "failed" || !strings.Contains(out.Reason, "synthetic provider error") {
+		t.Fatalf("%+v", out)
+	}
+	inputs, _ := Inputs(f.home)
+	for _, in := range inputs {
+		if err := Discard(f.home, in.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("kept %+v", inputs)
+	}
+	if Discard(f.home, "../x") == nil {
+		t.Fatal("discarded an invalid id")
 	}
 }
