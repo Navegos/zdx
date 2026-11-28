@@ -7,12 +7,15 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
+	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
 )
 
 // orchestratorTools are the tool names a model request offers, lowercased.
@@ -64,9 +67,8 @@ func threadMessages(r *realRust, thread, role string) []string {
 // model; its result comes back to the orchestrator thread as a
 // `[worker update]` turn of its own, routed to the topic, held for the
 // renderer, and delivered there once. Against the Rust service and the Go
-// coordinator; under the coordinator its turns run through its runner, its
-// workers are its own processes, and the model is offered only the thread
-// controls it serves.
+// coordinator; under the coordinator its turns run through its runner and
+// its workers are its own processes.
 func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 	var r *realRust
 	root := ""
@@ -163,14 +165,9 @@ func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 		t.Fatalf("the update names the worker and its answer:\n%.3000s", update)
 	}
 	tools := orchestratorTools(first)
-	if !tools["create_thread"] || !tools["get_thread_status"] {
-		t.Fatalf("the served thread controls are offered: %v", tools)
-	}
-	if r.coordinator != "" {
-		for _, unserved := range []string{"send_thread_message", "update_thread", "remove_thread_prompt", "cancel_thread"} {
-			if tools[unserved] {
-				t.Fatalf("the coordinator does not offer %s: %v", unserved, tools)
-			}
+	for _, control := range []string{"create_thread", "send_thread_message", "get_thread_status", "update_thread", "remove_thread_prompt", "cancel_thread"} {
+		if !tools[control] {
+			t.Fatalf("the thread control %s is offered: %v", control, tools)
 		}
 	}
 
@@ -223,4 +220,396 @@ func (r *realRust) requireSentIn(text string, chat, topic int64) {
 		}
 	}
 	r.t.Fatalf("no sendMessage starting with %q", text)
+}
+
+// startOrchestrator starts a real service with reply, sets *dst (reply may
+// read it), and creates realThread as an orchestrator thread (its setup
+// turn answered "OK").
+func startOrchestrator(t *testing.T, dst **realRust, reply providerReply) *realRust {
+	t.Helper()
+	r := startRealRust(t, reply)
+	*dst = r
+	r.requireHolds()
+	threadID := realThread
+	setup := engine.Submit{ThreadID: &threadID, Root: r.h.RootForChat(-100), Text: "setup"}
+	if r.coordinator == "" {
+		m := mockModel
+		setup.Model = &m
+	}
+	sub, err := r.eng.SubmitFollow(context.Background(), setup)
+	if err != nil {
+		t.Fatalf("create the orchestrator thread: %v\n%s", err, r.log())
+	}
+	for range sub.Turn.Events {
+	}
+	sub.Turn.Wait()
+	r.waitFor("setup settled", 20*time.Second, func() bool { return r.settled(realThread) })
+	return r
+}
+
+// lastToolResult is the JSON of the tool result in a request's last
+// message, or nil.
+func lastToolResult(body string) map[string]any {
+	var req struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if json.Unmarshal([]byte(body), &req) != nil || len(req.Messages) == 0 {
+		return nil
+	}
+	var blocks []map[string]any
+	_ = json.Unmarshal(req.Messages[len(req.Messages)-1].Content, &blocks)
+	for _, b := range blocks {
+		if b["type"] != "tool_result" {
+			continue
+		}
+		text := ""
+		switch c := b["content"].(type) {
+		case string:
+			text = c
+		case []any:
+			for _, part := range c {
+				if m, ok := part.(map[string]any); ok {
+					s, _ := m["text"].(string)
+					text += s
+				}
+			}
+		}
+		var out map[string]any
+		if json.Unmarshal([]byte(text), &out) == nil {
+			return out
+		}
+	}
+	return nil
+}
+
+func dig(v any, keys ...string) any {
+	for _, k := range keys {
+		m, ok := v.(map[string]any)
+		if !ok {
+			return nil
+		}
+		v = m[k]
+	}
+	return v
+}
+
+// The six thread controls on one real worker, the same steps against the
+// Rust service and the Go coordinator. Turn 1, while the worker's first
+// prompt runs: Get_Thread_Status, Send_Thread_Message twice (both wait),
+// a steer, Remove_Thread_Prompt (the second message), and Cancel_Thread.
+// The worker's first prompt is stopped and the waiting ones never run; its
+// cancelled result comes back as one update turn; turn 2 renames it with
+// Update_Thread. The steer differs only where the runners do: the Rust
+// service's local worker takes it into the running turn (in_turn), the
+// coordinator's queues it (unsupported_runner); the cancel drops it either
+// way.
+func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
+	var r *realRust
+	root := ""
+	var mu sync.Mutex
+	results := map[string]map[string]any{}
+	var order []string
+	worker := func() string {
+		id, _ := dig(results["toolu_create"], "data", "thread_id").(string)
+		return id
+	}
+	startOrchestrator(t, &r, func(ctx context.Context, n int, w http.ResponseWriter) {
+		r.mu.Lock()
+		body := r.requests[n]
+		r.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, text, isResult := lastTurn(body)
+		if !strings.Contains(body, "ZDX Orchestrator") {
+			// The worker's first prompt runs until Cancel_Thread stops it.
+			select {
+			case <-ctx.Done():
+			case <-time.After(45 * time.Second):
+				io.WriteString(w, sse("WORKER-NEVER"))
+			}
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		last := ""
+		if isResult {
+			for _, id := range []string{"toolu_create", "toolu_status", "toolu_send1", "toolu_send2", "toolu_steer", "toolu_remove", "toolu_cancel", "toolu_rename"} {
+				if strings.Contains(body, `"`+id+`"`) {
+					last = id
+				}
+			}
+			if _, seen := results[last]; !seen && last != "" {
+				results[last] = lastToolResult(body)
+				order = append(order, last)
+			}
+		}
+		call := func(id, name string, input any) {
+			data, _ := json.Marshal(input)
+			io.WriteString(w, sseToolUse(id, name, string(data)))
+		}
+		switch {
+		case !isResult && strings.Contains(text, "please rename it"):
+			call("toolu_rename", "Update_Thread", map[string]any{"thread_id": worker(), "title": "renamed worker"})
+		case last == "toolu_rename":
+			io.WriteString(w, sse("RENAMED"))
+		case !isResult && strings.Contains(text, "[worker update]"):
+			io.WriteString(w, sse("UPDATE-SEEN"))
+		case last == "toolu_cancel":
+			io.WriteString(w, sse("SIX-DONE"))
+		case last == "toolu_remove":
+			call("toolu_cancel", "Cancel_Thread", map[string]any{"thread_id": worker()})
+		case last == "toolu_steer":
+			queue, _ := dig(results["toolu_send1"], "data", "worker", "queue").([]any)
+			second := dig(queue[len(queue)-1], "prompt_id")
+			call("toolu_remove", "Remove_Thread_Prompt", map[string]any{"thread_id": worker(), "prompt_id": fmt.Sprint(second)})
+		case last == "toolu_send2":
+			call("toolu_steer", "Send_Thread_Message", map[string]any{"thread_id": worker(), "message": "STEER-NOTE", "delivery": "steer"})
+		case last == "toolu_send1":
+			call("toolu_send2", "Send_Thread_Message", map[string]any{"thread_id": worker(), "message": "THIRD-PROMPT"})
+		case last == "toolu_status":
+			call("toolu_send1", "Send_Thread_Message", map[string]any{"thread_id": worker(), "message": "SECOND-PROMPT"})
+		case last == "toolu_create":
+			// Status once the worker's first prompt runs.
+			call("toolu_status", "Get_Thread_Status", map[string]any{"thread_id": worker()})
+		case !isResult && strings.Contains(text, "please use the controls"):
+			call("toolu_create", "Create_Thread", map[string]any{"prompt": "SLOW-TASK", "title": "six worker", "model": mockModel, "root": root})
+		default:
+			io.WriteString(w, sse("OK"))
+		}
+	})
+	root = r.h.RootForChat(-100)
+	r.h.Dispatch(context.Background(), userMessage(t, 42, "please use the controls"))
+	r.waitFor("the turn's answer", 60*time.Second, func() bool { return r.sent("SIX-DONE") })
+	r.waitFor("the cancelled worker's update", 60*time.Second, func() bool { return r.sent("UPDATE-SEEN") })
+	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Dispatch(context.Background(), userMessage(t, 43, "please rename it"))
+	r.waitFor("renamed", 30*time.Second, func() bool { return r.sent("RENAMED") })
+	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{"toolu_create", "toolu_status", "toolu_send1", "toolu_send2", "toolu_steer", "toolu_remove", "toolu_cancel", "toolu_rename"}
+	if strings.Join(order, ",") != strings.Join(want, ",") {
+		t.Fatalf("each control answered once, in order: %v", order)
+	}
+	for _, id := range want {
+		if results[id]["ok"] != true {
+			t.Fatalf("%s: %v", id, results[id])
+		}
+	}
+	id := worker()
+	queueOf := func(step string) []string {
+		var texts []string
+		queue, _ := dig(results[step], "data", "worker", "queue").([]any)
+		for _, p := range queue {
+			s, _ := dig(p, "prompt").(string)
+			texts = append(texts, s[strings.LastIndex(s, "\n")+1:])
+		}
+		return texts
+	}
+	if st := dig(results["toolu_status"], "data", "worker", "status"); st != "running" || len(queueOf("toolu_status")) != 0 {
+		t.Fatalf("Get_Thread_Status sees the first prompt running: %v", results["toolu_status"])
+	}
+	if q := queueOf("toolu_send2"); strings.Join(q, ",") != "SECOND-PROMPT,THIRD-PROMPT" {
+		t.Fatalf("both messages wait, in order: %q", q)
+	}
+	steer := results["toolu_steer"]
+	switch {
+	case r.coordinator != "":
+		if dig(steer, "data", "outcome") != "queued" || dig(steer, "data", "reason") != "unsupported_runner" {
+			t.Fatalf("the coordinator queues a steer: %v", steer)
+		}
+	default:
+		if dig(steer, "data", "outcome") != "in_turn" {
+			t.Fatalf("the Rust service's local worker takes a steer: %v", steer)
+		}
+	}
+	if removed := dig(results["toolu_remove"], "data", "removed", "prompt"); !strings.HasSuffix(fmt.Sprint(removed), "SECOND-PROMPT") {
+		t.Fatalf("the second message is removed: %v", results["toolu_remove"])
+	}
+	if q := queueOf("toolu_cancel"); len(q) != 0 {
+		t.Fatalf("cancel clears the queue: %q", q)
+	}
+	if dig(results["toolu_rename"], "data", "title") != "renamed worker" || r.events(id, "meta")[0]["title"] != "renamed worker" {
+		t.Fatalf("the worker is renamed: %v", results["toolu_rename"])
+	}
+
+	// The worker ran only its first prompt (saved or not, by when the
+	// stop came), and never answered it.
+	if u, a := threadMessages(r, id, "user"), threadMessages(r, id, "assistant"); len(u) > 1 || (len(u) == 1 && !strings.Contains(u[0], "SLOW-TASK")) || len(a) != 0 {
+		t.Fatalf("the worker ran only its first prompt: users %q answers %q", u, a)
+	}
+	if notices := r.events(realThread, "notice"); len(notices) != 0 {
+		t.Fatalf("no orchestrator turn failed: %v", notices)
+	}
+	users := threadMessages(r, realThread, "user")
+	if len(users) != 4 || count(users, "[worker update]") != 1 || !strings.Contains(users[2], "cancelled") {
+		t.Fatalf("setup, the message, one cancelled update, the rename: %q", users)
+	}
+	if n := len(r.sendsOf("SIX-DONE")) + len(r.sendsOf("UPDATE-SEEN")) + len(r.sendsOf("RENAMED")); n != 3 {
+		t.Fatalf("each answer is sent once: %d", n)
+	}
+	r.requireSentIn("UPDATE-SEEN", -100, 5)
+	r.requireRunner(realThread, 4)
+	if r.coordinator != "" {
+		if kept := r.keptInputs(); len(kept) != 0 {
+			t.Fatalf("no input is left kept: %+v", kept)
+		}
+	}
+}
+
+// stopAfterCreate runs an orchestrator turn that creates a worker and is
+// stopped (by stop) while the model request that carries Create_Thread's
+// result waits. The worker's result then comes back as its own update
+// turn. It returns the provider requests.
+func stopAfterCreate(t *testing.T, stop func(r *realRust)) (*realRust, []string) {
+	var r *realRust
+	root := ""
+	waiting := make(chan struct{})
+	var once sync.Once
+	startOrchestrator(t, &r, func(ctx context.Context, n int, w http.ResponseWriter) {
+		r.mu.Lock()
+		body := r.requests[n]
+		r.mu.Unlock()
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, text, isResult := lastTurn(body)
+		switch {
+		case !strings.Contains(body, "ZDX Orchestrator"):
+			io.WriteString(w, sse("WORKER-DONE"))
+		case !isResult && strings.Contains(text, "[worker update]"):
+			io.WriteString(w, sse("UPDATE-ANSWER"))
+		case isResult && strings.Contains(body, "toolu_create"):
+			// Create_Thread took effect; the turn is stopped here.
+			once.Do(func() { close(waiting) })
+			select {
+			case <-ctx.Done():
+			case <-time.After(60 * time.Second):
+				io.WriteString(w, sse("NEVER-REACHED"))
+			}
+		case !isResult && strings.Contains(text, "please start a worker"):
+			input, _ := json.Marshal(map[string]any{"prompt": "ONE-TASK", "title": "one worker", "model": mockModel, "root": root})
+			io.WriteString(w, sseToolUse("toolu_create", "Create_Thread", string(input)))
+		default:
+			io.WriteString(w, sse("OK"))
+		}
+	})
+	root = r.h.RootForChat(-100)
+	r.h.Dispatch(context.Background(), userMessage(t, 42, "please start a worker"))
+	select {
+	case <-waiting:
+	case <-time.After(60 * time.Second):
+		t.Fatal("Create_Thread never answered")
+	}
+	stop(r)
+	r.waitFor("the update answer", 60*time.Second, func() bool { return r.sent("UPDATE-ANSWER") })
+	r.waitFor("settled", 30*time.Second, func() bool { return r.settled(realThread) })
+	r.h.Wait()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r, append([]string(nil), r.requests...)
+}
+
+// checkNoReplay checks that the stopped turn ran nothing twice: its
+// message reached the model once, Create_Thread ran once, one worker ran
+// its prompt once, and its result was delivered once, in the topic.
+func checkNoReplay(t *testing.T, r *realRust, requests []string) {
+	t.Helper()
+	first, created := 0, 0
+	for _, body := range requests {
+		_, text, isResult := lastTurn(body)
+		if !strings.Contains(body, "ZDX Orchestrator") {
+			continue
+		}
+		if !isResult && strings.Contains(text, "please start a worker") {
+			first++
+		}
+		if isResult && strings.Contains(body, "toolu_create") && !strings.Contains(text, "[worker update]") {
+			created++
+		}
+	}
+	if first != 1 || created != 1 {
+		t.Fatalf("the stopped turn is not run again: first requests %d, Create_Thread results %d", first, created)
+	}
+	workers := r.workerThreads(realThread)
+	if len(workers) != 1 {
+		t.Fatalf("one worker: %v", workers)
+	}
+	if u, a := threadMessages(r, workers[0], "user"), threadMessages(r, workers[0], "assistant"); len(u) != 1 || len(a) != 1 || a[0] != "WORKER-DONE" {
+		t.Fatalf("the worker ran once: %q %q", u, a)
+	}
+	users := threadMessages(r, realThread, "user")
+	if len(users) != 3 || count(users, "please start a worker") != 1 || count(users, "[worker update]") != 1 {
+		t.Fatalf("setup, the message, and one update, once each: %q", users)
+	}
+	if n := len(r.sendsOf("UPDATE-ANSWER")); n != 1 || r.sent("NEVER-REACHED") || r.sent(RetryPrompt) {
+		t.Fatalf("the update is delivered once; no Try again: %d", n)
+	}
+	r.requireSentIn("UPDATE-ANSWER", -100, 5)
+}
+
+// Go coordinator: the runner dies (SIGKILL) right after Create_Thread took
+// effect. The turn fails once (shown, no Try again: an orchestrator turn is
+// never rerun), nothing of it runs again, the worker it created runs once,
+// and its result is delivered once. The message's input stays kept as the
+// coordinator recorded it (its turn may have run in part), never pending.
+func TestRealRustOrchestratorRunnerKilledAfterCreate(t *testing.T) {
+	if sandbox.Coordinator(t) == "" {
+		t.Skip("a runner of its own to kill: the Go coordinator's")
+	}
+	r, requests := stopAfterCreate(t, func(r *realRust) {
+		out, _ := exec.Command("pkill", "-KILL", "-f", "engine chat-turn --thread "+realThread).CombinedOutput()
+		r.t.Logf("killed the runner: %s", out)
+	})
+	checkNoReplay(t, r, requests)
+	failed := false
+	for _, e := range r.tg.of("editMessageText") {
+		if s, _ := e.body["text"].(string); strings.Contains(s, "did not complete") || strings.Contains(s, "stopped") {
+			failed = true
+		}
+	}
+	if !failed {
+		t.Fatalf("the failed turn is shown: %+v", r.tg.of("editMessageText"))
+	}
+	if n := count(noticeKinds(r), "turn_failed"); n != 1 {
+		t.Fatalf("the failure is saved once: %v", r.events(realThread, "notice"))
+	}
+	kept := r.keptInputs()
+	if len(kept) != 1 || kept[0]["state"] == "pending" || kept[0]["state"] == "not_started" {
+		t.Fatalf("the killed turn's input stays kept, not pending: %+v", kept)
+	}
+	t.Logf("kept input: %s: %s", kept[0]["state"], kept[0]["reason"])
+	r.requireRunner(realThread, 3)
+}
+
+// A cancel right after Create_Thread took effect: the turn ends cancelled,
+// nothing of it runs again, the worker it created still runs once, and
+// its result is delivered once. The same against the Rust service.
+func TestRealRustOrchestratorCancelAfterCreate(t *testing.T) {
+	r, requests := stopAfterCreate(t, func(r *realRust) {
+		r.h.HandleCallback(context.Background(), tap(r.t, "cancel:-100:42", 1, ""))
+	})
+	checkNoReplay(t, r, requests)
+	if !r.edited(StatusCancelled) {
+		t.Fatalf("the turn shows cancelled: %+v", r.tg.of("editMessageText"))
+	}
+	if n := count(noticeKinds(r), "turn_failed"); n != 0 {
+		t.Fatalf("a cancelled turn is no failure: %v", r.events(realThread, "notice"))
+	}
+	r.requireRunner(realThread, 3)
+	if r.coordinator != "" {
+		if kept := r.keptInputs(); len(kept) != 0 {
+			t.Fatalf("an interrupted, saved turn keeps no input: %+v", kept)
+		}
+	}
+}
+
+func noticeKinds(r *realRust) []string {
+	var out []string
+	for _, n := range r.events(realThread, "notice") {
+		k, _ := n["kind"].(string)
+		out = append(out, k)
+	}
+	return out
 }
