@@ -43,7 +43,7 @@ var Capabilities = []string{
 	"touched_workers", "worker_mirror_route",
 	"prepare_image", "transcribe_audio", "prepare_photo",
 	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root", "generate",
-	"artifact_views", "monitor_views",
+	"artifact_views", "monitor_views", "feedback_submit",
 }
 
 // runnerOps are the operations the runner answers as they are: catalogs
@@ -125,6 +125,8 @@ type Server struct {
 	// startup runs the reconciliation of inputs stopped coordinators left
 	// (startup.go).
 	startup sync.WaitGroup
+	// feedback is the feedback_submit gate (feedback.go), under mu.
+	feedback feedbackGate
 	// views: what the artifact and monitor views keep in process
 	// (views.go).
 	views viewState
@@ -181,7 +183,7 @@ func (s *Server) Prepare(ctx context.Context) error {
 // runner answer: runnerOps, the thread, artifact, and monitor views, the delete of a
 // reset_thread, and the write of a record_delivery.
 func relayedOps() []string {
-	ops := []string{"reset_thread", "record_delivery"}
+	ops := []string{"reset_thread", "record_delivery", "coordinator_feedback_prepare", "coordinator_feedback_mark"}
 	for op := range runnerOps {
 		ops = append(ops, op)
 	}
@@ -497,6 +499,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.resetThread(ctx, conn, line)
 	case "update_thread":
 		s.updateThread(ctx, conn, line)
+	case "feedback_submit":
+		s.feedbackSubmit(ctx, conn, line)
 	default:
 		if artifactViews[head.Op] || monitorViews[head.Op] {
 			opCtx := ctx

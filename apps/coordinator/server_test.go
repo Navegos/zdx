@@ -274,7 +274,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"thread_context", "feedback_submit"} {
+	for _, capability := range []string{"thread_context"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -283,7 +283,6 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
 	}
 	for line, why := range map[string]string{
-		`{"op":"feedback_submit","thread_id":"thread-1"}`:           `does not serve "feedback_submit"`,
 		`{"op":"release","thread_id":"thread-1","turn_id":1}`:       "`holder` token",
 		`{"op":"thread_context","thread_id":"thread-1"}`:            `does not serve "thread_context"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
