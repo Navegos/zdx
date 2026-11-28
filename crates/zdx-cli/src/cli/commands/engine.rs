@@ -720,3 +720,143 @@ pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
     };
     print_json(&reply)
 }
+
+/// Runs the engine service on the Go coordinator of the install root
+/// `generations` (`zdx service install engine --coordinator`): resolves
+/// `current` once, then runs that generation's `zdx-go coordinator serve`
+/// with the same generation's `zdx` as its pinned runner, until it exits.
+///
+/// The coordinator is a child, not an exec: this process stays the launchd
+/// job, so macOS privacy (TCC) grants keep naming this binary's stable path
+/// for every turn the coordinator runs, as for `zdx engine serve`. A new
+/// generation's path never becomes the responsible process. SIGTERM,
+/// SIGINT, and SIGHUP are passed on to the coordinator; its exit status is
+/// this process's.
+///
+/// # Errors
+/// Returns an error, before anything starts, when `current` is not a
+/// complete generation under `generations`, or when the coordinator cannot
+/// be started.
+pub fn launch(root: &Path, generations: &Path) -> Result<()> {
+    let generation = launch_generation(generations)?;
+    let coordinator = generation.join("zdx-go");
+    let runner = generation.join("zdx");
+    eprintln!(
+        "zdx engine launch: generation {} (coordinator {}, runner {})",
+        generation.file_name().unwrap_or_default().to_string_lossy(),
+        coordinator.display(),
+        runner.display()
+    );
+    let mut command = std::process::Command::new(&coordinator);
+    command
+        .arg("coordinator")
+        .arg("--root")
+        .arg(root)
+        .arg("serve")
+        .arg("--runner")
+        .arg(&runner);
+    #[cfg(unix)]
+    return launch_unix::run(command);
+    #[cfg(not(unix))]
+    bail!(
+        "`zdx engine launch` is unix-only ({})",
+        command.get_program().display()
+    );
+}
+
+/// The generation `generations/current` names, resolved once: a directory
+/// directly under `generations/generations` with an executable `zdx-go`
+/// and `zdx`.
+///
+/// # Errors
+/// Returns an error when the root is relative, `current` is missing or
+/// points elsewhere, or the generation is incomplete.
+pub fn launch_generation(generations: &Path) -> Result<PathBuf> {
+    if !generations.is_absolute() {
+        bail!(
+            "the install root {} is not an absolute path",
+            generations.display()
+        );
+    }
+    let dir = std::fs::canonicalize(generations.join("generations"))
+        .with_context(|| format!("no generations under {}", generations.display()))?;
+    let current = generations.join("current");
+    let generation = std::fs::canonicalize(&current)
+        .with_context(|| format!("resolve {}", current.display()))?;
+    if generation.parent() != Some(dir.as_path()) {
+        bail!(
+            "{} names {}, which is not a generation under {}",
+            current.display(),
+            generation.display(),
+            dir.display()
+        );
+    }
+    for name in ["zdx-go", "zdx"] {
+        let path = generation.join(name);
+        let meta = std::fs::metadata(&path)
+            .with_context(|| format!("generation {} has no {name}", generation.display()))?;
+        #[cfg(unix)]
+        let executable = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o111 != 0
+        };
+        #[cfg(not(unix))]
+        let executable = true;
+        if !meta.is_file() || !executable {
+            bail!("{} is not an executable file", path.display());
+        }
+    }
+    Ok(generation)
+}
+
+#[cfg(unix)]
+mod launch_unix {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    use anyhow::{Context, Result};
+
+    static CHILD: AtomicI32 = AtomicI32::new(0);
+    static PENDING: AtomicI32 = AtomicI32::new(0);
+
+    extern "C" fn forward(signal: libc::c_int) {
+        let pid = CHILD.load(Ordering::SeqCst);
+        if pid > 0 {
+            // SAFETY: kill is async-signal-safe.
+            unsafe {
+                libc::kill(pid, signal);
+            }
+        } else {
+            PENDING.store(signal, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn run(mut command: Command) -> Result<()> {
+        for signal in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            // SAFETY: the handler only touches atomics and calls kill; the
+            // zeroed sigaction has an empty mask.
+            unsafe {
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = forward as extern "C" fn(libc::c_int) as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESTART;
+                libc::sigaction(signal, &raw const action, std::ptr::null_mut());
+            }
+        }
+        let mut child = command.spawn().context("start the coordinator")?;
+        let pid = i32::try_from(child.id()).context("coordinator PID")?;
+        CHILD.store(pid, Ordering::SeqCst);
+        let pending = PENDING.swap(0, Ordering::SeqCst);
+        if pending != 0 {
+            // SAFETY: plain kill of our own child.
+            unsafe {
+                libc::kill(pid, pending);
+            }
+        }
+        let status = child.wait().context("wait for the coordinator")?;
+        let code = status.code().unwrap_or_else(|| {
+            use std::os::unix::process::ExitStatusExt;
+            128 + status.signal().unwrap_or(0)
+        });
+        std::process::exit(code);
+    }
+}

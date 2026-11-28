@@ -536,6 +536,17 @@ enum EngineCommands {
         #[arg(long, value_name = "N")]
         worker_exec: Option<u32>,
     },
+    /// Internal: the engine service on the Go coordinator (`zdx service
+    /// install engine --coordinator`). Resolves `GENERATIONS/current` once
+    /// and runs that generation's `zdx-go coordinator serve` with the same
+    /// generation's `zdx` as its runner, as a child: this process stays the
+    /// launchd job, so macOS privacy grants keep naming this binary
+    #[command(hide = true)]
+    Launch {
+        /// The install root: `generations/<id>/{zdx-go,zdx}` and `current`
+        #[arg(long, value_name = "DIR")]
+        generations: PathBuf,
+    },
     /// Reconciles a chat turn whose runner stopped without a saved
     /// outcome (internal: a coordinator's recovery, SPEC §18 Go
     /// coordinator), under the lease it passes as a descriptor
@@ -765,6 +776,33 @@ enum ServiceCommands {
         /// ~/.local/bin/zdx-go for the bot, ~/.local/bin/zdx otherwise)
         #[arg(long, value_name = "PATH")]
         program: Option<std::path::PathBuf>,
+
+        /// With `engine`: run the Rust engine service (`rust`) or the Go
+        /// coordinator of an install root (`coordinator`, through `zdx
+        /// engine launch`); default: keep the installed one
+        #[arg(long, value_name = "MODE", value_parser = ["rust", "coordinator"])]
+        engine: Option<String>,
+
+        /// With `--engine coordinator`: the install root of generations
+        /// (default: ~/.local/lib/zdx; see `zdx service generations`)
+        #[arg(long, value_name = "DIR", requires = "engine")]
+        generations: Option<std::path::PathBuf>,
+
+        /// With `engine`: switch even when the running engine service has
+        /// work in flight (that work is lost)
+        #[arg(long)]
+        force: bool,
+    },
+    /// The engine's generations on the Go coordinator: `stage --id ID --zdx
+    /// PATH --zdx-go PATH [--sign IDENTITY]`, `use ID`, `list [--json]`,
+    /// `check`, `prune ID`, after an optional `--generations DIR`
+    Generations {
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<OsString>,
     },
     /// Stop the services and remove their launchd plists
     Uninstall {
@@ -1582,6 +1620,12 @@ async fn dispatch(cli: Cli) -> Result<()> {
         Some(Commands::Service { command }) => {
             return dispatch_service(command, &cli.root, cli.worktree.as_deref());
         }
+        Some(Commands::Engine {
+            command: EngineCommands::Launch { generations },
+        }) => {
+            let root = resolve_root(&cli.root, cli.worktree.as_deref())?;
+            return commands::engine::launch(&root, generations);
+        }
         _ => {}
     }
 
@@ -2144,11 +2188,27 @@ fn dispatch_service(
             .collect::<Vec<_>>()
     };
     let args: Vec<OsString> = match command {
-        ServiceCommands::Install { target, program } => {
-            let flags = value("--program", program.clone().map(OsString::from)).collect();
+        ServiceCommands::Install {
+            target,
+            program,
+            engine,
+            generations,
+            force,
+        } => {
+            let flags = value("--program", program.clone().map(OsString::from))
+                .chain(value("--engine", engine.clone().map(OsString::from)))
+                .chain(value(
+                    "--generations",
+                    generations.clone().map(OsString::from),
+                ))
+                .chain(flag(*force, "--force"))
+                .collect();
             let root = resolve_root(root, worktree_id)?;
             return commands::service::delegate(&root, with_target("install", flags, target));
         }
+        ServiceCommands::Generations { args } => std::iter::once("generations".into())
+            .chain(args.iter().cloned())
+            .collect(),
         ServiceCommands::Uninstall { target } => with_target("uninstall", Vec::new(), target),
         ServiceCommands::Start { target } => with_target("start", Vec::new(), target),
         ServiceCommands::Stop { target, force } => with_target(
@@ -2299,6 +2359,9 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
     let root_path = resolve_root(context.root, context.worktree_id)?;
     match command {
         EngineCommands::Serve => commands::engine::serve(&root_path).await,
+        EngineCommands::Launch { generations } => {
+            commands::engine::launch(&root_path, &generations)
+        }
         EngineCommands::ChatTurn {
             thread,
             input,
