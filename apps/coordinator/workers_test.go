@@ -70,15 +70,15 @@ func followProfile(t *testing.T, home, root string, during func()) []map[string]
 }
 
 // A profile turn's thread-control call runs once, through the runner, as
-// the turn's own thread (owner orc-1, with its workers); a thread control
-// this coordinator does not serve is refused here and never reaches the
-// runner. The model is offered only the served ones.
+// the turn's own thread (owner orc-1, with the coordinator's workers); a
+// tool that is not a thread control is refused here and never reaches the
+// runner. The model is offered the served thread controls.
 func TestServerRunsAProfileTurnsServedThreadControlsOnly(t *testing.T) {
 	f := newFixture(t)
 	runner := f.runner(threadOpCase + helloAndGo + `cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input.json"
 printf '%s\n' '{"tool_call":{"id":1,"tool":"Get_Thread_Status","input":{}}}'
 IFS= read -r r1; printf '%s\n' "$r1" >> "$DIR/replies"
-printf '%s\n' '{"tool_call":{"id":2,"tool":"Send_Thread_Message","input":{"thread_id":"x","message":"y"}}}'
+printf '%s\n' '{"tool_call":{"id":2,"tool":"Invoke_Subagent","input":{"prompt":"y"}}}'
 IFS= read -r r2; printf '%s\n' "$r2" >> "$DIR/replies"
 printf '%s\n' '` + finishedLine + `' '"persisted"'
 `)
@@ -89,8 +89,8 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 	if err := json.Unmarshal([]byte(f.read("input.json")), &input); err != nil || input["client"] != "service" {
 		t.Fatalf("a profile turn is a service turn: %v %v", input, err)
 	}
-	if controls, _ := json.Marshal(input["thread_controls"]); string(controls) != `["Create_Thread","Get_Thread_Status"]` {
-		t.Fatalf("only the served thread controls are offered: %s", controls)
+	if controls, _ := json.Marshal(input["thread_controls"]); string(controls) != `["Create_Thread","Send_Thread_Message","Get_Thread_Status","Update_Thread","Remove_Thread_Prompt","Cancel_Thread"]` {
+		t.Fatalf("the served thread controls are offered: %s", controls)
 	}
 	if profile, ok := input["profile"].([]any); !ok || len(profile) != 0 {
 		t.Fatalf("the turn carries its (no) workers: %v", input["profile"])

@@ -636,9 +636,13 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			configRoot := q.turn.Root
 			q.turn.ToolCall = func(tool string, input json.RawMessage) json.RawMessage {
 				return s.threadControl(threadID, configRoot, tool, input, func(id string) {
-					s.mu.Lock()
+					// Called with s.mu held; first touch first.
+					for _, seen := range touched {
+						if seen == id {
+							return
+						}
+					}
 					touched = append(touched, id)
-					s.mu.Unlock()
 				})
 			}
 		}
