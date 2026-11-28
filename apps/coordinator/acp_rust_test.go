@@ -165,6 +165,7 @@ func TestRealACPAgentAgainstTheServer(t *testing.T) {
 			}
 		}
 	})
+	h.serveTitles(t)
 	_, c := served(t, h.fixture, runner, h.env)
 	e := startEditor(t, zdxGo, h.home, h.root)
 
@@ -370,6 +371,7 @@ func TestRealACPAgentLoadsAfterRestart(t *testing.T) {
 			}
 		}
 	})
+	h.serveTitles(t)
 
 	_, _, stopFirst := startServer(t, h.fixture, runner, h.env)
 	first := startEditor(t, zdxGo, h.home, h.root)

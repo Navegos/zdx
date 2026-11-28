@@ -78,13 +78,42 @@ type realHome struct {
 	*fixture
 	mu       sync.Mutex
 	requests []string
-	env      []string
+	// titles are the title helper's requests (serveTitles), answered
+	// TITLE-SYNTHETIC and kept out of requests.
+	titles []string
+	env    []string
+}
+
+// titleMarker is in every title helper request (Rust title_generation).
+const titleMarker = "Generate a short, descriptive thread title"
+
+// serveTitles makes the home's title model the mock's, so a title helper
+// runs on loopback (without it the default title model and its fallback
+// each write a failed helper thread).
+func (h *realHome) serveTitles(t *testing.T) {
+	t.Helper()
+	path := filepath.Join(h.home, "config.toml")
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(b, []byte("title_model = \"anthropic:claude-sonnet-5\"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func newRealHome(t *testing.T, before func(n int)) *realHome {
 	h := &realHome{fixture: newFixture(t)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+		if strings.Contains(string(body), titleMarker) {
+			h.mu.Lock()
+			h.titles = append(h.titles, string(body))
+			h.mu.Unlock()
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, sse("TITLE-SYNTHETIC"))
+			return
+		}
 		h.mu.Lock()
 		h.requests = append(h.requests, string(body))
 		n := len(h.requests)

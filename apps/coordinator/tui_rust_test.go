@@ -3,6 +3,7 @@
 package coordinator
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -79,7 +80,10 @@ func (m *tmux) await(text string, limit time.Duration) {
 // prompt and shows both answers; after both it and the coordinator
 // restarted, `--thread` resumes the thread with its history on screen (the
 // thread view), and a third turn continues it. The thread file holds
-// exactly the runner's lines.
+// exactly the runner's lines. The first message titles the thread
+// (`generate` and `update_thread`, as against the engine service): one
+// title helper run, on the mock's title model, writes its own helper
+// thread, and the conversation stores the title.
 func TestRealChatTUIAgainstTheServer(t *testing.T) {
 	runner := realRunner(t)
 	zdxGo := os.Getenv(ZdxGoEnv)
@@ -87,6 +91,7 @@ func TestRealChatTUIAgainstTheServer(t *testing.T) {
 		missing(t, ZdxGoEnv+" not set")
 	}
 	h := newRealHome(t, nil)
+	h.serveTitles(t)
 	_, _, stopFirst := startServer(t, h.fixture, runner, h.env)
 	tui := func(extra string) string {
 		return "cd '" + h.root + "' && env -i PATH=/usr/bin:/bin TERM=xterm-256color HOME='" + h.dir + "' ZDX_HOME='" + h.home + "' '" +
@@ -104,12 +109,19 @@ func TestRealChatTUIAgainstTheServer(t *testing.T) {
 		term.keys("Enter")
 		term.await("ANSWER-"+string(rune('1'+i)), 30*time.Second)
 	}
-	threads, _ := filepath.Glob(filepath.Join(h.home, "threads", "*.jsonl"))
-	if len(threads) != 1 {
-		t.Fatalf("threads %v", threads)
-	}
-	id := strings.TrimSuffix(filepath.Base(threads[0]), ".jsonl")
+	id, helpers := threadsByOrigin(t, h)
 	waitIdle(t, h, id)
+	for deadline := time.Now().Add(15 * time.Second); !strings.Contains(firstLine(t, h, id), `"title":"TITLE-SYNTHETIC"`); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("the conversation never stored its title: %s", firstLine(t, h, id))
+		}
+	}
+	h.mu.Lock()
+	titles := len(h.titles)
+	h.mu.Unlock()
+	if titles != 1 || len(helpers) != 1 || helpers[0] != "helper:title" {
+		t.Fatalf("one title helper run on the mock: %d title requests, helper threads %v", titles, helpers)
+	}
 	term.keys("C-d")
 	term.await("EXITED 0", 10*time.Second)
 	stopFirst()
@@ -135,9 +147,43 @@ func TestRealChatTUIAgainstTheServer(t *testing.T) {
 	if got := strings.Join(savedOf(h, id), "|"); got != want {
 		t.Fatalf("saved %q", got)
 	}
+	if again, helpers := threadsByOrigin(t, h); again != id || len(helpers) != 1 {
+		t.Fatalf("the resumed thread was titled again: %s, helpers %v", again, helpers)
+	}
 	if testing.Verbose() {
 		t.Logf("resumed TUI screen:\n%s", again.screen())
 	}
+}
+
+// threadsByOrigin is the home's one user conversation (a thread without
+// origin_kind) and the origin_kind of every other thread.
+func threadsByOrigin(t *testing.T, h *realHome) (string, []string) {
+	t.Helper()
+	files, _ := filepath.Glob(filepath.Join(h.home, "threads", "*.jsonl"))
+	var conversations, helpers []string
+	for _, f := range files {
+		id := strings.TrimSuffix(filepath.Base(f), ".jsonl")
+		var meta struct {
+			OriginKind string `json:"origin_kind"`
+		}
+		_ = json.Unmarshal([]byte(firstLine(t, h, id)), &meta)
+		if meta.OriginKind == "" {
+			conversations = append(conversations, id)
+		} else {
+			helpers = append(helpers, meta.OriginKind)
+		}
+	}
+	if len(conversations) != 1 {
+		t.Fatalf("one conversation, got %v (helpers %v)", conversations, helpers)
+	}
+	return conversations[0], helpers
+}
+
+func firstLine(t *testing.T, h *realHome, id string) string {
+	t.Helper()
+	b, _ := os.ReadFile(filepath.Join(h.home, "threads", id+".jsonl"))
+	line, _, _ := strings.Cut(string(b), "\n")
+	return line
 }
 
 // waitIdle waits until no turn of thread runs and its runner left nothing.
