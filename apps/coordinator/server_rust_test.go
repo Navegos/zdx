@@ -261,3 +261,82 @@ func TestRealServerNextTurnDoesNotWaitForABackgroundCommand(t *testing.T) {
 		t.Fatalf("turn files left: %v", entries)
 	}
 }
+
+// The command operations through the server and a real runner, on a
+// thread a real turn wrote: the `/btw` seed, a seeded topic's start, the
+// thread's root for the Git routes, and the chat default written to the
+// root's workspace config. A reset while another run holds the thread's
+// lease is Rust's conflict and deletes nothing; once it is free the thread
+// file goes, and the next message starts a new history.
+func TestRealServerAnswersTheCommandOps(t *testing.T) {
+	runner := realRunner(t)
+	h := newRealHome(t, nil)
+	if err := os.MkdirAll(filepath.Join(h.root, ".zdx"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_, c := served(t, h.fixture, runner, h.env)
+	ctx := context.Background()
+	if err := c.Require(ctx, "reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root"); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "MSG-1"}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+
+	seed := raw(t, h.home, `{"op":"btw_seed","thread_id":"thread-1","question":"why?"}`)
+	if text, _ := seed["text"].(string); seed["reply"] != "text" || !strings.HasPrefix(text, "[Side question from thread thread-1") || !strings.HasSuffix(text, "why?") {
+		t.Fatalf("btw_seed %v", seed)
+	}
+	start := raw(t, h.home, `{"op":"topic_start","root":"`+h.root+`","source_thread_id":"thread-1"}`)
+	if start["reply"] != "topic_start" || start["label"] == "" {
+		t.Fatalf("topic_start %v", start)
+	}
+	if bad := raw(t, h.home, `{"op":"topic_start","root":"`+h.root+`","source_thread_id":"thread-1","profile":"explorer"}`); bad["code"] != "invalid" {
+		t.Fatalf("topic_start profile %v", bad)
+	}
+	root := raw(t, h.home, `{"op":"thread_root","thread_id":"thread-1"}`)
+	if body, _ := root["body"].(map[string]any); root["reply"] != "view" || body["root_path"] != h.root || body["fallback_root"] != h.root {
+		t.Fatalf("thread_root %v", root)
+	}
+	set := raw(t, h.home, `{"op":"set_chat_model","root":"`+h.root+`","model":"anthropic:claude-opus-5-5@high"}`)
+	if set["reply"] != "chat_model" {
+		t.Fatalf("set_chat_model %v", set)
+	}
+	if b, err := os.ReadFile(filepath.Join(h.root, ".zdx", "config.toml")); err != nil || !strings.Contains(string(b), "claude-opus-5-5") {
+		t.Fatalf("workspace config %q %v", b, err)
+	}
+	if bad := raw(t, h.home, `{"op":"set_chat_model","root":"`+h.root+`","model":"mode:gone"}`); bad["code"] != "invalid" {
+		t.Fatalf("set_chat_model undefined mode %v", bad)
+	}
+
+	lease, err := lockLease(h.home, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reply := raw(t, h.home, `{"op":"reset_thread","thread_id":"thread-1"}`)
+	lease.Close()
+	if reply["code"] != "conflict" || !strings.Contains(reply["message"].(string), "has a turn running") {
+		t.Fatalf("reset under another run's lease: %v", reply)
+	}
+	if _, err := os.Stat(threadFile(h.home, "thread-1")); err != nil {
+		t.Fatalf("a refused reset deleted the thread: %v", err)
+	}
+	if reply := raw(t, h.home, `{"op":"reset_thread","thread_id":"thread-1"}`); reply["reply"] != "ok" {
+		t.Fatalf("reset %v", reply)
+	}
+	if _, err := os.Stat(threadFile(h.home, "thread-1")); !os.IsNotExist(err) {
+		t.Fatalf("the thread file is still there: %v", err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "MSG-2"}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+	if got := strings.Join(h.saved(), "|"); got != "user:MSG-2|assistant:ANSWER-2" {
+		t.Fatalf("after the reset the thread holds %q", got)
+	}
+}

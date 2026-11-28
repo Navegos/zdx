@@ -72,11 +72,13 @@ func (f *fixture) script(body string) string {
 }
 
 // mirrorsCase answers a fake runner's `coordinator_worker_mirrors` (a
-// server asks it when it starts) with none, then runs the script again on
+// server asks it when it starts) with none and its operations check
+// (opsCheck), then runs the script again on
 // any other thread-op line, so the rest of the script reads it as before.
 const mirrorsCase = `case " $* " in *" thread-op "*) if [ -z "$FAKE_REPLAYED" ]; then
 IFS= read -r req
-case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;; esac
+case "$req" in *coordinator_worker_mirrors*) echo '{"reply":"worker_mirrors","mirrors":[]}'; exit 0;;
+*zdx-go-coordinator-check*) echo '{"reply":"text","text":"check"}'; exit 0;; esac
 printf '%s\n' "$req" | FAKE_REPLAYED=1 "$0" "$@"; exit $?
 fi;; esac
 `

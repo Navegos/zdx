@@ -26,10 +26,12 @@ import (
 // (other views, generate, reruns, workers, …) is never sent; an operation
 // sent anyway gets an `invalid` error that names it. `catalog`
 // (`reopen_thread` is its reopen kind), `update_thread`, the thread views,
-// `resolve_thread`, `compose_user_text`, `reply_parts`, and the write of a
-// `record_delivery` are answered by the runner (`zdx engine thread-op`),
-// with the engine service's own functions; holds and their tokens
-// (`hold_tokens`) are this server's (holds.go). `touched_workers` is
+// `thread_root`, `resolve_thread`, `compose_user_text`, `reply_parts`,
+// `set_chat_model`, `topic_start`, `btw_seed`, the delete of a
+// `reset_thread` (after this server's own check, resetThread), and the
+// write of a `record_delivery` are answered by the runner (`zdx engine
+// thread-op`), with the engine service's own functions; holds and their
+// tokens (`hold_tokens`) are this server's (holds.go). `touched_workers` is
 // turn_ended's list of the workers a turn created or messaged;
 // `worker_mirror_route` the mirror topic in a worker's snapshot
 // (workers.go).
@@ -39,15 +41,19 @@ var Capabilities = []string{
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 	"touched_workers", "worker_mirror_route",
 	"prepare_image", "transcribe_audio", "prepare_photo",
+	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root",
 }
 
 // runnerOps are the operations the runner answers as they are: catalogs
 // and thread metadata, and the media operations (an incoming image made
 // ready for a turn, an incoming audio file transcribed with the chat
-// root's config, a reply photo made ready for sendPhoto), with the engine
-// service's own functions.
+// root's config, a reply photo made ready for sendPhoto), the chat's
+// default model written to its workspace config, a seeded topic's start
+// and the `/btw` seed, and the thread a Git route means (`thread_root`),
+// with the engine service's own functions.
 var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true,
-	"prepare_image": true, "transcribe_audio": true, "prepare_photo": true}
+	"prepare_image": true, "transcribe_audio": true, "prepare_photo": true,
+	"set_chat_model": true, "topic_start": true, "btw_seed": true, "thread_root": true}
 
 // TranscribeTimeout bounds a transcribe_audio (a provider call that can
 // take minutes, as the bot's client allows).
@@ -137,9 +143,38 @@ func (s *Server) Prepare(ctx context.Context) error {
 		s.Runner = given
 		return fmt.Errorf("the runner %s cannot serve this coordinator (child protocol %d, worker exec %d): %w", resolved, Protocol, WorkerExec, err)
 	}
+	if err := s.checkRunnerOps(ctx); err != nil {
+		s.Runner = given
+		return fmt.Errorf("the runner %s cannot answer this coordinator's operations: %w", resolved, err)
+	}
 	s.prepared = mirrors
 	if resolved != given {
 		log.Printf("zdx-go coordinator: runner %s pinned as %s", given, resolved)
+	}
+	return nil
+}
+
+// opsCheck is the runner-answered operation a runner from before this
+// build cannot answer: a `btw_seed` (no model call, no write). Capabilities
+// lists every runner-answered operation of this build, so a runner that
+// answers this one is checked to answer the set; a slice that adds one
+// moves this check to it.
+const opsCheck = `{"op":"btw_seed","thread_id":"zdx-go-coordinator-check","question":"check"}`
+
+// checkRunnerOps refuses a runner that answers fewer runner-answered
+// operations than Capabilities reports: clients gate every operation on
+// the capabilities, so none may be one the pinned runner refuses.
+func (s *Server) checkRunnerOps(ctx context.Context) error {
+	reply, err := s.runThreadOp(ctx, []byte(opsCheck), nil, false)
+	if err != nil {
+		return err
+	}
+	var answer struct {
+		Reply   string `json:"reply"`
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(reply, &answer) != nil || answer.Reply != "text" {
+		return fmt.Errorf("it does not answer btw_seed (it answers %s): %s", answer.Reply, answer.Message)
 	}
 	return nil
 }
@@ -160,6 +195,9 @@ type threadState struct {
 	// reconciling: inputs a stopped coordinator left are being settled
 	// (startup.go); the queue waits.
 	reconciling bool
+	// resetting: a reset_thread deletes the thread's history
+	// (resetThread); the queue waits.
+	resetting bool
 }
 
 type queued struct {
@@ -406,6 +444,8 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.recordDelivery(ctx, conn, line)
 	case "workers", "worker", "cancel_worker", "enqueue_from_topic":
 		s.workerOp(conn, head.Op, line)
+	case "reset_thread":
+		s.resetThread(ctx, conn, line)
 	default:
 		if threadViews[head.Op] || runnerOps[head.Op] {
 			opCtx := ctx
@@ -419,7 +459,7 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 			s.threadOp(opCtx, conn, line)
 			return
 		}
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, and the thread views)", head.Op))
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, workers, worker, cancel_worker, enqueue_from_topic, reset_thread, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, the media operations, set_chat_model, topic_start, btw_seed, thread_root, and the thread views)", head.Op))
 	}
 }
 
@@ -552,7 +592,7 @@ func threadStatus(id string, th *threadState) map[string]any {
 	}
 	return map[string]any{
 		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
-		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling, "workers": []any{},
+		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.resetting, "workers": []any{},
 	}
 }
 
@@ -665,7 +705,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued))
 		return
 	}
-	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling
+	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.resetting
 	s.mu.Unlock()
 	var in Input
 	var err error
@@ -690,7 +730,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		}
 	}
 	s.mu.Lock()
-	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.reconciling) {
+	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.reconciling || th.resetting) {
 		s.mu.Unlock()
 		write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
 		return
@@ -755,7 +795,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 // empty.
 func (s *Server) drainThread(ctx context.Context, threadID string) {
 	s.mu.Lock()
-	if th := s.threads[threadID]; th == nil || th.draining || th.reconciling {
+	if th := s.threads[threadID]; th == nil || th.draining || th.reconciling || th.resetting {
 		s.mu.Unlock()
 		return
 	} else {
@@ -1058,6 +1098,96 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 		dropped = []uint64{}
 	}
 	write(conn, map[string]any{"reply": "cancelled", "thread_id": req.ThreadID, "cancelled_turn": cancelledTurn, "dropped_inputs": dropped})
+}
+
+// resetThread deletes a thread's history (`/new` in a chat without
+// topics), as the engine service's reset_thread does: refused with
+// `conflict` while this server has work for the thread (queued, running,
+// held, or its inputs being reconciled); else the runner deletes the
+// thread file under the thread's run lease, so a run elsewhere (a chat
+// TUI, `zdx exec`) is a `conflict` too. A submit meanwhile waits in the
+// queue and runs on the new, empty thread. Once the file is gone, the
+// thread's kept inputs that no live coordinator works on are dropped:
+// they were messages of the deleted history, and a retry must not send
+// them into the new one.
+func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
+	var req struct {
+		ThreadID *string `json:"thread_id"`
+	}
+	if err := json.Unmarshal(line, &req); err != nil || req.ThreadID == nil {
+		if err == nil {
+			err = errors.New("missing field `thread_id`")
+		}
+		write(conn, errorReply("invalid", "decode reset_thread: %v", err))
+		return
+	}
+	id := *req.ThreadID
+	s.mu.Lock()
+	th := s.threads[id]
+	if th != nil && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.draining || th.reconciling || th.resetting) {
+		s.mu.Unlock()
+		write(conn, errorReply("conflict", "thread '%s' has work queued or running; cancel it first", id))
+		return
+	}
+	created := th == nil
+	if created {
+		th = &threadState{}
+		s.threads[id] = th
+	}
+	th.resetting = true
+	s.mu.Unlock()
+	// Taken before the delete: an input a submit keeps meanwhile is the
+	// new thread's.
+	stale := s.staleInputs(id)
+	reply, err := s.runThreadOp(ctx, line, nil, false)
+	var head struct {
+		Reply string `json:"reply"`
+	}
+	reset := err == nil && json.Unmarshal(reply, &head) == nil && head.Reply == "ok"
+	if reset {
+		for _, in := range stale {
+			if err := remove(s.Home, in.ID); err != nil {
+				log.Printf("zdx-go coordinator: thread %s was reset, but its kept input %s (%s) cannot be dropped: %v", id, in.ID, in.State, err)
+				continue
+			}
+			log.Printf("zdx-go coordinator: thread %s was reset; its kept input %s (%s) is dropped", id, in.ID, in.State)
+		}
+	}
+	s.mu.Lock()
+	th.resetting = false
+	empty := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && !th.reconciling
+	if empty && (reset || created) && s.threads[id] == th {
+		delete(s.threads, id)
+	}
+	start := len(th.queue) > 0 && th.running == nil && th.held == nil
+	s.mu.Unlock()
+	if start {
+		go s.drainThread(ctx, id)
+	}
+	if err != nil {
+		write(conn, errorReply("internal", "%v", err))
+		return
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, _ = conn.Write(append(reply, '\n'))
+}
+
+// staleInputs are the thread's kept inputs that no live coordinator works
+// on: every one but a pending input whose owner runs (this server's
+// accepted submits included).
+func (s *Server) staleInputs(threadID string) []Input {
+	all, err := Inputs(s.Home)
+	if err != nil {
+		log.Printf("zdx-go coordinator: some kept inputs cannot be read; a reset of thread %s keeps them: %v", threadID, err)
+	}
+	var out []Input
+	for _, in := range all {
+		if in.ThreadID != threadID || (in.State == StatePending && in.Owner != 0 && (in.Owner == os.Getpid() || alive(in.Owner))) {
+			continue
+		}
+		out = append(out, in)
+	}
+	return out
 }
 
 // threadOp has the runner answer a catalog or update_thread request line

@@ -272,7 +272,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "thread_context", "monitor_views", "feedback_submit", "reset_thread"} {
+	for _, capability := range []string{"generate", "thread_context", "monitor_views", "feedback_submit", "artifact_views"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -382,7 +382,8 @@ printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
 	if f.read("op") != `{"op":"catalog","kind":"picker","root":"/r"}` {
 		t.Fatalf("the runner got %q", f.read("op"))
 	}
-	for _, op := range []string{"threads_list", "thread_view", "thread_trajectory", "thread_workers"} {
+	for _, op := range []string{"threads_list", "thread_view", "thread_trajectory", "thread_workers", "thread_root",
+		"btw_seed", "topic_start", "set_chat_model"} {
 		line := `{"op":"` + op + `","thread_id":"thread-1"}`
 		if reply := raw(t, f.home, line); reply["reply"] != "catalog" || f.read("op") != line {
 			t.Fatalf("%s: %v (runner got %q)", op, reply, f.read("op"))
