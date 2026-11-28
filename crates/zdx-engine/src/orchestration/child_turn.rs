@@ -1025,7 +1025,9 @@ fn check_input(protocol: u32, bytes: &[u8]) -> Result<ChildInput> {
         "this build speaks child protocol {CHILD_PROTOCOL}, the service {protocol}"
     );
     let input: ChildInput = serde_json::from_slice(bytes).context("parse the chat turn input")?;
-    if input.worker_exec.is_some() {
+    // Only a Go coordinator names thread controls; one that does not name
+    // its worker exec contract cannot run this build's workers.
+    if input.worker_exec.is_some() || input.thread_controls.is_some() {
         super::coordinator_ops::check_worker_exec(input.worker_exec)?;
     }
     Ok(input)
@@ -1542,6 +1544,13 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(other.contains("worker exec"), "{other}");
+        // A coordinator from before the contract (thread controls, no
+        // number) is refused; the engine service's profile turn (neither)
+        // runs.
+        let unpaired = good.replace(r#""profile":null"#, r#""profile":[],"thread_controls":[]"#);
+        assert!(check_input(2, unpaired.as_bytes()).is_err());
+        let service = good.replace(r#""profile":null"#, r#""profile":[]"#);
+        assert!(check_input(2, service.as_bytes()).is_ok());
     }
 
     /// The inputs of pilot services from before the check: the first one had

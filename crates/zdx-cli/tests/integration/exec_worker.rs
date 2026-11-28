@@ -72,6 +72,9 @@ async fn test_exec_runs_only_its_own_worker_exec_contract() {
         .mount(&mock)
         .await;
 
+    // Refused before anything else runs: even a config that cannot be read
+    // does not hide the mismatch, and nothing is written in the home.
+    std::fs::write(home.path().join("config.toml"), "not = [valid").unwrap();
     let refused = exec(&home, &root, &mock, "999");
     assert!(!refused.status.success());
     let stderr = String::from_utf8_lossy(&refused.stderr);
@@ -81,10 +84,16 @@ async fn test_exec_runs_only_its_own_worker_exec_contract() {
         bodies.lock().unwrap().is_empty(),
         "a refused prompt asked the model"
     );
-    assert!(
-        !home.path().join("threads").join("worker-1.jsonl").exists(),
-        "a refused prompt wrote its thread"
+    let written: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(
+        written,
+        ["config.toml"],
+        "a refused prompt wrote in the home"
     );
+    std::fs::remove_file(home.path().join("config.toml")).unwrap();
 
     let ran = exec(&home, &root, &mock, "1");
     assert!(

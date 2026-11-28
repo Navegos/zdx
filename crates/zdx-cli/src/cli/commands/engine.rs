@@ -135,9 +135,6 @@ pub async fn thread_op(
         protocol == CHILD_PROTOCOL,
         "this build speaks child protocol {CHILD_PROTOCOL}, the coordinator {protocol}"
     );
-    if worker_exec.is_some() {
-        zdx_engine::orchestration::coordinator_ops::check_worker_exec(worker_exec)?;
-    }
     let mut line = String::new();
     std::io::stdin()
         .read_line(&mut line)

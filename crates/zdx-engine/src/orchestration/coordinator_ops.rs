@@ -155,7 +155,7 @@ pub fn check_worker_exec(version: Option<u32>) -> Result<()> {
             "this build runs a Go coordinator's workers with worker exec {WORKER_EXEC}, the coordinator {other}"
         ),
         None => bail!(
-            "this request decides on a Go coordinator's workers: pass --worker-exec {WORKER_EXEC}"
+            "this request decides on a Go coordinator's workers: pass its worker exec contract (--worker-exec {WORKER_EXEC})"
         ),
     }
 }

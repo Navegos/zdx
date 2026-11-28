@@ -1524,6 +1524,7 @@ fn cli_enters_alt_screen(cli: &Cli) -> bool {
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
+    check_worker_exec_arg(&cli)?;
 
     if let Some(value) = cli.debug_trace.as_deref() {
         // set_var is unsafe in Rust 2024 (process-global mutation)
@@ -1547,6 +1548,25 @@ pub fn run() -> Result<()> {
     let rt = tokio::runtime::Runtime::new().context("create tokio runtime")?;
 
     rt.block_on(dispatch(cli))
+}
+
+/// A Go coordinator's worker exec contract (`--worker-exec`), checked
+/// before anything else runs (logs, config, the thread): a mismatch is the
+/// whole answer.
+fn check_worker_exec_arg(cli: &Cli) -> Result<()> {
+    let version = match &cli.command {
+        Some(
+            Commands::Exec { worker_exec, .. }
+            | Commands::Engine {
+                command: EngineCommands::ThreadOp { worker_exec, .. },
+            },
+        ) => *worker_exec,
+        _ => None,
+    };
+    if version.is_some() {
+        zdx_engine::orchestration::coordinator_ops::check_worker_exec(version)?;
+    }
+    Ok(())
 }
 
 async fn dispatch(cli: Cli) -> Result<()> {
@@ -1755,9 +1775,6 @@ fn resolve_exec_prompt(
 }
 
 async fn run_exec_command(context: &DispatchContext<'_>, input: ExecCommandInput) -> Result<()> {
-    if let Some(version) = input.worker_exec {
-        zdx_engine::orchestration::coordinator_ops::check_worker_exec(Some(version))?;
-    }
     let thread_opts: ThreadPersistenceOptions = context.thread_args.into();
     let root_path = resolve_root(context.root, context.worktree_id)?;
     let root_string = root_path.to_string_lossy().to_string();
