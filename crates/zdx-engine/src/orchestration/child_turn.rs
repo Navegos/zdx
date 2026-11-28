@@ -889,6 +889,18 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
             if !wait_for_go().await {
                 return Ok(());
             }
+            // A profile turn's thread-control reader watches stdin itself.
+            if input.profile.is_none() {
+                std::thread::spawn(|| {
+                    use std::io::BufRead as _;
+                    for line in std::io::stdin().lock().lines() {
+                        if line.is_err() {
+                            break;
+                        }
+                    }
+                    service_gone();
+                });
+            }
             input
         }
     };
@@ -918,6 +930,7 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
         (ok, finished)
     });
     run_child(&args, input, events, cancel, Arc::clone(&lease)).await;
+    TURN_SAVED.store(true, std::sync::atomic::Ordering::SeqCst);
     let (events_written, finished) = printer.await.unwrap_or((false, None));
     interrupt.abort();
     drop(lease);
@@ -927,6 +940,27 @@ pub async fn serve_child_turn(args: ChildTurnArgs) -> Result<()> {
     }
     write_line(&ChildLine::Persisted)?;
     Ok(())
+}
+
+/// Set once the child's turn is on disk: stdin closing after that is the
+/// service's normal end of the channel.
+static TURN_SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A checked child's stdin closed (protocol 2: the service holds its end
+/// for the whole turn). Before the turn is saved, that means the service
+/// is gone: stop now, without saving, as a service's supervisor stops its
+/// children when it dies, so the thread's run lease is free again.
+fn service_gone() {
+    if !TURN_SAVED.load(std::sync::atomic::Ordering::SeqCst) {
+        use std::io::Write as _;
+        // Never `eprintln!`: with the service gone, stderr is a broken pipe,
+        // and a failed print would panic this thread instead of stopping.
+        let _ = writeln!(
+            std::io::stderr(),
+            "zdx engine chat-turn: the service closed the turn's channel before the turn was saved; stopping"
+        );
+        std::process::exit(3);
+    }
 }
 
 /// The input of a service that speaks `protocol`, when this build can run
@@ -1147,7 +1181,8 @@ async fn run_child(
 ) {
     let steer = SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone())));
     if let Some(workers) = input.profile {
-        let controls: Arc<dyn RemoteThreadControls> = ServiceControls::start();
+        let controls: Arc<dyn RemoteThreadControls> =
+            ServiceControls::start(args.protocol.is_some());
         let mut registry = crate::tools::ToolRegistry::builtins();
         for tool in OrchestratorTool::remote(&controls) {
             registry.register_boxed(Arc::new(tool));
@@ -1197,7 +1232,9 @@ struct ServiceControls {
 
 #[cfg(unix)]
 impl ServiceControls {
-    fn start() -> Arc<Self> {
+    /// `checked`: a protocol 2 child, whose stdin closing before the turn
+    /// is saved means the service is gone ([`service_gone`]).
+    fn start(checked: bool) -> Arc<Self> {
         let controls = Arc::new(Self {
             next_id: std::sync::atomic::AtomicU64::new(1),
             waiting: std::sync::Mutex::new(Some(std::collections::HashMap::new())),
@@ -1222,6 +1259,9 @@ impl ServiceControls {
             }
             // Dropping the senders fails the calls still waiting.
             reader.lock().take();
+            if checked {
+                service_gone();
+            }
         });
         controls
     }
