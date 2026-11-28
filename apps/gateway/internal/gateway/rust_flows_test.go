@@ -182,8 +182,9 @@ func (c *skipClock) Sleep(ctx context.Context, d time.Duration) error {
 }
 
 // realGateway is the whole gateway (BotComponents, as serve wires it)
-// against a real `zdx engine serve` on a temp home, a mock model
-// endpoint and the fake Bot API.
+// against a real `zdx engine serve` on a temp home (or, with
+// sandbox.CoordinatorEnv, `zdx-go coordinator serve` with that zdx as its
+// runner), a mock model endpoint and the fake Bot API.
 type realGateway struct {
 	t       *testing.T
 	home    string
@@ -193,10 +194,21 @@ type realGateway struct {
 	logPath string
 	update  int
 	msgID   int64
+	// coordinator: the socket is served by the Go coordinator.
+	coordinator bool
+	// slow holds every model request that carries slowMark until it is
+	// closed (releaseSlow).
+	slow     chan struct{}
+	slowOnce sync.Once
 
 	mu      sync.Mutex
 	prompts []string
 }
+
+// slowMark in a message keeps its model requests waiting (realGateway.slow).
+const slowMark = "SLOW-SYNTHETIC"
+
+func (g *realGateway) releaseSlow() { g.slowOnce.Do(func() { close(g.slow) }) }
 
 func startRealGateway(t *testing.T, config string) *realGateway {
 	t.Helper()
@@ -206,7 +218,10 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
-	g := &realGateway{t: t, home: home, root: t.TempDir(), logPath: filepath.Join(home, "service.log"), msgID: 10}
+	coordinator := sandbox.Coordinator(t)
+	g := &realGateway{t: t, home: home, root: t.TempDir(), logPath: filepath.Join(home, "service.log"), msgID: 10,
+		coordinator: coordinator != "", slow: make(chan struct{})}
+	t.Cleanup(g.releaseSlow)
 	t.Cleanup(func() {
 		if t.Failed() {
 			b, _ := os.ReadFile(g.logPath)
@@ -225,6 +240,12 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 		g.prompts = append(g.prompts, string(b))
 		n := len(g.prompts)
 		g.mu.Unlock()
+		if strings.Contains(string(b), slowMark) {
+			select {
+			case <-g.slow:
+			case <-time.After(60 * time.Second):
+			}
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		io.WriteString(w, e2eSSE(fmt.Sprintf("MOCK-%d", n)))
 	}))
@@ -233,6 +254,9 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 	logFile, _ := os.Create(g.logPath)
 	t.Cleanup(func() { logFile.Close() })
 	cmd := exec.Command(bin, "--root", g.root, "engine", "serve")
+	if coordinator != "" {
+		cmd = exec.Command(coordinator, "coordinator", "--root", g.root, "serve", "--runner", bin)
+	}
 	cmd.Dir = g.root
 	cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + home, "ZDX_HOME=" + home,
 		"ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL=" + provider.URL}
@@ -264,7 +288,8 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 	}
 	g.tg = newFlowTelegram(t)
 	// Chat -200 is an orchestrator chat bound to the same root.
-	settings := Settings{BotToken: token, AllowlistUserIDs: []int64{7}, AllowlistChatIDs: []int64{-100, -200}, Root: g.root,
+	// Chat -300 is a group without topics.
+	settings := Settings{BotToken: token, AllowlistUserIDs: []int64{7}, AllowlistChatIDs: []int64{-100, -200, -300}, Root: g.root,
 		Profiles: []Profile{{Name: "synthetic", ChatID: -200, Cwd: g.root, Orchestrator: true}}}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
@@ -306,6 +331,16 @@ func (g *realGateway) sayIn(chat, topic int64, text string) int64 {
 	quoted, _ := json.Marshal(text)
 	g.tg.push(fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,%s"chat":{"id":%d,"type":"supergroup","is_forum":true},"from":{"id":7,"is_bot":false},"text":%s}}`,
 		g.update, g.msgID, thread, chat, quoted))
+	return g.msgID
+}
+
+// sayGroup posts a user message in group -300, which has no topics.
+func (g *realGateway) sayGroup(text string) int64 {
+	g.update++
+	g.msgID++
+	quoted, _ := json.Marshal(text)
+	g.tg.push(fmt.Sprintf(`{"update_id":%d,"message":{"message_id":%d,"chat":{"id":-300,"type":"group"},"from":{"id":7,"is_bot":false},"text":%s}}`,
+		g.update, g.msgID, quoted))
 	return g.msgID
 }
 
