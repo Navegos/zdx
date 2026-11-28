@@ -49,6 +49,7 @@ pub async fn run(
             activity_parent_thread_id: None,
             activity_subagent_name: None,
             steer_file: None,
+            worker_activity: false,
         })
         .await;
     }

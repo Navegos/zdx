@@ -182,6 +182,11 @@ enum Commands {
         /// new lines at safe points (after each tool round).
         #[arg(long = "steer-file", hide = true, value_name = "PATH")]
         steer_file: Option<PathBuf>,
+
+        /// Internal: also write each tool call's worker activity as a
+        /// `{"type":"worker_activity",...}` line (a Go coordinator's worker).
+        #[arg(long = "worker-activity", hide = true)]
+        worker_activity: bool,
     },
 
     /// Generate images with Gemini, `OpenAI`, or `OpenAI` Codex image models
@@ -1698,6 +1703,7 @@ struct ExecCommandInput {
     activity_parent_thread_id: Option<String>,
     activity_subagent_name: Option<String>,
     steer_file: Option<PathBuf>,
+    worker_activity: bool,
 }
 
 struct ImagineCommandInput {
@@ -1776,6 +1782,7 @@ async fn run_exec_command(context: &DispatchContext<'_>, input: ExecCommandInput
         activity_parent_thread_id: input.activity_parent_thread_id.as_deref(),
         activity_subagent_name: input.activity_subagent_name.as_deref(),
         steer_file: input.steer_file,
+        worker_activity: input.worker_activity,
     })
     .await
 }
@@ -1842,6 +1849,7 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
             activity_parent_thread_id,
             activity_subagent_name,
             steer_file,
+            worker_activity,
         } => {
             run_exec_command(
                 context,
@@ -1862,6 +1870,7 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
                     activity_parent_thread_id,
                     activity_subagent_name,
                     steer_file,
+                    worker_activity,
                 },
             )
             .await

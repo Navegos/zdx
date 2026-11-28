@@ -588,30 +588,10 @@ pub async fn read_stdout_events<R: AsyncRead + Unpin>(
         let Ok(event) = serde_json::from_str::<AgentEvent>(trimmed) else {
             continue;
         };
+        for chunk in tool_chunks(&event, &mut seen_ids) {
+            on_event(ChildEvent::Tool(&chunk));
+        }
         match event {
-            AgentEvent::ToolInputCompleted { id, name, input } => {
-                let name = name.to_ascii_lowercase();
-                if seen_ids.insert(id.clone()) {
-                    on_event(ChildEvent::Tool(
-                        &serde_json::json!({ "t": "start", "id": id, "name": name }),
-                    ));
-                }
-                if let Some(arg) = extract_key_arg(&name, &input) {
-                    on_event(ChildEvent::Tool(
-                        &serde_json::json!({ "t": "input", "id": id, "arg": arg }),
-                    ));
-                }
-            }
-            AgentEvent::ToolStarted { id, name } if seen_ids.insert(id.clone()) => {
-                let name = name.to_ascii_lowercase();
-                on_event(ChildEvent::Tool(
-                    &serde_json::json!({ "t": "start", "id": id, "name": name }),
-                ));
-            }
-            AgentEvent::ToolCompleted { id, result, .. } => {
-                let t = if result.is_ok() { "done" } else { "error" };
-                on_event(ChildEvent::Tool(&serde_json::json!({ "t": t, "id": id })));
-            }
             AgentEvent::UserMessageInjected { id, .. } => {
                 on_event(ChildEvent::SteerInjected(&id));
             }
@@ -633,6 +613,37 @@ pub async fn read_stdout_events<R: AsyncRead + Unpin>(
     }
 
     Ok(StreamOutcome { turn })
+}
+
+/// The tool lifecycle chunks (`{"t":"start"|"input"|"done"|"error", ...}`)
+/// of one child agent event: a call's start once per id (`seen`), its key
+/// argument, and its end. Also written by `zdx exec --worker-activity`.
+pub fn tool_chunks<S: std::hash::BuildHasher>(
+    event: &AgentEvent,
+    seen: &mut HashSet<String, S>,
+) -> Vec<Value> {
+    match event {
+        AgentEvent::ToolInputCompleted { id, name, input } => {
+            let name = name.to_ascii_lowercase();
+            let mut chunks = Vec::new();
+            if seen.insert(id.clone()) {
+                chunks.push(serde_json::json!({ "t": "start", "id": id, "name": name }));
+            }
+            if let Some(arg) = extract_key_arg(&name, input) {
+                chunks.push(serde_json::json!({ "t": "input", "id": id, "arg": arg }));
+            }
+            chunks
+        }
+        AgentEvent::ToolStarted { id, name } if seen.insert(id.clone()) => {
+            let name = name.to_ascii_lowercase();
+            vec![serde_json::json!({ "t": "start", "id": id, "name": name })]
+        }
+        AgentEvent::ToolCompleted { id, result, .. } => {
+            let t = if result.is_ok() { "done" } else { "error" };
+            vec![serde_json::json!({ "t": t, "id": id })]
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Extracts the most useful single argument to display for a child tool call.

@@ -52,6 +52,11 @@ pub struct ExecOptions {
     pub tool_timeout: Option<std::time::Duration>,
     /// Worker steer file (`--steer-file`), read at safe points.
     pub steer_file: Option<PathBuf>,
+    /// Also write `{"type":"worker_activity","activity":…}` lines: each tool
+    /// call's start, key argument, and end, as the engine service's worker
+    /// manager reads them from a worker's stream
+    /// (`core::subagent::tool_chunks`).
+    pub worker_activity: bool,
 }
 
 impl From<&ExecOptions> for AgentOptions {
@@ -204,6 +209,7 @@ pub async fn run_exec(
         render_rx,
         options.event_filter.clone(),
         options.stream,
+        options.worker_activity,
     );
 
     // Spawn persist task if thread exists
@@ -278,27 +284,53 @@ pub struct ExecRenderer {
     stream: bool,
     /// A line could not be written: the parent may have missed an event.
     write_failed: bool,
+    /// Tool call ids whose start was written as worker activity; `None`
+    /// writes no worker activity.
+    activity: Option<std::collections::HashSet<String>>,
 }
 
 impl Default for ExecRenderer {
     fn default() -> Self {
-        Self::new(Vec::new(), false)
+        Self::new(Vec::new(), false, false)
     }
 }
 
 impl ExecRenderer {
     /// Creates a new CLI renderer.
-    pub fn new(event_filter: Vec<String>, stream: bool) -> Self {
+    pub fn new(event_filter: Vec<String>, stream: bool, worker_activity: bool) -> Self {
         Self {
             stdout: stdout(),
             event_filter,
             stream,
             write_failed: false,
+            activity: worker_activity.then(std::collections::HashSet::new),
         }
     }
 
     /// Handles a single agent event by writing a compact JSON object per line.
     pub fn handle_event(&mut self, event: &AgentEvent) {
+        self.write_activity(event);
+        self.write_event(event);
+    }
+
+    /// The event's worker activity lines, before the event's own line.
+    fn write_activity(&mut self, event: &AgentEvent) {
+        let Some(seen) = self.activity.as_mut() else {
+            return;
+        };
+        for chunk in zdx_engine::core::subagent::tool_chunks(event, seen) {
+            let Some(activity) =
+                zdx_engine::core::workers::WorkerActivity::from_chunk_value(&chunk)
+            else {
+                continue;
+            };
+            let line = serde_json::json!({"type": "worker_activity", "activity": activity});
+            let written = writeln!(self.stdout, "{line}").and_then(|()| self.stdout.flush());
+            self.write_failed |= written.is_err();
+        }
+    }
+
+    fn write_event(&mut self, event: &AgentEvent) {
         let Some(event) = sanitize_exec_event(event, self.stream) else {
             return;
         };
@@ -333,9 +365,10 @@ pub fn spawn_exec_renderer_task_with_filter(
     mut rx: zdx_engine::core::agent::AgentEventRx,
     event_filter: Vec<String>,
     stream: bool,
+    worker_activity: bool,
 ) -> JoinHandle<bool> {
     tokio::spawn(async move {
-        let mut renderer = ExecRenderer::new(event_filter, stream);
+        let mut renderer = ExecRenderer::new(event_filter, stream, worker_activity);
 
         while let Some(event) = rx.recv().await {
             renderer.handle_event(&event);
@@ -448,6 +481,7 @@ mod tests {
             activity_subagent_name: None,
             tool_timeout: Some(std::time::Duration::from_secs(45)),
             steer_file: None,
+            worker_activity: false,
         };
 
         assert_eq!(
@@ -477,6 +511,7 @@ mod tests {
             activity_subagent_name: None,
             tool_timeout: None,
             steer_file: None,
+            worker_activity: false,
         };
         let agent_opts = AgentOptions::from(&opts);
 

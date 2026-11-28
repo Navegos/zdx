@@ -235,7 +235,7 @@ impl WorkerActivity {
         Self::from_chunk_value(&serde_json::from_str(chunk).ok()?)
     }
 
-    pub(crate) fn from_chunk_value(value: &Value) -> Option<Self> {
+    pub fn from_chunk_value(value: &Value) -> Option<Self> {
         let id = value.get("id")?.as_str()?.to_string();
         match value.get("t")?.as_str()? {
             "start" => Some(Self::ToolStarted {
