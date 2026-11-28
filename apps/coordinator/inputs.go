@@ -59,7 +59,12 @@ type Input struct {
 	// steer file) and has no attempt of its own since. That runner may
 	// have added it to the thread, which keeps only its text, so a pending
 	// steered input without SinceLines is ambiguous, not not_started.
-	Steered   bool   `json:"steered,omitempty"`
+	Steered bool `json:"steered,omitempty"`
+	// Owner is the process id of the coordinator that last kept the input
+	// pending. A pending input whose owner no longer runs is one a stopped
+	// coordinator left (reconciled when a server starts); 0 is a record
+	// from before the field, which only `reconcile` settles.
+	Owner     int    `json:"owner,omitempty"`
 	CreatedAt string `json:"created_at"`
 	UpdatedAt string `json:"updated_at"`
 }

@@ -212,7 +212,7 @@ func Accept(t Turn) (Turn, Input, error) {
 	}
 	stamp := now()
 	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Profile: t.Profile, Text: t.Text,
-		State: StatePending, Runner: t.Runner, CreatedAt: stamp, UpdatedAt: stamp}
+		State: StatePending, Runner: t.Runner, Owner: os.Getpid(), CreatedAt: stamp, UpdatedAt: stamp}
 	if err := save(t.Home, in); err != nil {
 		return t, Input{}, fmt.Errorf("keep the input: %w", err)
 	}
@@ -435,7 +435,7 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		}
 		in.SinceLines = &since
 	}
-	in.Rerun, in.Steered = t.Rerun, false
+	in.Rerun, in.Steered, in.Owner = t.Rerun, false, os.Getpid()
 	in.State, in.Reason, in.UpdatedAt = StatePending, "", now()
 	if err := save(t.Home, in); err != nil {
 		return keep(t, in, untouched, "keep the input: "+err.Error())

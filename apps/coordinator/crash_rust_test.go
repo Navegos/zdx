@@ -347,3 +347,142 @@ func crashDuringDrain(t *testing.T, mode, runner, zdxGo string) drainRun {
 	}
 	return drainRun{Shape: threadShape(f.home, thread), Moved: job(bodies[4]), Detached: job(bodies[5])}
 }
+
+// The Go coordinator dies (SIGKILL) while a turn's model request runs,
+// with a message queued behind the turn and a steer admitted into it. The
+// runner stops with it, unsaved. The next coordinator reconciles what the
+// dead one left before the thread runs anything, with the real runner
+// under the lease: the turn's message is recorded with one saved failure,
+// the queued message is not_started, and the steer is ambiguous (the
+// runner may have added it). Nothing runs on its own, and a second restart
+// changes nothing. Try again is refused while the steer is ambiguous; once
+// the user discarded the steer and the queued message, it answers the
+// saved message once, without sending it again.
+func TestRealCoordinatorKilledMidTurnReconcilesAtRestart(t *testing.T) {
+	runner := realRunner(t)
+	zdxGo := os.Getenv(ZdxGoEnv)
+	if zdxGo == "" {
+		missing(t, ZdxGoEnv+" not set")
+	}
+	h := newRealHome(t, nil)
+	var mu sync.Mutex
+	requests := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		mu.Lock()
+		requests++
+		n := requests
+		mu.Unlock()
+		if n == 1 {
+			select {
+			case <-r.Context().Done():
+			case <-time.After(60 * time.Second):
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, sse(fmt.Sprintf("ANSWER-%d", n)))
+	}))
+	t.Cleanup(srv.Close)
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return requests
+	}
+	env := append(append([]string(nil), h.env[:len(h.env)-1]...), "ANTHROPIC_BASE_URL="+srv.URL)
+	s := startService(t, h.fixture, "go", runner, zdxGo, env)
+	ctx := context.Background()
+	c := chat.New(h.home, h.root)
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(20 * time.Second); count() < 1; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("no model request: %s", s.output())
+		}
+	}
+	if st, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "steer me", Steer: true}); err != nil || !st.InTurn {
+		t.Fatalf("steer %+v %v", st, err)
+	}
+	if st, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Text: "queued"}); err != nil || st.InTurn {
+		t.Fatalf("queued %+v %v", st, err)
+	}
+
+	s.kill()
+	waitGone(t, "the runner", "engine chat-turn --thread thread-1", 15*time.Second)
+	if got := strings.Join(h.saved(), "|"); got != "user:hello" {
+		t.Fatalf("saved before the restart %q", got)
+	}
+
+	states := func() map[string]string {
+		inputs, err := Inputs(h.home)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]string{}
+		for _, in := range inputs {
+			out[in.Text] = in.State
+		}
+		return out
+	}
+	settled := func() map[string]string {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+			got := states()
+			pending := false
+			for _, st := range got {
+				pending = pending || st == StatePending
+			}
+			if !pending {
+				return got
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("still pending after the restart: %v\n%s", got, s.output())
+			}
+		}
+	}
+	s.start()
+	want := map[string]string{"hello": StateRecorded, "queued": StateNotStarted, "steer me": StateAmbiguous}
+	if got := settled(); fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("after the restart %v", got)
+	}
+	if got := strings.Join(h.saved(), "|"); got != "user:hello|notice:turn_failed" || count() != 1 {
+		t.Fatalf("saved %q, %d model requests", got, count())
+	}
+	before := h.threadBytes()
+	s.kill()
+	s.start()
+	if got := settled(); fmt.Sprint(got) != fmt.Sprint(want) || h.threadBytes() != before || count() != 1 {
+		t.Fatalf("a second restart changed something: %v, %d requests", got, count())
+	}
+	if entries, _ := os.ReadDir(filepath.Join(h.home, "run", "go-turns")); len(entries) != 0 {
+		t.Logf("turn files the killed coordinator left: %d", len(entries))
+	}
+
+	c = chat.New(h.home, h.root)
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err == nil || !strings.Contains(err.Error(), "outcome is unknown") {
+		t.Fatalf("Try again with an ambiguous steer: %v", err)
+	}
+	inputs, _ := Inputs(h.home)
+	for _, in := range inputs {
+		if in.Text != "hello" {
+			if err := Discard(h.home, in.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	sub, err := c.Subscribe(ctx, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err != nil {
+		t.Fatal(err)
+	}
+	collect(t, sub, 1)
+	if got := strings.Join(h.saved(), "|"); got != "user:hello|notice:turn_failed|assistant:ANSWER-2" || count() != 2 {
+		t.Fatalf("saved %q, %d model requests", got, count())
+	}
+	if left := states(); len(left) != 0 {
+		t.Fatalf("kept %v", left)
+	}
+}

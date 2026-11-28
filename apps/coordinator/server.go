@@ -81,6 +81,9 @@ type Server struct {
 	// ctx is Serve's: queued worker updates run under it.
 	ctx     context.Context
 	workers workerState
+	// startup runs the reconciliation of inputs stopped coordinators left
+	// (startup.go).
+	startup sync.WaitGroup
 }
 
 type threadState struct {
@@ -96,6 +99,9 @@ type threadState struct {
 	// draining: a drainThread runs this thread's queue (one at a time, so
 	// a turn never starts before the last one's lease is closed).
 	draining bool
+	// reconciling: inputs a stopped coordinator left are being settled
+	// (startup.go); the queue waits.
+	reconciling bool
 }
 
 type queued struct {
@@ -218,6 +224,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 	}
 	s.ctx = ctx
 	s.mu.Unlock()
+	s.reconcileAtStart(ctx)
 	go func() {
 		<-ctx.Done()
 		ln.Close()
@@ -272,6 +279,7 @@ func (s *Server) drain() {
 		time.Sleep(20 * time.Millisecond)
 	}
 	s.workers.wg.Wait()
+	s.startup.Wait()
 	// Runners still waiting for background commands stop with the server,
 	// as the Rust service's children stop with it.
 	s.mu.Lock()
@@ -413,7 +421,7 @@ func threadStatus(id string, th *threadState) map[string]any {
 	}
 	return map[string]any{
 		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
-		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0, "workers": []any{},
+		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling, "workers": []any{},
 	}
 }
 
@@ -506,7 +514,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued))
 		return
 	}
-	idle := th.running == nil && th.held == nil && len(th.queue) == 0
+	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling
 	s.mu.Unlock()
 	var in Input
 	var err error
@@ -531,7 +539,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		}
 	}
 	s.mu.Lock()
-	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0) {
+	if req.Rerun && (th.running != nil || th.held != nil || len(th.queue) > 0 || th.reconciling) {
 		s.mu.Unlock()
 		write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
 		return
@@ -595,7 +603,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 // empty.
 func (s *Server) drainThread(ctx context.Context, threadID string) {
 	s.mu.Lock()
-	if th := s.threads[threadID]; th == nil || th.draining {
+	if th := s.threads[threadID]; th == nil || th.draining || th.reconciling {
 		s.mu.Unlock()
 		return
 	} else {
