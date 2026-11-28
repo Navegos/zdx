@@ -505,15 +505,24 @@ enum EngineCommands {
         #[arg(long, value_name = "N")]
         protocol: Option<u32>,
     },
-    /// Answers one `catalog`, `update_thread`, or thread view request line
-    /// on stdin here, never through an engine service (internal: a
-    /// coordinator's thread operations, SPEC §18 Go coordinator), and
-    /// prints the reply line; views are built for `--root`
+    /// Answers one `catalog`, `update_thread`, thread view,
+    /// `resolve_thread`, `compose_user_text`, `reply_parts`, or
+    /// `record_delivery` request line on stdin here, never through an engine
+    /// service (internal: a coordinator's thread operations, SPEC §18 Go
+    /// coordinator), and prints the reply line; views are built for `--root`
     #[command(hide = true)]
     ThreadOp {
         /// The child protocol the coordinator speaks
         #[arg(long, value_name = "N")]
         protocol: u32,
+        /// A `record_delivery`'s thread run lease, passed as this
+        /// descriptor (the coordinator holds the thread for the delivery)
+        #[arg(long, value_name = "FD")]
+        run_lease_fd: Option<i32>,
+        /// Write the `record_delivery` record with every pending item
+        /// `unknown` (its deliverer went away mid-delivery)
+        #[arg(long)]
+        interrupted: bool,
     },
     /// Reconciles a chat turn whose runner stopped without a saved
     /// outcome (internal: a coordinator's recovery, SPEC §18 Go
@@ -2221,9 +2230,11 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             run_lease_fd,
             protocol,
         } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd, protocol).await,
-        EngineCommands::ThreadOp { protocol } => {
-            commands::engine::thread_op(&root_path, protocol).await
-        }
+        EngineCommands::ThreadOp {
+            protocol,
+            run_lease_fd,
+            interrupted,
+        } => commands::engine::thread_op(&root_path, protocol, run_lease_fd, interrupted).await,
         EngineCommands::ReconcileTurn {
             thread,
             input,

@@ -100,12 +100,17 @@ pub async fn chat_turn(
     }
 }
 
-/// `zdx engine thread-op` (internal): one `catalog`, `update_thread`, or
+/// `zdx engine thread-op` (internal): one `catalog`, `update_thread`,
 /// thread view (`thread_views`: `threads_list`, `thread_view`,
-/// `thread_trajectory`, `thread_workers`) request line on stdin, answered
-/// here as the engine service answers it (the same functions), never
-/// through a running service; prints the reply line, an `error` reply
-/// included. Catalogs and views read as in the service, keeping the thread
+/// `thread_trajectory`, `thread_workers`), `resolve_thread`,
+/// `compose_user_text`, `reply_parts`, or `record_delivery` request line on
+/// stdin, answered here as the engine service answers it (the same
+/// functions), never through a running service; prints the reply line, an
+/// `error` reply included. A `record_delivery` writes the record to the
+/// thread file; the coordinator checks the hold's turn and holder first, and
+/// passes the thread's run lease (`run_lease_fd`, checked to be that
+/// thread's) while it holds the thread for the delivery. `interrupted` writes
+/// the record with its pending items `unknown`. Catalogs and views read as in the service, keeping the thread
 /// index (a derived cache) in sync, so a thread written since is seen; they
 /// write no thread. Views are built for `views_root` from files on disk
 /// with no live workers (a coordinator that runs this manages none). An update never makes a thread a persistent
@@ -113,7 +118,13 @@ pub async fn chat_turn(
 ///
 /// # Errors
 /// When the protocol is not this build's or stdin cannot be read.
-pub async fn thread_op(views_root: &Path, protocol: u32) -> Result<()> {
+#[allow(clippy::too_many_lines)] // one match over the operations it answers
+pub async fn thread_op(
+    views_root: &Path,
+    protocol: u32,
+    run_lease_fd: Option<i32>,
+    interrupted: bool,
+) -> Result<()> {
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
     use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _, ViewRequest};
@@ -160,14 +171,59 @@ pub async fn thread_op(views_root: &Path, protocol: u32) -> Result<()> {
                 code: Some(err.code),
             },
         },
+        Ok(Request::ResolveThread { chat_id, topic_id }) => {
+            match tokio::task::spawn_blocking(move || thread_ops::resolve_thread(chat_id, topic_id))
+                .await
+            {
+                Ok(Ok(route)) => Reply::ThreadRoute(route),
+                Ok(Err(err)) => coded_reply(&err),
+                Err(err) => coded_reply(&anyhow::anyhow!("resolve thread: {err}")),
+            }
+        }
+        Ok(Request::ComposeUserText(input)) => Reply::Text {
+            text: zdx_engine::core::chat_turn::compose_user_text(&input),
+        },
+        Ok(Request::ReplyParts { final_text }) => {
+            Reply::ReplyParts(zdx_engine::core::chat_turn::reply_parts(&final_text))
+        }
+        Ok(Request::RecordDelivery {
+            thread_id, record, ..
+        }) => match record_delivery(&thread_id, record, run_lease_fd, interrupted) {
+            Ok(user_summary) => Reply::DeliveryRecorded { user_summary },
+            Err(err) => coded_reply(&err),
+        },
         Ok(_) => error(
             ErrorCode::Invalid,
-            "thread-op answers catalog, update_thread, and the thread views only".to_string(),
+            "thread-op answers catalog, update_thread, the thread views, resolve_thread, \
+             compose_user_text, reply_parts, and record_delivery only"
+                .to_string(),
         ),
         Err(err) => error(ErrorCode::Invalid, format!("parse the request: {err}")),
     };
     println!("{}", serde_json::to_string(&reply)?);
     Ok(())
+}
+
+/// A coordinator's `record_delivery`, under the thread's run lease when it
+/// passes one.
+fn record_delivery(
+    thread_id: &str,
+    record: zdx_engine::core::delivery::DeliveryRecord,
+    run_lease_fd: Option<i32>,
+    interrupted: bool,
+) -> Result<Option<String>> {
+    #[cfg(unix)]
+    let _lease = run_lease_fd
+        .map(|fd| zdx_engine::core::thread_lease::ThreadRunLease::adopt_inherited(thread_id, fd))
+        .transpose()?;
+    #[cfg(not(unix))]
+    anyhow::ensure!(run_lease_fd.is_none(), "run leases need Unix");
+    let record = if interrupted {
+        record.interrupted()
+    } else {
+        record
+    };
+    zdx_engine::orchestration::thread_ops::record_delivery(thread_id, record)
 }
 
 /// The reply the engine service sends for `err`: its code when it has one.
