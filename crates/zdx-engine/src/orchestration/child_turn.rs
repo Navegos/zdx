@@ -32,8 +32,9 @@
 //!   calls once the turn is cancelled or finished, and closes the channel
 //!   when the turn ends.
 //!
-//! Ordinary-thread turns of the chat TUI, editors (ACP), and the bot's
-//! Telegram topics, and persistent-profile turns, run here ([`eligible`]).
+//! Every turn of the service runs here ([`eligible`]): ordinary turns of the
+//! chat TUI, editors (ACP), the bot's Telegram topics, and `zdx engine send
+//! --ordinary`, and persistent-profile turns.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -113,18 +114,13 @@ struct ChildInput {
     profile: Option<Vec<WorkerSnapshot>>,
 }
 
-/// Whether `request` runs in a child: a turn on an ordinary thread of the
-/// chat TUI or an editor (ACP), or a Telegram-routed one of the bot, or a
-/// persistent-profile turn. The service keeps a routed turn's delivery hold
-/// and the workers; only the turn moves.
+/// Whether `request` runs in a child: every turn does on Unix (ordinary
+/// turns of every client, routed or not, and persistent-profile turns). The
+/// service keeps a routed turn's delivery hold and the workers; only the
+/// turn moves.
 #[must_use]
-pub fn eligible(request: &TurnRequest) -> bool {
+pub fn eligible(_request: &TurnRequest) -> bool {
     cfg!(unix)
-        && (!request.ordinary
-            || match request.route {
-                Some(_) => request.client == OrdinaryClient::Service,
-                None => matches!(request.client, OrdinaryClient::Chat | OrdinaryClient::Acp),
-            })
 }
 
 /// The service side: runs `request` as a child turn and resolves once the

@@ -1652,8 +1652,7 @@ async fn test_child_failure_before_the_message_is_saved_saves_it_for_the_rerun()
 
 /// A Telegram-routed ordinary turn (the bot's topic), run first in the
 /// service and then in a child: the same agent events and saved thread, and
-/// both prompts carry the Telegram layer. An ordinary turn with no client
-/// and no route (`zdx engine send --ordinary`) still runs in the service.
+/// both prompts carry the Telegram layer.
 #[tokio::test]
 async fn test_child_telegram_turn_matches_the_in_process_turn() {
     if !can_bind_localhost() {
@@ -1703,12 +1702,89 @@ async fn test_child_telegram_turn_matches_the_in_process_turn() {
     for body in bodies.lock().unwrap().iter() {
         assert!(body.contains("You are replying in Telegram"), "{body}");
     }
+    child.process.kill().await.ok();
+}
 
-    let mut plain = child.submit(None, "plain service turn", "turn");
-    plain["chat"] = json!(false);
-    let (_, events) = follow_turn(&child, &plain).await;
-    assert_eq!(events.last().unwrap()["final_text"], "TOPIC-ANSWER");
-    assert_eq!(child.log().matches(CHILD_LOG).count(), 1, "{}", child.log());
+/// `zdx engine send --ordinary --wait` (no client, no route), first in the
+/// service and then in a child: the same printed events and saved thread,
+/// and both prompts carry the non-interactive (exec) layer.
+#[tokio::test]
+async fn test_child_engine_send_ordinary_matches_the_in_process_turn() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let mock = MockServer::start().await;
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&bodies);
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(move |req: &Request| {
+            seen.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&req.body).to_string());
+            sse_response(&text_sse("SENT-ANSWER"))
+        })
+        .mount(&mock)
+        .await;
+    let send = |service: &Service, thread: &str| -> Vec<Value> {
+        let output = crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", service.home.path())
+            .args(["--root", service.root.path().to_str().unwrap()])
+            .args([
+                "engine",
+                "send",
+                "--ordinary",
+                "--thread",
+                thread,
+                "--model",
+                MOCK_MODEL,
+                "-p",
+                "hello send",
+                "--wait",
+            ])
+            .timeout(Duration::from_mins(1))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    let agent_types = |lines: &[Value]| -> Vec<String> {
+        lines
+            .iter()
+            .filter(|line| line["event"]["type"] == "agent")
+            .map(|line| line["event"]["event"]["type"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    let in_process = Service::start("in_process", &mock).await;
+    let lines_a = send(&in_process, "send-a");
+    assert!(
+        !in_process.log().contains(CHILD_LOG),
+        "{}",
+        in_process.log()
+    );
+    let mut child = in_process.restart("child").await;
+    let lines_b = send(&child, "send-b");
+    assert_eq!(child_turn_logs(&child, "send-b"), 1, "{}", child.log());
+    assert_eq!(agent_types(&lines_a), agent_types(&lines_b));
+    assert_eq!(lines_b.last().unwrap()["event"]["type"], "settled");
+    assert_eq!(
+        normalized(&child.thread_events("send-a")),
+        normalized(&child.thread_events("send-b")),
+    );
+    let bodies = bodies.lock().unwrap().clone();
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        assert!(body.contains("This run is non-interactive"), "{body}");
+    }
     child.process.kill().await.ok();
 }
 
