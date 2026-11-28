@@ -534,3 +534,38 @@ func TestServerKeepsAnAdmittedSteerSteered(t *testing.T) {
 		t.Fatalf("kept %+v", inputs)
 	}
 }
+
+// Stopping the server with a rerun queued (Try again of a recorded input,
+// its turn not started yet) leaves that input recorded: its message is
+// saved, and not_started would send it again as a new message. A queued
+// new message is kept not_started.
+func TestServerStopKeepsAQueuedRerunRecorded(t *testing.T) {
+	f := newFixture(t)
+	s, _, stop := startServer(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
+	zero, stamp := 0, now()
+	recorded := Input{ID: "rec1", ThreadID: "thread-r", Root: f.root, Client: "chat", Text: "hello", State: StateRecorded,
+		Reason: "the turn failed", Runner: "/absent", Owner: os.Getpid(), SinceLines: &zero, CreatedAt: stamp, UpdatedAt: stamp}
+	fresh := recorded
+	fresh.ID, fresh.Text, fresh.State, fresh.Reason, fresh.SinceLines = "new1", "later", StatePending, "", nil
+	for _, in := range []Input{recorded, fresh} {
+		if err := save(f.home, in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rerun := f.turn("/absent")
+	rerun.ThreadID, rerun.Rerun, rerun.Text = "thread-r", true, ""
+	s.mu.Lock()
+	// Draining: as if its drainer had not taken the queue yet.
+	s.threads["thread-r"] = &threadState{draining: true, queue: []*queued{
+		{id: 1, turn: rerun, input: recorded, kind: "user"},
+		{id: 2, turn: f.turn("/absent"), input: fresh, kind: "user"},
+	}}
+	s.mu.Unlock()
+	stop()
+	if in, err := LoadInput(f.home, "rec1"); err != nil || in.State != StateRecorded || in.UpdatedAt != stamp {
+		t.Fatalf("the queued rerun's input: %+v %v", in, err)
+	}
+	if in, err := LoadInput(f.home, "new1"); err != nil || in.State != StateNotStarted {
+		t.Fatalf("the queued message: %+v %v", in, err)
+	}
+}

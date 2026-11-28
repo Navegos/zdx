@@ -249,13 +249,16 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 }
 
 // drain cancels every running turn and drops the queues (their inputs
-// stay kept as not_started), then waits for the running turns to end.
+// stay kept as not_started; a queued rerun's recorded input stays as it
+// is: no attempt of it began), then waits for the running turns to end.
 func (s *Server) drain() {
 	s.stopWorkers()
 	s.mu.Lock()
 	for _, th := range s.threads {
 		for _, q := range th.queue {
-			keep(q.turn, q.input, StateNotStarted, "the coordinator stopped before the turn ran")
+			if !q.turn.Rerun {
+				keep(q.turn, q.input, StateNotStarted, "the coordinator stopped before the turn ran")
+			}
 			if q.follow != nil {
 				q.follow.close()
 			}
