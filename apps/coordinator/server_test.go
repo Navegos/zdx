@@ -268,7 +268,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	if err := c.Require(context.Background(), chat.Required...); err != nil {
 		t.Fatalf("the chat TUI's set: %v", err)
 	}
-	for _, capability := range []string{"generate", "reply_parts", "prepare_image", "rerun", "thread_context", "monitor_views", "hold_tokens"} {
+	for _, capability := range []string{"generate", "prepare_image", "prepare_photo", "rerun", "thread_context", "monitor_views", "touched_workers"} {
 		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
 			t.Fatalf("%s is reported: %v", capability, err)
 		}
@@ -280,15 +280,15 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		return `{"op":"submit","thread_id":"thread-1","root":"` + f.root + `","ordinary":true,"chat":true,"text":"x","images":[],"follow":"none","delivery":"queue"` + extra + `}`
 	}
 	for line, why := range map[string]string{
-		`{"op":"generate","kind":"title","text":"x"}`:                                  `does not serve "generate"`,
-		`{"op":"release","thread_id":"thread-1","turn_id":1}`:                          `does not serve "release"`,
-		`{"op":"monitor_snapshot"}`:                                                    `does not serve "monitor_snapshot"`,
-		`{"op":"reply_parts","final_text":"x"}`:                                        `does not serve "reply_parts"`,
-		`{"op":"record_delivery","thread_id":"thread-1"}`:                              `does not serve "record_delivery"`,
-		`{"op":"subscribe","renderer":true}`:                                           "only a plain subscription",
-		`not json`:                                                                     "not a JSON object",
-		submit(`,"route":{"chat":-1,"topic":2}`):                                       "routed",
-		submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`):                  "images",
+		`{"op":"generate","kind":"title","text":"x"}`:               `does not serve "generate"`,
+		`{"op":"release","thread_id":"thread-1","turn_id":1}`:       "`holder` token",
+		`{"op":"monitor_snapshot"}`:                                 `does not serve "monitor_snapshot"`,
+		`{"op":"prepare_photo","path":"/x.png"}`:                    `does not serve "prepare_photo"`,
+		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
+		`{"op":"subscribe","renderer":true,"thread_id":"thread-1"}`: "applies only to observers",
+		`not json`:                               "not a JSON object",
+		submit(`,"route":{"chat":-1,"topic":2}`): "without a route",
+		submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`): "images",
 		submit(`,"rerun":true`):                                                        "reruns",
 		submit(`,"model":"anthropic:x"`):                                               "model",
 		submit(`,"follow":"settled"`):                                                  "follow settled",

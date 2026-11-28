@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -22,15 +23,21 @@ import (
 
 // Capabilities this server reports in `status`. A client checks a
 // capability before it uses an operation, so everything it does not list
-// (other views, generate, reply_parts, holds, workers, …) is never sent; an
-// operation sent anyway gets an `invalid` error that names it. `catalog`
-// (`reopen_thread` is its reopen kind), `update_thread`, and the thread
-// views are answered by the runner (`zdx engine thread-op`), with the engine
-// service's own functions.
+// (other views, generate, reruns, workers, …) is never sent; an operation
+// sent anyway gets an `invalid` error that names it. `catalog`
+// (`reopen_thread` is its reopen kind), `update_thread`, the thread views,
+// `resolve_thread`, `compose_user_text`, `reply_parts`, and the write of a
+// `record_delivery` are answered by the runner (`zdx engine thread-op`),
+// with the engine service's own functions; holds and their tokens
+// (`hold_tokens`) are this server's (holds.go).
 var Capabilities = []string{
 	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread",
 	"catalog", "update_thread", "reopen_thread", "thread_views",
+	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 }
+
+// runnerOps are the read-only operations the runner answers as they are.
+var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true}
 
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
@@ -68,11 +75,19 @@ type Server struct {
 	// draining are runners whose turn is saved and who still wait for
 	// their background commands; they hold no lease.
 	draining map[chan struct{}]func()
+	// changed is closed (and replaced) when a hold or a subscription
+	// changes, so a held thread looks at its hold again.
+	changed chan struct{}
 }
 
 type threadState struct {
 	queue   []*queued
 	running *running
+	// held is the delivery hold of the thread's last turn: the thread runs
+	// nothing else until it ends (holds.go).
+	held *hold
+	// route is the Telegram route the last routed submit gave the thread.
+	route *Route
 }
 
 type queued struct {
@@ -81,6 +96,8 @@ type queued struct {
 	input Input
 	// follow streams this input's turn to the submitting connection.
 	follow *subscriber
+	// holder delivers a routed turn's reply: the follower that submitted it.
+	holder *holderRef
 }
 
 type running struct {
@@ -89,15 +106,18 @@ type running struct {
 	cancel  context.CancelFunc
 }
 
-// subscriber gets the events of one thread (thread != "") or one turn
-// (input != 0).
+// subscriber gets the events of one thread (thread != ""), one turn
+// (input != 0), or every thread (renderer). token names its holds.
 type subscriber struct {
-	thread string
-	input  uint64
-	turn   uint64
-	out    chan []byte
-	done   chan struct{}
-	once   sync.Once
+	thread   string
+	input    uint64
+	turn     uint64
+	renderer bool
+	replay   bool
+	token    string
+	out      chan []byte
+	done     chan struct{}
+	once     sync.Once
 }
 
 func (s *subscriber) close() { s.once.Do(func() { close(s.done) }) }
@@ -174,6 +194,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.threads = map[string]*threadState{}
 		s.subs = map[*subscriber]struct{}{}
 		s.draining = map[chan struct{}]func(){}
+		s.changed = make(chan struct{})
 	}
 	s.mu.Unlock()
 	go func() {
@@ -284,14 +305,16 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 		s.subscribe(ctx, conn, r, line)
 	case "cancel":
 		s.cancelOp(conn, line)
-	case "catalog", "update_thread":
-		s.threadOp(ctx, conn, line)
+	case "release":
+		s.releaseOp(conn, line)
+	case "record_delivery":
+		s.recordDelivery(ctx, conn, line)
 	default:
-		if threadViews[head.Op] {
+		if threadViews[head.Op] || runnerOps[head.Op] {
 			s.threadOp(ctx, conn, line)
 			return
 		}
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, catalog, update_thread, and the thread views)", head.Op))
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, release, record_delivery, catalog, update_thread, resolve_thread, compose_user_text, reply_parts, and the thread views)", head.Op))
 	}
 }
 
@@ -335,7 +358,7 @@ func (s *Server) status(conn net.Conn, line []byte) {
 			continue
 		}
 		threads = append(threads, threadStatus(id, th))
-		settled = settled && th.running == nil && len(th.queue) == 0
+		settled = settled && th.running == nil && th.held == nil && len(th.queue) == 0
 	}
 	if req.ThreadID != nil && len(threads) == 0 {
 		threads = append(threads, threadStatus(*req.ThreadID, &threadState{}))
@@ -348,14 +371,21 @@ func (s *Server) status(conn net.Conn, line []byte) {
 
 func threadStatus(id string, th *threadState) map[string]any {
 	state, turn := "idle", any(nil)
-	if th.running != nil {
+	switch {
+	case th.running != nil:
 		state, turn = "running", th.running.turnID
-	} else if len(th.queue) > 0 {
+	case th.held != nil:
+		state = "delivering"
+	case len(th.queue) > 0:
 		state = "queued"
+	}
+	var route any
+	if th.route != nil {
+		route = th.route
 	}
 	return map[string]any{
 		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
-		"queued_inputs": len(th.queue), "route": nil, "settled": th.running == nil && len(th.queue) == 0, "workers": []any{},
+		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0, "workers": []any{},
 	}
 }
 
@@ -368,7 +398,8 @@ type submitRequest struct {
 	Rerun     bool              `json:"rerun"`
 	Profile   *string           `json:"profile"`
 	Model     *string           `json:"model"`
-	Route     json.RawMessage   `json:"route"`
+	Route     *Route            `json:"route"`
+	Replay    bool              `json:"replay"`
 	Text      string            `json:"text"`
 	Images    []json.RawMessage `json:"images"`
 	Follow    string            `json:"follow"`
@@ -381,10 +412,10 @@ func (r submitRequest) refusal() string {
 	switch {
 	case !r.Ordinary || r.Profile != nil:
 		return "persistent-profile turns are not served here; submit an ordinary thread"
-	case len(r.Route) > 0 && string(r.Route) != "null":
-		return "routed (Telegram) turns are not served here"
-	case !r.Chat && !r.ACP:
-		return "only chat and editor (acp) turns are served here"
+	case r.Route != nil && (r.Chat || r.ACP):
+		return "`chat` and `acp` apply only to an ordinary thread without a route"
+	case r.Route == nil && !r.Chat && !r.ACP:
+		return "only chat, editor (acp), and Telegram-routed turns are served here"
 	case r.Chat && r.ACP:
 		return "a submit is chat or acp, not both"
 	case r.Rerun:
@@ -416,10 +447,13 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		return
 	}
 	client := "chat"
-	if req.ACP {
+	switch {
+	case req.ACP:
 		client = "acp"
+	case req.Route != nil:
+		client = "service"
 	}
-	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Client: client,
+	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Client: client, Route: req.Route,
 		Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
 	s.mu.Lock()
 	th := s.threads[t.ThreadID]
@@ -442,20 +476,40 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	s.mu.Lock()
 	s.nextID++
 	q := &queued{id: s.nextID, turn: t, input: in}
+	reply := map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "in_turn": false}
 	if req.Follow == "turn" {
 		q.follow = &subscriber{input: q.id, out: make(chan []byte, 256), done: make(chan struct{})}
 		s.subs[q.follow] = struct{}{}
+		// A Telegram-routed follower delivers the reply: its subscription
+		// holds the turn, and only its direct reply carries the token.
+		if req.Route != nil {
+			token, err := newID()
+			if err != nil {
+				delete(s.subs, q.follow)
+				s.mu.Unlock()
+				_ = remove(s.Home, in.ID)
+				write(conn, errorReply("internal", "make a holder token: %v", err))
+				return
+			}
+			q.follow.token = token
+			q.holder = &holderRef{sub: q.follow, replay: req.Replay}
+			reply["holder"] = token
+		}
+	}
+	if req.Route != nil {
+		th.route = req.Route
 	}
 	ahead := len(th.queue)
-	if th.running != nil {
+	if th.running != nil || th.held != nil {
 		ahead++
 	}
+	reply["queued_ahead"] = ahead
 	th.queue = append(th.queue, q)
-	start := th.running == nil
+	start := th.running == nil && th.held == nil
 	s.mu.Unlock()
 	// This coordinator never steers: a steer is queued (in_turn false), as
 	// the Rust service queues one it cannot add to a running turn.
-	if !write(conn, map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "queued_ahead": ahead, "in_turn": false}) && q.follow != nil {
+	if !write(conn, reply) && q.follow != nil {
 		s.unsubscribe(q.follow)
 	}
 	if start {
@@ -472,7 +526,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 	for {
 		s.mu.Lock()
 		th := s.threads[threadID]
-		if th == nil || len(th.queue) == 0 || th.running != nil {
+		if th == nil || len(th.queue) == 0 || th.running != nil || th.held != nil {
 			s.mu.Unlock()
 			return
 		}
@@ -487,22 +541,43 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		}
 		s.mu.Unlock()
 
-		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_started", "thread_id": threadID, "turn_id": turnID,
-			"kind": "user", "inputs": []map[string]any{{"input_id": q.id}}, "route": nil, "followed": q.follow != nil})
-		finished := false
-		q.turn.Emit = func(ev json.RawMessage) {
-			var head struct {
-				Type string `json:"type"`
+		var route any
+		if q.turn.Route != nil {
+			route = q.turn.Route
+			// A routed turn's thread stays this coordinator's through its
+			// delivery hold: the lease is taken here and kept until the
+			// hold ends. A busy lease is left to the attempt, which keeps
+			// the input not_started.
+			if lease, err := lockLease(q.turn.Home, threadID); err == nil {
+				q.turn.Lease = lease
 			}
+			// A routed turn nobody follows is held for the renderer
+			// subscribed as it starts; one that connects later never
+			// learned of the turn.
+			if q.holder == nil && q.follow == nil {
+				q.holder = s.currentRenderer()
+			}
+		}
+		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_started", "thread_id": threadID, "turn_id": turnID,
+			"kind": "user", "inputs": []map[string]any{{"input_id": q.id}}, "route": route, "followed": q.follow != nil})
+		sawFinished := false
+		var last finished
+		q.turn.Emit = func(ev json.RawMessage) {
+			var head finished
 			_ = json.Unmarshal(ev, &head)
-			finished = finished || head.Type == "turn_finished"
+			if head.Type == "turn_finished" {
+				sawFinished, last = true, head
+			}
 			s.emit(threadID, q.id, turnID, map[string]any{"type": "agent", "thread_id": threadID, "turn_id": turnID, "event": ev})
 		}
 		q.turn.Detach = s.detach
+		q.turn.Started = func(pid int) {
+			log.Printf("zdx-go coordinator: turn %d of thread %s runs in a Rust runner (pid %d)", turnID, threadID, pid)
+		}
 		out := RunAccepted(turnCtx, q.turn, q.input)
 		cancelled := turnCtx.Err() != nil
 		cancel()
-		if !finished {
+		if !sawFinished {
 			// The runner reported no outcome: say how the turn ended, as
 			// the Rust service ends a turn that could not run.
 			status := map[string]any{"status": "failed", "kind": "internal", "message": outcomeMessage(out)}
@@ -511,11 +586,20 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			}
 			ev, _ := json.Marshal(map[string]any{"type": "turn_finished", "status": status, "final_text": "", "messages": []any{}, "prior_message_count": 0})
 			s.emit(threadID, q.id, turnID, map[string]any{"type": "agent", "thread_id": threadID, "turn_id": turnID, "event": json.RawMessage(ev)})
+			last.Status.Status, last.Status.Message = status["status"].(string), outcomeMessage(out)
 		}
+		h := s.newHold(q, turnID, last)
 		s.mu.Lock()
 		th.running = nil
+		th.held = h
 		s.mu.Unlock()
-		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": false, "touched_workers": []any{}})
+		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": h != nil, "touched_workers": []any{}})
+		if h != nil {
+			s.waitForRelease(threadID, h)
+		}
+		if q.turn.Lease != nil {
+			q.turn.Lease.Close()
+		}
 		if q.follow != nil {
 			q.follow.close()
 		}
@@ -541,7 +625,7 @@ func (s *Server) emit(threadID string, inputID, turnID uint64, ev map[string]any
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for sub := range s.subs {
-		if sub.thread != threadID && !(sub.input == inputID && sub.input != 0 && (sub.turn == turnID || sub.turn == 0)) {
+		if !sub.renderer && sub.thread != threadID && !(sub.input == inputID && sub.input != 0 && (sub.turn == turnID || sub.turn == 0)) {
 			continue
 		}
 		select {
@@ -549,6 +633,7 @@ func (s *Server) emit(threadID string, inputID, turnID uint64, ev map[string]any
 		default:
 			delete(s.subs, sub)
 			sub.close()
+			s.notifyLocked()
 		}
 	}
 }
@@ -556,6 +641,7 @@ func (s *Server) emit(threadID string, inputID, turnID uint64, ev map[string]any
 func (s *Server) unsubscribe(sub *subscriber) {
 	s.mu.Lock()
 	delete(s.subs, sub)
+	s.notifyLocked()
 	s.mu.Unlock()
 	sub.close()
 }
@@ -598,11 +684,16 @@ func (s *Server) stream(ctx context.Context, conn net.Conn, r *bufio.Reader, sub
 func (s *Server) subscribe(ctx context.Context, conn net.Conn, r *bufio.Reader, line []byte) {
 	var req struct {
 		Renderer bool    `json:"renderer"`
+		Replay   bool    `json:"replay"`
 		ThreadID *string `json:"thread_id"`
 	}
 	_ = json.Unmarshal(line, &req)
-	if req.Renderer || req.ThreadID == nil || !validName(*req.ThreadID) {
-		write(conn, errorReply("invalid", "only a plain subscription to one thread (renderer false, thread_id) is served here"))
+	if req.Renderer {
+		s.subscribeRenderer(ctx, conn, r, req.Replay, req.ThreadID != nil)
+		return
+	}
+	if req.ThreadID == nil || !validName(*req.ThreadID) {
+		write(conn, errorReply("invalid", "a subscription names one thread (thread_id), or is the renderer's"))
 		return
 	}
 	sub := &subscriber{thread: *req.ThreadID, out: make(chan []byte, 1024), done: make(chan struct{})}
@@ -677,31 +768,51 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 // answer, and any metadata write (under the thread file's lock), are
 // Rust's. The reply line is relayed as the runner printed it.
 func (s *Server) threadOp(ctx context.Context, conn net.Conn, line []byte) {
-	ctx, cancel := context.WithTimeout(ctx, ThreadOpTimeout)
-	defer cancel()
-	if err := runnable(s.Runner); err != nil {
+	reply, err := s.runThreadOp(ctx, line, nil, false)
+	if err != nil {
 		write(conn, errorReply("internal", "%v", err))
 		return
 	}
-	cmd := exec.CommandContext(ctx, s.Runner, "--root", s.Root, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol))
+	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
+	_, _ = conn.Write(append(reply, '\n'))
+}
+
+// runThreadOp has the runner answer one request line and returns its reply
+// line. lease, when set, is the thread's run lease (descriptor 3, for a
+// record_delivery); interrupted writes a record with its pending items
+// unknown.
+func (s *Server) runThreadOp(ctx context.Context, line []byte, lease *os.File, interrupted bool) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(ctx, ThreadOpTimeout)
+	defer cancel()
+	if err := runnable(s.Runner); err != nil {
+		return nil, err
+	}
+	args := []string{"--root", s.Root, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol)}
+	if lease != nil {
+		args = append(args, "--run-lease-fd", "3")
+	}
+	if interrupted {
+		args = append(args, "--interrupted")
+	}
+	cmd := exec.CommandContext(ctx, s.Runner, args...)
 	cmd.Dir = s.Root
 	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})
 	cmd.Stdin = bytes.NewReader(append(append([]byte(nil), line...), '\n'))
+	if lease != nil {
+		cmd.ExtraFiles = []*os.File{lease}
+	}
 	var stdout bytes.Buffer
 	stderr := &tail{}
 	cmd.Stdout, cmd.Stderr = &stdout, stderr
 	if err := cmd.Run(); err != nil {
-		write(conn, errorReply("internal", "the runner cannot answer this: %v: %s", err, stderr.lines(3)))
-		return
+		return nil, fmt.Errorf("the runner cannot answer this: %v: %s", err, stderr.lines(3))
 	}
 	reply := bytes.TrimSpace(stdout.Bytes())
 	var head struct {
 		Reply string `json:"reply"`
 	}
 	if json.Unmarshal(reply, &head) != nil || head.Reply == "" || bytes.ContainsRune(reply, '\n') {
-		write(conn, errorReply("internal", "the runner's answer cannot be read"))
-		return
+		return nil, errors.New("the runner's answer cannot be read")
 	}
-	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
-	_, _ = conn.Write(append(reply, '\n'))
+	return reply, nil
 }

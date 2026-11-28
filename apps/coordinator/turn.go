@@ -17,8 +17,8 @@
 // the thread has no line that shows a turn finished.
 //
 // Not in this slice: persistent-profile turns and their thread controls,
-// steering, images, routes and delivery holds, queues, and any fallback
-// that runs the turn somewhere else.
+// steering, images, and any fallback that runs the turn somewhere else.
+// Telegram-routed turns and their delivery holds are served by Server.
 package coordinator
 
 import (
@@ -64,6 +64,12 @@ const (
 	Ambiguous = StateAmbiguous
 )
 
+// Route is the Telegram chat and topic a routed turn answers in.
+type Route struct {
+	Chat  int64  `json:"chat"`
+	Topic *int64 `json:"topic"`
+}
+
 // Turn is one ordinary turn to run.
 type Turn struct {
 	// Home is the ZDX home the runner and the coordinator share.
@@ -75,6 +81,13 @@ type Turn struct {
 	// Client picks the runner's instruction layer: service (the
 	// non-interactive layer), chat, or acp.
 	Client string
+	// Route makes it a Telegram turn (client service): the runner uses the
+	// Telegram layer and reply length.
+	Route *Route
+	// Lease, when set, is the thread's run lease the caller already holds
+	// (lockLease) and keeps after the attempt (a delivery hold); unset, the
+	// attempt takes its own and releases it.
+	Lease *os.File
 	// Runner is the absolute path of the pinned Rust runner (a zdx
 	// binary). Never looked up on PATH, never this program.
 	Runner string
@@ -89,6 +102,8 @@ type Turn struct {
 	// Emit gets each agent event of the turn, in order, as the runner wrote
 	// it (one `event` object).
 	Emit func(json.RawMessage)
+	// Started, when set, gets the runner's process id once it started.
+	Started func(pid int)
 	// Detach, when set, lets a saved turn's runner wait for its background
 	// commands after the attempt returns (the lease is free by then):
 	// Detach gets stop (ends its process group) and done (closed once it
@@ -123,6 +138,8 @@ func (t *Turn) validate() error {
 		return fmt.Errorf("runner %q must be an absolute path", t.Runner)
 	case t.Rerun && t.Text != "":
 		return errors.New("a rerun sends no message")
+	case t.Route != nil && t.Client != "service":
+		return errors.New("a routed turn is a service turn, not a chat or editor one")
 	case !filepath.IsAbs(t.Home):
 		return fmt.Errorf("ZDX home %q must be absolute", t.Home)
 	case !t.Rerun && t.Text == "":
@@ -170,7 +187,7 @@ func Accept(t Turn) (Turn, Input, error) {
 		return t, Input{}, err
 	}
 	stamp := now()
-	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Text: t.Text,
+	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Text: t.Text,
 		State: StatePending, Runner: t.Runner, CreatedAt: stamp, UpdatedAt: stamp}
 	if err := save(t.Home, in); err != nil {
 		return t, Input{}, fmt.Errorf("keep the input: %w", err)
@@ -206,7 +223,7 @@ func Retry(ctx context.Context, t Turn, id string, rerun bool) (Outcome, error) 
 	default:
 		return Outcome{}, fmt.Errorf("input %s is %s: reconcile it first (%s)", id, in.State, in.Reason)
 	}
-	t.ThreadID, t.Root, t.Client = in.ThreadID, in.Root, in.Client
+	t.ThreadID, t.Root, t.Client, t.Route = in.ThreadID, in.Root, in.Client, in.Route
 	t.Text = in.Text
 	if t.Rerun {
 		t.Text = ""
@@ -235,7 +252,7 @@ func keep(t Turn, in Input, state, reason string) Outcome {
 // field it does not know, or a missing one).
 type childInput struct {
 	Text       string     `json:"text"`
-	Route      *struct{}  `json:"route"`
+	Route      *Route     `json:"route"`
 	Images     []struct{} `json:"images"`
 	Rerun      bool       `json:"rerun"`
 	ConfigRoot string     `json:"config_root"`
@@ -341,14 +358,18 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 	if t.Rerun {
 		untouched = StateRecorded
 	}
-	lease, err := lockLease(t.Home, t.ThreadID)
-	if errors.Is(err, errBusy) {
-		return keep(t, in, untouched, "thread "+t.ThreadID+" is busy: "+err.Error())
+	lease := t.Lease
+	if lease == nil {
+		own, err := lockLease(t.Home, t.ThreadID)
+		if errors.Is(err, errBusy) {
+			return keep(t, in, untouched, "thread "+t.ThreadID+" is busy: "+err.Error())
+		}
+		if err != nil {
+			return keep(t, in, untouched, "take the run lease: "+err.Error())
+		}
+		defer own.Close()
+		lease = own
 	}
-	if err != nil {
-		return keep(t, in, untouched, "take the run lease: "+err.Error())
-	}
-	defer lease.Close()
 	if err := runnable(t.Runner); err != nil {
 		return keep(t, in, untouched, err.Error())
 	}
@@ -378,7 +399,7 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		return keep(t, in, untouched, "keep the input: "+err.Error())
 	}
 
-	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client})
+	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client})
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
@@ -418,6 +439,9 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		return keep(t, in, untouched, "start the runner: "+err.Error())
 	}
 	stdinR.Close()
+	if t.Started != nil {
+		t.Started(cmd.Process.Pid)
+	}
 
 	lines := make(chan []byte)
 	readDone := make(chan struct{})
@@ -508,8 +532,11 @@ relay:
 	stdinW.Close()
 	if persisted {
 		// The runner closed its copy of the lease before "persisted"; it
-		// may still wait for its background commands.
-		lease.Close()
+		// may still wait for its background commands. A caller's lease
+		// stays held (its delivery hold).
+		if t.Lease == nil {
+			lease.Close()
+		}
 		reap := func() {
 			for range lines {
 			}

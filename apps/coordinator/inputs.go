@@ -41,6 +41,7 @@ type Input struct {
 	ThreadID string `json:"thread_id"`
 	Root     string `json:"root"`
 	Client   string `json:"client"`
+	Route    *Route `json:"route,omitempty"`
 	Text     string `json:"text"`
 	State    string `json:"state"`
 	Reason   string `json:"reason,omitempty"`
