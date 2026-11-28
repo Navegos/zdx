@@ -100,18 +100,23 @@ pub async fn chat_turn(
     }
 }
 
-/// `zdx engine thread-op` (internal): one `catalog` or `update_thread`
-/// request line on stdin, answered here as the engine service answers it
-/// (the same functions), never through a running service; prints the reply
-/// line, an `error` reply included. A catalog changes nothing (as `helper
-/// --local`). An update never makes a thread a persistent profile: a
-/// coordinator that runs this serves ordinary threads only.
+/// `zdx engine thread-op` (internal): one `catalog`, `update_thread`, or
+/// thread view (`thread_views`: `threads_list`, `thread_view`,
+/// `thread_trajectory`, `thread_workers`) request line on stdin, answered
+/// here as the engine service answers it (the same functions), never
+/// through a running service; prints the reply line, an `error` reply
+/// included. Catalogs and views read as in the service, keeping the thread
+/// index (a derived cache) in sync, so a thread written since is seen; they
+/// write no thread. Views are built for `views_root` from files on disk
+/// with no live workers (a coordinator that runs this manages none). An update never makes a thread a persistent
+/// profile: a coordinator that runs this serves ordinary threads only.
 ///
 /// # Errors
 /// When the protocol is not this build's or stdin cannot be read.
-pub fn thread_op(protocol: u32) -> Result<()> {
+pub async fn thread_op(views_root: &Path, protocol: u32) -> Result<()> {
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
+    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _, ViewRequest};
     use zdx_engine::orchestration::{catalog, thread_ops};
 
     anyhow::ensure!(
@@ -127,13 +132,10 @@ pub fn thread_op(protocol: u32) -> Result<()> {
         code: Some(code),
     };
     let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(Request::Catalog(query)) => {
-            zdx_engine::observe::enable();
-            match catalog::catalog(query, None) {
-                Ok(body) => Reply::Catalog { body },
-                Err(err) => coded_reply(&err),
-            }
-        }
+        Ok(Request::Catalog(query)) => match catalog::catalog(query, None) {
+            Ok(body) => Reply::Catalog { body },
+            Err(err) => coded_reply(&err),
+        },
         Ok(Request::UpdateThread(update)) if update.persistent_profile.is_some() => error(
             ErrorCode::Invalid,
             "persistent profiles are not served here; this thread runs as an ordinary thread"
@@ -143,9 +145,24 @@ pub fn thread_op(protocol: u32) -> Result<()> {
             Ok(updated) => Reply::ThreadUpdated(updated),
             Err(err) => coded_reply(&err),
         },
+        Ok(Request::View(
+            request @ (ViewRequest::ThreadsList { .. }
+            | ViewRequest::ThreadView { .. }
+            | ViewRequest::ThreadTrajectory { .. }
+            | ViewRequest::ThreadWorkers { .. }),
+        )) => match EngineViews::local(views_root.to_path_buf())
+            .view(request)
+            .await
+        {
+            Ok(output) => Reply::View(output),
+            Err(err) => Reply::Error {
+                message: err.message,
+                code: Some(err.code),
+            },
+        },
         Ok(_) => error(
             ErrorCode::Invalid,
-            "thread-op answers catalog and update_thread only".to_string(),
+            "thread-op answers catalog, update_thread, and the thread views only".to_string(),
         ),
         Err(err) => error(ErrorCode::Invalid, format!("parse the request: {err}")),
     };

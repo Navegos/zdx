@@ -505,9 +505,10 @@ enum EngineCommands {
         #[arg(long, value_name = "N")]
         protocol: Option<u32>,
     },
-    /// Answers one `catalog` or `update_thread` request line on stdin here,
-    /// never through an engine service (internal: a coordinator's thread
-    /// operations, SPEC §18 Go coordinator), and prints the reply line
+    /// Answers one `catalog`, `update_thread`, or thread view request line
+    /// on stdin here, never through an engine service (internal: a
+    /// coordinator's thread operations, SPEC §18 Go coordinator), and
+    /// prints the reply line; views are built for `--root`
     #[command(hide = true)]
     ThreadOp {
         /// The child protocol the coordinator speaks
@@ -2220,7 +2221,9 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             run_lease_fd,
             protocol,
         } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd, protocol).await,
-        EngineCommands::ThreadOp { protocol } => commands::engine::thread_op(protocol),
+        EngineCommands::ThreadOp { protocol } => {
+            commands::engine::thread_op(&root_path, protocol).await
+        }
         EngineCommands::ReconcileTurn {
             thread,
             input,
