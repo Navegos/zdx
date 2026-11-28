@@ -28,6 +28,8 @@ type editor struct {
 	mu     sync.Mutex
 	nextID int
 	cmd    *exec.Cmd
+	// stop ends the agent (stdin closed, then waited for).
+	stop func()
 }
 
 func startEditor(t *testing.T, zdxGo, home, root string) *editor {
@@ -59,7 +61,7 @@ func startEditor(t *testing.T, zdxGo, home, root string) *editor {
 			}
 		}
 	}()
-	t.Cleanup(func() {
+	e.stop = func() {
 		stdin.Close()
 		done := make(chan struct{})
 		go func() { _ = cmd.Wait(); close(done) }()
@@ -71,7 +73,11 @@ func startEditor(t *testing.T, zdxGo, home, root string) *editor {
 		if t.Failed() || testing.Verbose() {
 			t.Logf("zdx-go acp stderr: %s", stderr.lines(20))
 		}
-	})
+	}
+	var once sync.Once
+	stop := e.stop
+	e.stop = func() { once.Do(stop) }
+	t.Cleanup(e.stop)
 	return e
 }
 
@@ -278,4 +284,182 @@ func metaOf(h *realHome, thread string) map[string]any {
 	var meta map[string]any
 	_ = json.Unmarshal([]byte(strings.SplitN(string(data), "\n", 2)[0]), &meta)
 	return meta
+}
+
+// initialize and session/new for cwd; the session id.
+func (e *editor) open(cwd string) string {
+	e.t.Helper()
+	_, init := e.until(e.request("initialize", map[string]any{"protocolVersion": 1, "clientCapabilities": map[string]any{}}))
+	caps, _ := init["result"].(map[string]any)["agentCapabilities"].(map[string]any)
+	if caps["loadSession"] != true {
+		e.t.Fatalf("initialize: %v", init)
+	}
+	if cwd == "" {
+		return ""
+	}
+	_, created := e.until(e.request("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}}))
+	session, _ := created["result"].(map[string]any)["sessionId"].(string)
+	if session == "" {
+		e.t.Fatalf("session/new: %v", created)
+	}
+	return session
+}
+
+func (e *editor) prompt(session, text string) float64 {
+	return e.request("session/prompt", map[string]any{"sessionId": session, "prompt": []any{map[string]any{"type": "text", "text": text}}})
+}
+
+func (e *editor) load(session, cwd string) loaded {
+	updates, reply := e.until(e.request("session/load", map[string]any{"sessionId": session, "cwd": cwd, "mcpServers": []any{}}))
+	return loaded{updates, reply}
+}
+
+type loaded struct {
+	updates []map[string]any
+	r       map[string]any
+}
+
+func (l loaded) reply() map[string]any { return l.r }
+
+// replayed is the user and agent text of replayed updates, in order.
+func replayed(updates []map[string]any) []string {
+	var out []string
+	for _, u := range updates {
+		kind, _ := u["sessionUpdate"].(string)
+		role := map[string]string{"user_message_chunk": "user", "agent_message_chunk": "assistant"}[kind]
+		if role == "" {
+			continue
+		}
+		text, _ := u["content"].(map[string]any)["text"].(string)
+		out = append(out, role+":"+text)
+	}
+	return out
+}
+
+func rpcCode(reply map[string]any) (float64, string) {
+	e, _ := reply["error"].(map[string]any)
+	code, _ := e["code"].(float64)
+	msg, _ := e["message"].(string)
+	return code, msg
+}
+
+// The unmodified ACP agent reopens a conversation after both it and the
+// coordinator restarted: a fresh coordinator on the same home and a fresh
+// agent process load the thread (reopen and thread_view answered by the
+// runner), replay exactly the saved history, write nothing while loading,
+// and continue the thread with its history. Loading is refused for an
+// unknown thread, from another project, and while a turn of the thread
+// runs; a prompt on a thread whose run lease another process holds fails
+// with the input kept, and nothing is written.
+func TestRealACPAgentLoadsAfterRestart(t *testing.T) {
+	runner := realRunner(t)
+	zdxGo := os.Getenv(ZdxGoEnv)
+	if zdxGo == "" {
+		missing(t, ZdxGoEnv+" not set")
+	}
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	open := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(open)
+	var h *realHome
+	h = newRealHome(t, func(n int) {
+		if n == 4 {
+			select {
+			case <-release:
+			case <-time.After(30 * time.Second):
+			}
+		}
+	})
+
+	_, _, stopFirst := startServer(t, h.fixture, runner, h.env)
+	first := startEditor(t, zdxGo, h.home, h.root)
+	session := first.open(h.root)
+	for _, text := range []string{"MSG-1", "MSG-2"} {
+		if _, reply := first.until(first.prompt(session, text)); reply["error"] != nil {
+			t.Fatalf("%s: %v", text, reply)
+		}
+	}
+	first.stop()
+	stopFirst()
+	before := h.threadBytes()
+
+	// A fresh coordinator and a fresh agent.
+	_, c, _ := startServer(t, h.fixture, runner, h.env)
+	second := startEditor(t, zdxGo, h.home, h.root)
+	second.open("")
+	l := second.load(session, h.root)
+	updates, reply := l.updates, l.r
+	if reply["error"] != nil {
+		t.Fatalf("session/load: %v", reply)
+	}
+	if got := strings.Join(replayed(updates), "|"); got != "user:MSG-1|assistant:ANSWER-1|user:MSG-2|assistant:ANSWER-2" {
+		t.Fatalf("replayed %q", got)
+	}
+	if h.threadBytes() != before {
+		t.Fatal("loading wrote to the thread")
+	}
+	if code, msg := rpcCode(second.load("no-such-thread", h.root).reply()); code != -32002 {
+		t.Fatalf("an unknown thread: %v %s", code, msg)
+	}
+	other := t.TempDir()
+	if code, msg := rpcCode(second.load(session, other).reply()); code != -32602 || !strings.Contains(msg, "another project") {
+		t.Fatalf("another project: %v %s", code, msg)
+	}
+
+	updates, reply = second.until(second.prompt(session, "MSG-3"))
+	if res, _ := reply["result"].(map[string]any); res["stopReason"] != "end_turn" || agentText(updates) != "ANSWER-3" {
+		t.Fatalf("the continued prompt: %v %q", reply, agentText(updates))
+	}
+	h.mu.Lock()
+	third := h.requests[2]
+	h.mu.Unlock()
+	if !strings.Contains(third, "MSG-1") || !strings.Contains(third, "ANSWER-2") {
+		t.Fatal("the continued turn lacks the history")
+	}
+
+	// While a turn of the thread runs, another agent cannot load it.
+	id := second.prompt(session, "MSG-SLOW")
+	for h.count() < 4 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	third3 := startEditor(t, zdxGo, h.home, h.root)
+	third3.open("")
+	if code, msg := rpcCode(third3.load(session, h.root).reply()); code != -32600 || !strings.Contains(msg, "a turn is running") {
+		t.Fatalf("load during a turn: %v %s", code, msg)
+	}
+	open()
+	if _, reply := second.until(id); reply["error"] != nil {
+		t.Fatalf("MSG-SLOW: %v", reply)
+	}
+	for {
+		if turn, _ := c.RunningTurn(context.Background(), session); turn == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// Another process holds the thread's run lease: the prompt fails, the
+	// message is kept (not started), and nothing is written.
+	lease, err := lockLease(h.home, session)
+	if err != nil {
+		t.Fatal(err)
+	}
+	held := h.threadBytes()
+	_, reply = second.until(second.prompt(session, "MSG-BUSY"))
+	if code, msg := rpcCode(reply); code != -32603 || !strings.Contains(msg, "busy") {
+		t.Fatalf("a held lease: %v %s", code, msg)
+	}
+	lease.Close()
+	if h.threadBytes() != held || h.count() != 4 {
+		t.Fatal("a busy thread was written or ran a request")
+	}
+	inputs, _ := Inputs(h.home)
+	if len(inputs) != 1 || inputs[0].Text != "MSG-BUSY" || inputs[0].State != StateNotStarted {
+		t.Fatalf("kept %+v", inputs)
+	}
+
+	want := "user:MSG-1|assistant:ANSWER-1|user:MSG-2|assistant:ANSWER-2|user:MSG-3|assistant:ANSWER-3|user:MSG-SLOW|assistant:ANSWER-4"
+	if got := strings.Join(savedOf(h, session), "|"); got != want {
+		t.Fatalf("saved %q", got)
+	}
 }

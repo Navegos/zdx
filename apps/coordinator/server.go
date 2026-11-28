@@ -22,11 +22,18 @@ import (
 
 // Capabilities this server reports in `status`. A client checks a
 // capability before it uses an operation, so everything it does not list
-// (views, reopen, generate, holds, workers, …) is never sent; an operation
-// sent anyway gets an `invalid` error that names it. `catalog` and
-// `update_thread` are answered by the runner (`zdx engine thread-op`), with
-// the engine service's own functions.
-var Capabilities = []string{"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread", "catalog", "update_thread"}
+// (other views, generate, reply_parts, holds, workers, …) is never sent; an
+// operation sent anyway gets an `invalid` error that names it. `catalog`
+// (`reopen_thread` is its reopen kind), `update_thread`, and the thread
+// views are answered by the runner (`zdx engine thread-op`), with the engine
+// service's own functions.
+var Capabilities = []string{
+	"ordinary_submit", "chat_submit", "acp_submit", "subscribe_thread",
+	"catalog", "update_thread", "reopen_thread", "thread_views",
+}
+
+// threadViews are the views of the thread_views capability.
+var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true}
 
 // ThreadOpTimeout bounds one runner-answered catalog or update_thread.
 const ThreadOpTimeout = 30 * time.Second
@@ -45,6 +52,10 @@ const requestLimit = 1 << 20
 type Server struct {
 	Home   string
 	Runner string
+	// Root is the views root: thread views are built for it (as `zdx
+	// engine serve --root`). Empty is the ZDX home's parent working
+	// directory at Serve.
+	Root string
 	// Env is the runners' environment; nil is this process's.
 	Env          []string
 	HelloTimeout time.Duration
@@ -153,6 +164,11 @@ func (s *Server) Listen() (net.Listener, func(), error) {
 // Serve answers connections until ctx ends; then it cancels the running
 // turns (each runner saves its turn interrupted) and waits for them.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
+	if s.Root == "" {
+		if wd, err := os.Getwd(); err == nil {
+			s.Root = wd
+		}
+	}
 	s.mu.Lock()
 	if s.threads == nil {
 		s.threads = map[string]*threadState{}
@@ -271,7 +287,11 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 	case "catalog", "update_thread":
 		s.threadOp(ctx, conn, line)
 	default:
-		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, catalog, and update_thread)", head.Op))
+		if threadViews[head.Op] {
+			s.threadOp(ctx, conn, line)
+			return
+		}
+		write(conn, errorReply("invalid", "zdx-go coordinator does not serve %q (it serves status, submit, subscribe, cancel, catalog, update_thread, and the thread views)", head.Op))
 	}
 }
 
@@ -322,7 +342,7 @@ func (s *Server) status(conn net.Conn, line []byte) {
 	}
 	s.mu.Unlock()
 	write(conn, map[string]any{"reply": "status", "report": map[string]any{
-		"protocol": 2, "capabilities": Capabilities, "settled": settled, "threads": threads,
+		"protocol": 2, "capabilities": Capabilities, "settled": settled, "threads": threads, "views_root": s.Root,
 	}})
 }
 
@@ -663,7 +683,8 @@ func (s *Server) threadOp(ctx context.Context, conn net.Conn, line []byte) {
 		write(conn, errorReply("internal", "%v", err))
 		return
 	}
-	cmd := exec.CommandContext(ctx, s.Runner, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol))
+	cmd := exec.CommandContext(ctx, s.Runner, "--root", s.Root, "engine", "thread-op", "--protocol", strconv.Itoa(Protocol))
+	cmd.Dir = s.Root
 	cmd.Env = runnerEnv(Turn{Home: s.Home, Env: s.Env})
 	cmd.Stdin = bytes.NewReader(append(append([]byte(nil), line...), '\n'))
 	var stdout bytes.Buffer

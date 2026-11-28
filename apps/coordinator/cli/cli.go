@@ -9,11 +9,12 @@
 //	zdx-go coordinator reconcile INPUT [--runner PATH]
 //	zdx-go coordinator inputs
 //	zdx-go coordinator discard INPUT
-//	zdx-go coordinator serve [--runner PATH]
+//	zdx-go coordinator [--root ROOT] serve [--runner PATH]
 //
 // `serve` answers the home's engine socket ($ZDX_HOME/run/engine.sock) for
-// ordinary chat and editor turns (status, submit, subscribe, cancel; package
-// coordinator Server) until SIGINT or SIGTERM. It refuses to start while an
+// ordinary chat and editor turns (status, submit, subscribe, cancel,
+// catalog, update_thread, and the thread views; package coordinator Server)
+// until SIGINT or SIGTERM. ROOT is the views root. It refuses to start while an
 // engine service runs on the home, and writes run/engine.pid, so `zdx engine
 // serve` refuses while it runs.
 //
@@ -108,7 +109,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, lookup fu
 		if *runner == "" {
 			*runner, _ = lookup(RunnerEnv)
 		}
-		return serve(ctx, zdxHome, *runner, stderr)
+		return serve(ctx, zdxHome, *root, *runner, stderr)
 	case "discard":
 		if len(rest) != 2 {
 			fmt.Fprintln(stderr, "usage: zdx-go coordinator discard INPUT")

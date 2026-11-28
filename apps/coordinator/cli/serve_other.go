@@ -8,7 +8,7 @@ import (
 	"io"
 )
 
-func serve(_ context.Context, _, _ string, stderr io.Writer) int {
+func serve(_ context.Context, _, _, _ string, stderr io.Writer) int {
 	fmt.Fprintln(stderr, "zdx-go coordinator: serve needs Unix")
 	return 1
 }

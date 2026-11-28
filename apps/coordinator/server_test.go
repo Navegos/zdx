@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,10 +21,18 @@ import (
 )
 
 // served starts a Server on f's home with runner; the chat client is the
-// one the chat TUI and the ACP agent use.
+// one the chat TUI and the ACP agent use. It stops at the end of the test.
 func served(t *testing.T, f *fixture, runner string, env []string) (*Server, *chat.Client) {
 	t.Helper()
-	s := &Server{Home: f.home, Runner: runner, Env: env, HelloTimeout: 5 * time.Second, CancelGrace: 3 * time.Second}
+	s, c, _ := startServer(t, f, runner, env)
+	return s, c
+}
+
+// startServer is served with an explicit stop (idempotent; also run at
+// the end of the test). The views root is f.root.
+func startServer(t *testing.T, f *fixture, runner string, env []string) (*Server, *chat.Client, func()) {
+	t.Helper()
+	s := &Server{Home: f.home, Runner: runner, Root: f.root, Env: env, HelloTimeout: 5 * time.Second, CancelGrace: 3 * time.Second}
 	ln, stop, err := s.Listen()
 	if err != nil {
 		t.Fatal(err)
@@ -31,14 +40,18 @@ func served(t *testing.T, f *fixture, runner string, env []string) (*Server, *ch
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ctx, ln) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("serve: %v", err)
-		}
-		stop()
-	})
-	return s, chat.New(f.home, f.root)
+	var once sync.Once
+	end := func() {
+		once.Do(func() {
+			cancel()
+			if err := <-done; err != nil {
+				t.Errorf("serve: %v", err)
+			}
+			stop()
+		})
+	}
+	t.Cleanup(end)
+	return s, chat.New(f.home, f.root), end
 }
 
 // raw sends one request line and returns the first reply line.
@@ -252,8 +265,13 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	f := newFixture(t)
 	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
 	var unsupported *protocol.ErrUnsupported
-	if err := c.Require(context.Background(), chat.Required...); !errors.As(err, &unsupported) {
-		t.Fatalf("the chat TUI's full set: %v", err)
+	if err := c.Require(context.Background(), chat.Required...); err != nil {
+		t.Fatalf("the chat TUI's set: %v", err)
+	}
+	for _, capability := range []string{"generate", "reply_parts", "prepare_image", "rerun", "thread_context", "monitor_views", "hold_tokens"} {
+		if err := c.Require(context.Background(), capability); !errors.As(err, &unsupported) {
+			t.Fatalf("%s is reported: %v", capability, err)
+		}
 	}
 	if _, err := c.Submit(context.Background(), chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); !errors.As(err, &unsupported) {
 		t.Fatalf("a rerun: %v", err)
@@ -264,7 +282,8 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 	for line, why := range map[string]string{
 		`{"op":"generate","kind":"title","text":"x"}`:                                  `does not serve "generate"`,
 		`{"op":"release","thread_id":"thread-1","turn_id":1}`:                          `does not serve "release"`,
-		`{"op":"thread_view","thread_id":"thread-1"}`:                                  `does not serve "thread_view"`,
+		`{"op":"monitor_snapshot"}`:                                                    `does not serve "monitor_snapshot"`,
+		`{"op":"reply_parts","final_text":"x"}`:                                        `does not serve "reply_parts"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:                              `does not serve "record_delivery"`,
 		`{"op":"subscribe","renderer":true}`:                                           "only a plain subscription",
 		`not json`:                                                                     "not a JSON object",
@@ -342,6 +361,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 func TestServerRelaysTheRunnersThreadOps(t *testing.T) {
 	f := newFixture(t)
 	runner := f.script(`case " $* " in *" thread-op "*) ;; *) exit 9;; esac
+printf '%s\n' "$@" > "$DIR/args"
 IFS= read -r line
 printf '%s' "$line" > "$DIR/op"
 printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
@@ -353,6 +373,15 @@ printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
 	}
 	if f.read("op") != `{"op":"catalog","kind":"picker","root":"/r"}` {
 		t.Fatalf("the runner got %q", f.read("op"))
+	}
+	for _, op := range []string{"threads_list", "thread_view", "thread_trajectory", "thread_workers"} {
+		line := `{"op":"` + op + `","thread_id":"thread-1"}`
+		if reply := raw(t, f.home, line); reply["reply"] != "catalog" || f.read("op") != line {
+			t.Fatalf("%s: %v (runner got %q)", op, reply, f.read("op"))
+		}
+	}
+	if !strings.Contains(f.read("args"), "--root\n"+f.root+"\nengine\nthread-op") {
+		t.Fatalf("the runner's views root: %q", f.read("args"))
 	}
 	f.script("echo 'unrecognized subcommand' >&2\nexit 2\n")
 	reply = raw(t, f.home, `{"op":"update_thread","thread_id":"thread-1","title":"x"}`)

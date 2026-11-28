@@ -13,12 +13,20 @@ import (
 
 // serve runs `zdx-go coordinator serve`: the engine socket of the home for
 // ordinary chat and editor turns, until a signal.
-func serve(ctx context.Context, zdxHome, runner string, stderr io.Writer) int {
+func serve(ctx context.Context, zdxHome, root, runner string, stderr io.Writer) int {
 	if runner == "" || !filepath.IsAbs(runner) {
 		fmt.Fprintf(stderr, "zdx-go coordinator: serve needs an absolute runner: pass --runner or set $%s\n", RunnerEnv)
 		return 2
 	}
-	s := &coordinator.Server{Home: zdxHome, Runner: runner}
+	if root == "" {
+		root = "."
+	}
+	root, err := filepath.Abs(root)
+	if err != nil {
+		fmt.Fprintln(stderr, "zdx-go coordinator:", err)
+		return 2
+	}
+	s := &coordinator.Server{Home: zdxHome, Runner: runner, Root: root}
 	ln, stop, err := s.Listen()
 	if err != nil {
 		fmt.Fprintln(stderr, "zdx-go coordinator:", err)

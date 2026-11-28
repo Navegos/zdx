@@ -5,7 +5,7 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary t
 ## Files
 
 - `turn.go`: `Run`/`Retry` (an attempt: lease, line count, turn files, runner, check, relay, outcome; a rerun of a recorded input), the protocol 2 input file and stdout lines.
-- `server.go`: `Server` (`serve`): the engine socket for `apps/shared/chat` clients: `status`, `submit`, `subscribe`, `cancel`, and `catalog`/`update_thread` relayed to the runner's `engine thread-op`; per-thread FIFO (bounded by `MaxQueued`), event fan-out, runners left draining background commands (`detach`), refusals.
+- `server.go`: `Server` (`serve`): the engine socket for `apps/shared/chat` clients: `status`, `submit`, `subscribe`, `cancel`, and `catalog`/`update_thread`/the thread views relayed to the runner's `engine thread-op` (views root `Server.Root`); per-thread FIFO (bounded by `MaxQueued`), event fan-out, runners left draining background commands (`detach`), refusals.
 - `reconcile.go`: `Reconcile` and the attempt's own recovery: `zdx engine reconcile-turn` under the held lease, and what each answer leaves the input as.
 - `inputs.go`: the durable input store, `$ZDX_HOME/state/coordinator/inputs/<id>.json` (`0600`, it holds the user's text).
 - `proc_unix.go` / `proc_other.go`: the run-lease `flock`, the runner's process group, signals.
@@ -23,4 +23,4 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary t
 ## Checks
 
 - `cd apps && go test -race ./coordinator/...` (fake runners, portable `sh`).
-- Real runners, opt-in (never built here): `ZDX_SHARED_TEST_ZDX_GO=<abs zdx-go, for the unmodified ACP agent> ZDX_SHARED_TEST_RUNNER=<abs zdx, protocol 2 with reconcile-turn and thread-op> ZDX_SHARED_TEST_NO_RECONCILE_RUNNER=<abs zdx, protocol 2 without it> ZDX_SHARED_TEST_OLD_RUNNERS=<abs zdx>,… ZDX_SHARED_TEST_STRICT=1 go test -race -run TestReal ./coordinator/`.
+- Real runners, opt-in (never built here): `ZDX_SHARED_TEST_ZDX_GO=<abs zdx-go, for the unmodified ACP agent and chat TUI> ZDX_SHARED_TEST_TMUX=<abs tmux, the TUI's terminal> ZDX_SHARED_TEST_RUNNER=<abs zdx, protocol 2 with reconcile-turn and thread-op> ZDX_SHARED_TEST_NO_RECONCILE_RUNNER=<abs zdx, protocol 2 without it> ZDX_SHARED_TEST_OLD_RUNNERS=<abs zdx>,… ZDX_SHARED_TEST_STRICT=1 go test -race -run TestReal ./coordinator/`.
