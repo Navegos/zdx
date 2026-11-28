@@ -129,8 +129,13 @@ func (s *Server) settleSteers(th *threadState, r *running, out Outcome, reported
 			// added, so this one was never read: kept as not steered, so a
 			// stop before it runs leaves it not_started, not ambiguous.
 			if reported && st.q.input.Steered {
-				st.q.input.Steered, st.q.input.UpdatedAt = false, now()
-				_ = save(s.Home, st.q.input)
+				unread := st.q.input
+				unread.Steered, unread.UpdatedAt = false, now()
+				// A failed save keeps it steered: ambiguous after a stop,
+				// never sent again on its own.
+				if save(s.Home, unread) == nil {
+					st.q.input = unread
+				}
 			}
 			at := len(th.queue)
 			for i, waiting := range th.queue {

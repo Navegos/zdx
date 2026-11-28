@@ -931,7 +931,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			// A worker result answers in the thread's route as it is now
 			// (a routed submit may have moved it), as Rust routes it at
 			// drain.
-			q = withRoute(q, th.route)
+			q = s.withRoute(q, th.route)
 			// Worker results waiting directly behind it run as one turn
 			// (Rust's drain); a user input ends the batch. The batch is
 			// kept before the thread shows it running, so a cancel always
@@ -1082,11 +1082,32 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 	}
 }
 
-// withRoute is q with its turn and kept input routed to route.
-func withRoute(q *queued, route *Route) *queued {
+// withRoute is q with its turn and kept input routed to route, the kept
+// input saved when that changed it (s.mu held).
+func (s *Server) withRoute(q *queued, route *Route) *queued {
+	if sameRoute(q.turn.Route, route) {
+		return q
+	}
 	routed := *q
 	routed.turn.Route, routed.input.Route = route, route
+	routed.input.UpdatedAt = now()
+	if err := save(s.Home, routed.input); err != nil {
+		log.Printf("zdx-go coordinator: input %s: keep its new route: %v; it answers in its old one", q.input.ID, err)
+		return q
+	}
 	return &routed
+}
+
+func sameRoute(a, b *Route) bool {
+	switch {
+	case a == nil || b == nil:
+		return a == b
+	case a.Chat != b.Chat:
+		return false
+	case a.Topic == nil || b.Topic == nil:
+		return a.Topic == b.Topic
+	}
+	return *a.Topic == *b.Topic
 }
 
 // batchInputs makes head and the worker results behind it one input (s.mu
@@ -1109,12 +1130,20 @@ func (s *Server) batchInputs(threadID string, head *queued, rest []*queued) (*qu
 		log.Printf("zdx-go coordinator: thread %s: keep the batch of %d worker results: %v; the first runs alone", threadID, len(rest)+1, err)
 		return head, false
 	}
-	for _, b := range append([]*queued{head}, rest...) {
+	all := append([]*queued{head}, rest...)
+	for i, b := range all {
 		if err := remove(s.Home, b.input.ID); err != nil {
 			log.Printf("zdx-go coordinator: thread %s: remove input %s for the batch: %v; the first runs alone", threadID, b.input.ID, err)
-			_ = remove(s.Home, in.ID)
-			// Inputs already removed are kept again by their own attempt
-			// (run saves its input before the runner starts).
+			// Undo: the inputs already removed are kept again, then the
+			// batch goes.
+			for _, back := range all[:i] {
+				if err := save(s.Home, back.input); err != nil {
+					log.Printf("zdx-go coordinator: thread %s: keep input %s again: %v", threadID, back.input.ID, err)
+				}
+			}
+			if err := remove(s.Home, in.ID); err != nil {
+				log.Printf("zdx-go coordinator: thread %s: remove the unused batch input %s: %v; reconcile or discard it", threadID, in.ID, err)
+			}
 			return head, false
 		}
 	}
@@ -1258,11 +1287,20 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 				// clears the queue drops them now, as Rust drains its
 				// inbox. The others wait for the turn's end.
 				if req.ClearQueue && r.steerPath == "" {
+					kept := r.steers[:0]
 					for _, st := range r.steers {
+						if err := remove(st.q.turn.Home, st.q.input.ID); err != nil {
+							// Still the turn's: settled at its end.
+							log.Printf("zdx-go coordinator: thread %s: drop steer %d: %v", req.ThreadID, st.q.id, err)
+							kept = append(kept, st)
+							continue
+						}
 						dropped = append(dropped, st.q.id)
-						_ = remove(st.q.turn.Home, st.q.input.ID)
 					}
-					r.steers, r.pendingSteers = nil, nil
+					r.steers = kept
+					if len(kept) == 0 {
+						r.pendingSteers = nil
+					}
 				}
 				r.cancel()
 				cancelledTurn = true
