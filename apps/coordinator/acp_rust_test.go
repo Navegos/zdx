@@ -440,23 +440,23 @@ func TestRealACPAgentLoadsAfterRestart(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	// Another process holds the thread's run lease: the prompt fails, the
-	// message is kept (not started), and nothing is written.
+	// Another process holds the thread's run lease: the prompt is refused
+	// at once with the lease's conflict, as the engine service refuses
+	// it; nothing is kept or written.
 	lease, err := lockLease(h.home, session)
 	if err != nil {
 		t.Fatal(err)
 	}
 	held := h.threadBytes()
 	_, reply = second.until(second.prompt(session, "MSG-BUSY"))
-	if code, msg := rpcCode(reply); code != -32603 || !strings.Contains(msg, "busy") {
+	if code, msg := rpcCode(reply); code != -32603 || !strings.Contains(msg, "has a turn running elsewhere") {
 		t.Fatalf("a held lease: %v %s", code, msg)
 	}
 	lease.Close()
 	if h.threadBytes() != held || h.count() != 4 {
 		t.Fatal("a busy thread was written or ran a request")
 	}
-	inputs, _ := Inputs(h.home)
-	if len(inputs) != 1 || inputs[0].Text != "MSG-BUSY" || inputs[0].State != StateNotStarted {
+	if inputs, _ := Inputs(h.home); len(inputs) != 0 {
 		t.Fatalf("kept %+v", inputs)
 	}
 

@@ -287,14 +287,13 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		`{"op":"thread_context","thread_id":"thread-1"}`:            `does not serve "thread_context"`,
 		`{"op":"record_delivery","thread_id":"thread-1"}`:           "needs a thread_id and a record",
 		`{"op":"subscribe","renderer":true,"thread_id":"thread-1"}`: "applies only to observers",
-		`not json`:                               "not a JSON object",
-		submit(`,"route":{"chat":-1,"topic":2}`): "without a route",
-		strings.Replace(submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`), `"ordinary":true,"chat":true`, `"ordinary":false`, 1): "persistent-profile",
-		submit(`,"images":[{"mime_type":"image/png"}]`):                                                               "image 1 needs a mime_type and data",
-		submit(`,"images":[{"mime_type":"image/png","data":"AA=="},{}]`):                                              "image 2 needs",
+		`not json`:                                                       "not a JSON object",
+		submit(`,"route":{"chat":-1,"topic":2}`):                         "without a route",
+		submit(`,"images":[{"mime_type":"image/png"}]`):                  "image 1 needs a mime_type and data",
+		submit(`,"images":[{"mime_type":"image/png","data":"AA=="},{}]`): "image 2 needs",
 		strings.Replace(submit(`,"images":[{"mime_type":"image/png","data":"AA=="}]`), `"text":"x"`, `"text":" "`, 1): "no text",
 		submit(`,"rerun":true`):                                                        "send no text",
-		submit(`,"model":"anthropic:x"`):                                               "model",
+		submit(`,"rerun":true,"text":"","model":"anthropic:x"`):                        "--model applies only when a thread is created",
 		submit(`,"follow":"settled"`):                                                  "follow settled",
 		strings.Replace(submit(""), `"ordinary":true`, `"ordinary":false`, 1):          "apply only to an ordinary thread",
 		strings.Replace(submit(""), `"thread_id":"thread-1"`, `"thread_id":"../x"`, 1): "invalid thread id",
@@ -450,15 +449,19 @@ if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain end
 
 // A rerun (Try again) runs the thread's kept input, never anything else: a
 // message the runner never got is sent again as a new message, and a
-// thread with an input whose outcome is unknown, or with nothing kept,
-// refuses it and starts no runner.
+// thread with an input whose outcome is unknown refuses it and starts no
+// runner. With nothing kept the runner is asked for the saved history
+// (historyRerun); this fake cannot answer, so nothing runs or is kept.
 func TestServerRerunRunsOnlyTheKeptInput(t *testing.T) {
 	f := newFixture(t)
 	runner := f.runner(`printf '%s\n' '{"refused":{"reason":"not today"}}'` + "\n")
 	_, c := served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
 	ctx := context.Background()
-	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err == nil || !strings.Contains(err.Error(), "nothing to retry") {
+	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err == nil || !strings.Contains(err.Error(), "cannot be read") {
 		t.Fatalf("nothing kept: %v", err)
+	}
+	if inputs, _ := Inputs(f.home); len(inputs) != 0 {
+		t.Fatalf("a refused rerun kept %+v", inputs)
 	}
 	sub, err := c.Subscribe(ctx, "thread-1")
 	if err != nil {

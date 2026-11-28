@@ -183,7 +183,8 @@ func (s *Server) Prepare(ctx context.Context) error {
 // runner answer: runnerOps, the thread, artifact, and monitor views, the delete of a
 // reset_thread, and the write of a record_delivery.
 func relayedOps() []string {
-	ops := []string{"reset_thread", "record_delivery", "coordinator_feedback_prepare", "coordinator_feedback_mark"}
+	ops := []string{"reset_thread", "record_delivery", "coordinator_feedback_prepare", "coordinator_feedback_mark",
+		"coordinator_open_ordinary_thread", "coordinator_last_user_message"}
 	for op := range runnerOps {
 		ops = append(ops, op)
 	}
@@ -249,6 +250,18 @@ type threadState struct {
 	// ordinary: the thread's last submit here was an ordinary one; it
 	// cannot take a profile (as the engine service's entry.ordinary).
 	ordinary bool
+	// lease is the thread's run lease while this server has work for it,
+	// as the engine service holds it: taken when the first input is
+	// accepted (another run holding it refuses the submit with
+	// `conflict`), or by the drain for work queued without one (worker
+	// updates, inputs kept through a reset or a startup reconcile, which
+	// wait for it); passed to every turn and delivery hold, and closed
+	// once the queue is empty.
+	lease *os.File
+	// feedback counts Mini App feedback being queued for the thread (from
+	// its queued marker to its input): the thread is not settled, so no
+	// client sees it idle while the turn is about to be queued.
+	feedback int
 }
 
 type queued struct {
@@ -657,7 +670,7 @@ func threadStatus(id string, th *threadState) map[string]any {
 	}
 	return map[string]any{
 		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
-		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive, "workers": []any{},
+		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive && th.feedback == 0, "workers": []any{},
 	}
 }
 
@@ -711,8 +724,6 @@ func (r submitRequest) refusal() string {
 		return "a submit is chat or acp, not both"
 	case r.Rerun && (r.Text != "" || len(r.Images) > 0):
 		return "`rerun` runs the persisted history; send no text or images"
-	case len(r.Images) > 0 && !r.Ordinary:
-		return "images are not served for a persistent-profile turn here"
 	case len(r.Images) > 0 && !r.Rerun && strings.TrimSpace(r.Text) == "":
 		// The kept input is found again by its text (reconcile-turn).
 		return "a message with images but no text is not served here; add text"
@@ -720,8 +731,8 @@ func (r submitRequest) refusal() string {
 		return badImage(r.Images)
 	case len(r.Selection) > 0 && string(r.Selection) != "null" && string(r.Selection) != "[]":
 		return "code selections are not served here"
-	case r.Model != nil:
-		return "a model is not set here; set it in the config root"
+	case r.Model != nil && r.Rerun:
+		return "--model applies only when a thread is created; a rerun answers an existing one"
 	case r.ThreadID == nil:
 		return "a thread_id is required"
 	case r.Follow != "" && r.Follow != "none" && r.Follow != "turn":
@@ -751,13 +762,9 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	}
 	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Images: req.Images, Client: client, Route: req.Route,
 		Profile: !req.Ordinary, Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
-	if t.Profile {
-		// The thread is opened (created as an orchestrator thread when it
-		// does not exist) by the runner: Rust writes every thread.
-		if refusal := s.openProfileThread(t, req.Profile); refusal != nil {
-			write(conn, refusal)
-			return
-		}
+	if refusal := s.openThread(t, req.Profile, req.Model); refusal != nil {
+		write(conn, refusal)
+		return
 	}
 	s.mu.Lock()
 	th := s.threads[t.ThreadID]
@@ -770,7 +777,12 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		write(conn, errorReply("busy", "thread %s has %d inputs waiting; retry later", t.ThreadID, MaxQueued))
 		return
 	}
-	idle := th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive
+	idle := th.idleHere()
+	if refusal := s.acceptLease(th, t.ThreadID); refusal != nil {
+		s.mu.Unlock()
+		write(conn, refusal)
+		return
+	}
 	s.mu.Unlock()
 	var in Input
 	var err error
@@ -781,8 +793,12 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 			write(conn, errorReply("busy", "thread %s has work; retry once it is idle", t.ThreadID))
 			return
 		}
-		t, in, err = s.retryTarget(t)
+		s.mu.Lock()
+		lease := th.lease
+		s.mu.Unlock()
+		t, in, err = s.retryTarget(t, lease)
 		if err != nil {
+			s.releaseIdleLease(th)
 			write(conn, coordinatorError(err))
 			return
 		}
@@ -790,6 +806,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		// Kept before the reply: an accepted input survives this process.
 		t, in, err = Accept(t)
 		if err != nil {
+			s.releaseIdleLease(th)
 			write(conn, errorReply("invalid", "%v", err))
 			return
 		}
@@ -823,6 +840,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 			token, err := newID()
 			if err != nil {
 				delete(s.subs, q.follow)
+				s.releaseIdleLeaseLocked(th)
 				s.mu.Unlock()
 				_ = remove(s.Home, in.ID)
 				write(conn, errorReply("internal", "make a holder token: %v", err))
@@ -873,8 +891,25 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		th := s.threads[threadID]
 		if len(th.queue) == 0 || th.running != nil || th.held != nil {
 			th.draining = false
+			s.releaseIdleLeaseLocked(th)
 			s.mu.Unlock()
 			return
+		}
+		if th.lease == nil {
+			// Work queued without the lease: wait for it, as the engine
+			// service's drain does (lease_for_drain).
+			s.mu.Unlock()
+			lease := s.waitForLease(ctx, s.Home, threadID)
+			s.mu.Lock()
+			if th.lease == nil {
+				th.lease = lease
+			} else if lease != nil {
+				lease.Close()
+			}
+			if len(th.queue) == 0 {
+				s.mu.Unlock()
+				continue
+			}
 		}
 		q := th.queue[0]
 		th.queue = th.queue[1:]
@@ -888,14 +923,14 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		}
 		s.mu.Unlock()
 
+		// The thread stays this coordinator's from the accepted input until
+		// the queue is empty, delivery holds included (th.lease).
+		s.mu.Lock()
+		q.turn.Lease = th.lease
+		s.mu.Unlock()
 		var route any
 		if q.turn.Route != nil {
 			route = q.turn.Route
-			// A routed turn's thread stays this coordinator's through its
-			// delivery hold: the lease is taken here and kept until the
-			// hold ends. While another run holds it, the turn waits for
-			// it, as the engine service's queue does (lease_for_drain).
-			q.turn.Lease = s.waitForLease(ctx, q.turn.Home, threadID)
 			// A routed turn nobody follows is held for the renderer
 			// subscribed as it starts; one that connects later never
 			// learned of the turn.
@@ -993,9 +1028,6 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": h != nil, "touched_workers": touchedWorkers})
 		if h != nil {
 			s.waitForRelease(threadID, h)
-		}
-		if q.turn.Lease != nil {
-			q.turn.Lease.Close()
 		}
 		if q.follow != nil {
 			q.follow.close()
@@ -1164,6 +1196,72 @@ func (s *Server) cancelOp(conn net.Conn, line []byte) {
 		dropped = []uint64{}
 	}
 	write(conn, map[string]any{"reply": "cancelled", "thread_id": req.ThreadID, "cancelled_turn": cancelledTurn, "dropped_inputs": dropped})
+}
+
+// idleHere: this server has no work for the thread.
+func (th *threadState) idleHere() bool {
+	return th.running == nil && th.held == nil && len(th.queue) == 0 && !th.draining && !th.reconciling && !th.exclusive
+}
+
+// acceptLease takes the thread's run lease for the first input accepted
+// while it is idle here, as the engine service does (acquire_for_submit):
+// another run holding it is a `conflict` and nothing is kept. A thread
+// with work here keeps the lease it has, or its drain waits for one.
+// s.mu held.
+func (s *Server) acceptLease(th *threadState, threadID string) map[string]any {
+	if th.lease != nil || !th.idleHere() {
+		return nil
+	}
+	lease, err := lockLease(s.Home, threadID)
+	if errors.Is(err, errBusy) {
+		return errorReply("conflict", "thread '%s' has a turn running elsewhere; only one run may write a thread at a time", threadID)
+	}
+	if err != nil {
+		return errorReply("internal", "take the run lease: %v", err)
+	}
+	th.lease = lease
+	return nil
+}
+
+// releaseIdleLease closes the thread's lease when it has no work here (an
+// accepted input that was not queued after all).
+func (s *Server) releaseIdleLease(th *threadState) {
+	s.mu.Lock()
+	s.releaseIdleLeaseLocked(th)
+	s.mu.Unlock()
+}
+
+func (s *Server) releaseIdleLeaseLocked(th *threadState) {
+	if th.lease != nil && th.idleHere() {
+		th.lease.Close()
+		th.lease = nil
+	}
+}
+
+// openThread has the runner open a submit's thread before its input is
+// accepted, where the engine service opens it: a persistent-profile thread
+// (created as an orchestrator thread when it does not exist), and with a
+// model (`--model`) a new thread created with it. A model for a thread
+// this server already has work for is refused as the service refuses a
+// model for an existing thread. The error reply to send, or nil.
+func (s *Server) openThread(t Turn, profile, model *string) map[string]any {
+	if model != nil {
+		s.mu.Lock()
+		th := s.threads[t.ThreadID]
+		busy := th != nil && !th.idleHere()
+		s.mu.Unlock()
+		if busy {
+			return errorReply("invalid", "--model applies only when a thread is created; thread '%s' exists", t.ThreadID)
+		}
+	}
+	if t.Profile {
+		return s.openProfileThread(t, profile, model)
+	}
+	if model == nil {
+		return nil
+	}
+	line, _ := json.Marshal(map[string]any{"op": "coordinator_open_ordinary_thread", "thread_id": t.ThreadID, "root": t.Root, "model": *model})
+	return s.threadOpened(line)
 }
 
 // resetThread deletes a thread's history (`/new` in a chat without
