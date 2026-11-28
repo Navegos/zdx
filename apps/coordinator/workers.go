@@ -872,7 +872,7 @@ func (s *Server) execWorker(w *worker, p queuedPrompt) execResult {
 	case turn != nil && turn.Status.Status == "failed":
 		res.err = fmt.Errorf("Subagent turn failed: %s", turn.Status.Message)
 	case waitErr != nil:
-		if msg := stderr.lines(5); msg != "" {
+		if msg := stderr.lines(8); msg != "" {
 			res.err = fmt.Errorf("Subagent failed: %s", msg)
 		} else {
 			res.err = fmt.Errorf("Subagent failed: %v", waitErr)
