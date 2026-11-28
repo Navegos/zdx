@@ -42,10 +42,12 @@ type Input struct {
 	Root     string `json:"root"`
 	Client   string `json:"client"`
 	Route    *Route `json:"route,omitempty"`
-	Text     string `json:"text"`
-	State    string `json:"state"`
-	Reason   string `json:"reason,omitempty"`
-	Runner   string `json:"runner"`
+	// Profile: a persistent-profile (orchestrator) thread's input.
+	Profile bool   `json:"profile,omitempty"`
+	Text    string `json:"text"`
+	State   string `json:"state"`
+	Reason  string `json:"reason,omitempty"`
+	Runner  string `json:"runner"`
 	// SinceLines is the thread file's line count when the attempt that may
 	// record the message started (taken under the run lease, before the
 	// runner starts): the message, once saved, is the first user message

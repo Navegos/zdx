@@ -54,6 +54,9 @@ func (s *Server) retryTarget(t Turn) (Turn, Input, error) {
 		return t, Input{}, codedError{"not_found", fmt.Sprintf("thread %s has no failed message kept by this coordinator, so there is nothing to retry", t.ThreadID)}
 	}
 	in := mine[len(mine)-1]
+	if in.Profile {
+		return t, Input{}, codedError{"invalid", fmt.Sprintf("thread %s is a persistent-profile thread; its turns are never rerun", t.ThreadID)}
+	}
 	if in.Client != t.Client || (in.Route == nil) != (t.Route == nil) {
 		return t, Input{}, codedError{"invalid", fmt.Sprintf("the failed message of thread %s came from another client (%s); retry it there", t.ThreadID, in.Client)}
 	}

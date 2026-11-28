@@ -1,6 +1,6 @@
 # apps/coordinator
 
-Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary turns through a pinned Rust runner, one at a time or served on the engine socket (`serve`), (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"), including Telegram-routed text turns and their delivery holds for the bot. Nothing in `zdx` execs it, and it changes no running service. Not in scope: persistent-profile turns and thread controls, images, media operations.
+Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary turns through a pinned Rust runner, one at a time or served on the engine socket (`serve`), (`zdx engine chat-turn`, child protocol 2, contract in `docs/SPEC.md` §18 "Chat turn runner" and "Go coordinator (pilot)"), including Telegram-routed text turns and their delivery holds for the bot. Nothing in `zdx` execs it, and it changes no running service. Orchestrator (persistent-profile) turns run with two thread controls (`Create_Thread`, `Get_Thread_Status`) and real local workers. Not in scope: the other thread controls, worker events and mirror topics, images, media operations.
 
 ## Files
 
@@ -8,6 +8,7 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary t
 - `server.go`: `Server` (`serve`): the engine socket for `apps/shared/chat` clients: `status`, `submit`, `subscribe`, `cancel`, and `catalog`/`update_thread`/the thread views relayed to the runner's `engine thread-op` (views root `Server.Root`); per-thread FIFO (bounded by `MaxQueued`), event fan-out, runners left draining background commands (`detach`), refusals.
 - `holds.go`: delivery holds of routed turns (a port of the Rust service's `Hold`, `orphan_action`, `release`, `record_delivery` checks), the renderer subscription, `ReleaseTimeout`.
 - `steers.go`: steers into a running turn (the steer file, `user_message_injected`, settling at the turn's end). `retry.go`: the target of a rerun submit (Try again): the thread's newest kept input, refused while any is `pending` or `ambiguous`.
+- `workers.go`: orchestrator turns' thread controls (served set, `threadControl` through `thread-op coordinator_thread_control`), the workers (`zdx --thread ID exec` of the runner), and their `[worker update]` turns. Rust side: `crates/zdx-engine/src/orchestration/coordinator_ops.rs`.
 - `reconcile.go`: `Reconcile` and the attempt's own recovery: `zdx engine reconcile-turn` under the held lease, and what each answer leaves the input as.
 - `inputs.go`: the durable input store, `$ZDX_HOME/state/coordinator/inputs/<id>.json` (`0600`, it holds the user's text).
 - `proc_unix.go` / `proc_other.go`: the run-lease `flock`, the runner's process group, signals.
@@ -26,5 +27,5 @@ Opt-in first slice of a Go engine coordinator (`zdx-go coordinator`): ordinary t
 ## Checks
 
 - `cd apps && go test -race ./coordinator/...` (fake runners, portable `sh`).
-- The bot against the coordinator, opt-in: from `apps/gateway`, `ZDX_GATEWAY_RUST_ZDX=<abs zdx> ZDX_GATEWAY_RUST_COORDINATOR=<abs zdx-go> ZDX_GATEWAY_RUST_STRICT=1 go test ./internal/bot -run 'TestRealRustOrdinaryTelegram|TestRealRustEngineCrash|TestRealRustRepeated|TestRealRustHolds|TestRealRustPlainTextSlice|TestRealRustCancel|TestRealRustSteer|TestRealRustRetry'` (the gateway's real-Rust tests, with the socket served by `zdx-go coordinator serve`).
+- The bot against the coordinator, opt-in: from `apps/gateway`, `ZDX_GATEWAY_RUST_ZDX=<abs zdx> ZDX_GATEWAY_RUST_COORDINATOR=<abs zdx-go> ZDX_GATEWAY_RUST_STRICT=1 go test ./internal/bot -run 'TestRealRustOrdinaryTelegram|TestRealRustEngineCrash|TestRealRustRepeated|TestRealRustHolds|TestRealRustPlainTextSlice|TestRealRustCancel|TestRealRustSteer|TestRealRustRetry|TestRealRustOrchestrator'` (the gateway's real-Rust tests, with the socket served by `zdx-go coordinator serve`).
 - Real runners, opt-in (never built here): `ZDX_SHARED_TEST_ZDX_GO=<abs zdx-go, for the unmodified ACP agent and chat TUI> ZDX_SHARED_TEST_TMUX=<abs tmux, the TUI's terminal> ZDX_SHARED_TEST_RUNNER=<abs zdx, protocol 2 with reconcile-turn and thread-op> ZDX_SHARED_TEST_NO_RECONCILE_RUNNER=<abs zdx, protocol 2 without it> ZDX_SHARED_TEST_OLD_RUNNERS=<abs zdx>,… ZDX_SHARED_TEST_STRICT=1 go test -race -run TestReal ./coordinator/`.

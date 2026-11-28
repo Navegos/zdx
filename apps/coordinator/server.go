@@ -78,6 +78,9 @@ type Server struct {
 	// changed is closed (and replaced) when a hold or a subscription
 	// changes, so a held thread looks at its hold again.
 	changed chan struct{}
+	// ctx is Serve's: queued worker updates run under it.
+	ctx     context.Context
+	workers workerState
 }
 
 type threadState struct {
@@ -88,6 +91,8 @@ type threadState struct {
 	held *hold
 	// route is the Telegram route the last routed submit gave the thread.
 	route *Route
+	// root is the config root its last submit gave it.
+	root string
 }
 
 type queued struct {
@@ -98,6 +103,8 @@ type queued struct {
 	follow *subscriber
 	// holder delivers a routed turn's reply: the follower that submitted it.
 	holder *holderRef
+	// kind is the turn kind: user, or worker_update.
+	kind string
 }
 
 type running struct {
@@ -204,7 +211,9 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 		s.subs = map[*subscriber]struct{}{}
 		s.draining = map[chan struct{}]func(){}
 		s.changed = make(chan struct{})
+		s.workers = workerState{byID: map[string]*worker{}, updating: map[string]int{}}
 	}
+	s.ctx = ctx
 	s.mu.Unlock()
 	go func() {
 		<-ctx.Done()
@@ -232,6 +241,7 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 // drain cancels every running turn and drops the queues (their inputs
 // stay kept as not_started), then waits for the running turns to end.
 func (s *Server) drain() {
+	s.stopWorkers()
 	s.mu.Lock()
 	for _, th := range s.threads {
 		for _, q := range th.queue {
@@ -258,6 +268,7 @@ func (s *Server) drain() {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	s.workers.wg.Wait()
 	// Runners still waiting for background commands stop with the server,
 	// as the Rust service's children stop with it.
 	s.mu.Lock()
@@ -366,8 +377,13 @@ func (s *Server) status(conn net.Conn, line []byte) {
 		if req.ThreadID != nil && *req.ThreadID != id {
 			continue
 		}
-		threads = append(threads, threadStatus(id, th))
-		settled = settled && th.running == nil && th.held == nil && len(th.queue) == 0
+		st := threadStatus(id, th)
+		st["workers"] = s.ownerWorkers(id)
+		if s.ownerBusy(id) {
+			st["settled"] = false
+		}
+		threads = append(threads, st)
+		settled = settled && st["settled"] == true
 	}
 	if req.ThreadID != nil && len(threads) == 0 {
 		threads = append(threads, threadStatus(*req.ThreadID, &threadState{}))
@@ -419,12 +435,16 @@ type submitRequest struct {
 // refusal says why a submit is outside this slice, or "".
 func (r submitRequest) refusal() string {
 	switch {
-	case !r.Ordinary || r.Profile != nil:
-		return "persistent-profile turns are not served here; submit an ordinary thread"
+	case !r.Ordinary && (r.Chat || r.ACP):
+		return "`chat` and `acp` apply only to an ordinary thread"
+	case !r.Ordinary && r.Rerun:
+		return "`rerun` applies only to an ordinary thread"
+	case r.Ordinary && r.Profile != nil:
+		return "`profile` does not apply to an ordinary thread"
 	case r.Route != nil && (r.Chat || r.ACP):
 		return "`chat` and `acp` apply only to an ordinary thread without a route"
-	case r.Route == nil && !r.Chat && !r.ACP:
-		return "only chat, editor (acp), and Telegram-routed turns are served here"
+	case r.Ordinary && r.Route == nil && !r.Chat && !r.ACP:
+		return "only chat, editor (acp), Telegram-routed, and persistent-profile turns are served here"
 	case r.Chat && r.ACP:
 		return "a submit is chat or acp, not both"
 	case r.Rerun && (r.Text != "" || len(r.Images) > 0):
@@ -459,11 +479,19 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	switch {
 	case req.ACP:
 		client = "acp"
-	case req.Route != nil:
+	case req.Route != nil || !req.Ordinary:
 		client = "service"
 	}
 	t := Turn{Home: s.Home, Root: req.Root, ThreadID: *req.ThreadID, Text: req.Text, Client: client, Route: req.Route,
-		Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
+		Profile: !req.Ordinary, Runner: s.Runner, Env: s.Env, HelloTimeout: s.HelloTimeout, CancelGrace: s.CancelGrace}
+	if t.Profile {
+		// The thread is opened (created as an orchestrator thread when it
+		// does not exist) by the runner: Rust writes every thread.
+		if refusal := s.openProfileThread(t, req.Profile); refusal != nil {
+			write(conn, refusal)
+			return
+		}
+	}
 	s.mu.Lock()
 	th := s.threads[t.ThreadID]
 	if th == nil {
@@ -506,7 +534,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 		return
 	}
 	s.nextID++
-	q := &queued{id: s.nextID, turn: t, input: in}
+	q := &queued{id: s.nextID, turn: t, input: in, kind: "user"}
 	reply := map[string]any{"reply": "submitted", "thread_id": t.ThreadID, "input_id": q.id, "in_turn": false}
 	// A steer joins the running turn at its next safe point; a closing or
 	// absent turn means the normal queue. Admitted, the connection closes
@@ -540,6 +568,7 @@ func (s *Server) submit(ctx context.Context, conn net.Conn, r *bufio.Reader, lin
 	if req.Route != nil {
 		th.route = req.Route
 	}
+	th.root = t.Root
 	ahead := len(th.queue)
 	if th.running != nil || th.held != nil {
 		ahead++
@@ -598,8 +627,27 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 				q.holder = s.currentRenderer()
 			}
 		}
+		var touched []string
+		if q.turn.Profile {
+			s.mu.Lock()
+			q.turn.Workers = s.ownerWorkers(threadID)
+			s.mu.Unlock()
+			q.turn.ThreadControls = ServedThreadControls
+			configRoot := q.turn.Root
+			q.turn.ToolCall = func(tool string, input json.RawMessage) json.RawMessage {
+				return s.threadControl(threadID, configRoot, tool, input, func(id string) {
+					s.mu.Lock()
+					touched = append(touched, id)
+					s.mu.Unlock()
+				})
+			}
+		}
+		kind := q.kind
+		if kind == "" {
+			kind = "user"
+		}
 		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_started", "thread_id": threadID, "turn_id": turnID,
-			"kind": "user", "inputs": []map[string]any{{"input_id": q.id}}, "route": route, "followed": q.follow != nil})
+			"kind": kind, "inputs": []map[string]any{{"input_id": q.id}}, "route": route, "followed": q.follow != nil})
 		sawFinished := false
 		var last finished
 		q.turn.Emit = func(ev json.RawMessage) {
@@ -659,7 +707,10 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		if len(dropped) > 0 {
 			s.emit(threadID, 0, 0, map[string]any{"type": "inputs_dropped", "thread_id": threadID, "input_ids": dropped})
 		}
-		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": h != nil, "touched_workers": []any{}})
+		s.mu.Lock()
+		touchedWorkers := append([]string{}, touched...)
+		s.mu.Unlock()
+		s.emit(threadID, q.id, turnID, map[string]any{"type": "turn_ended", "thread_id": threadID, "turn_id": turnID, "held": h != nil, "touched_workers": touchedWorkers})
 		if h != nil {
 			s.waitForRelease(threadID, h)
 		}

@@ -289,7 +289,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 		submit(`,"rerun":true`):                                                        "send no text",
 		submit(`,"model":"anthropic:x"`):                                               "model",
 		submit(`,"follow":"settled"`):                                                  "follow settled",
-		strings.Replace(submit(""), `"ordinary":true`, `"ordinary":false`, 1):          "persistent-profile",
+		strings.Replace(submit(""), `"ordinary":true`, `"ordinary":false`, 1):          "apply only to an ordinary thread",
 		strings.Replace(submit(""), `"thread_id":"thread-1"`, `"thread_id":"../x"`, 1): "invalid thread id",
 	} {
 		reply := raw(t, f.home, line)

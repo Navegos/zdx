@@ -84,6 +84,17 @@ type Turn struct {
 	// Route makes it a Telegram turn (client service): the runner uses the
 	// Telegram layer and reply length.
 	Route *Route
+	// Profile makes it a persistent-profile (orchestrator) turn of an
+	// existing profile thread (client service): Workers are its workers as
+	// the coordinator holds them when the turn starts (Rust WorkerSnapshot
+	// objects), and the model is offered only ThreadControls.
+	Profile        bool
+	Workers        []json.RawMessage
+	ThreadControls []string
+	// ToolCall runs one thread-control call of the turn and returns its
+	// ToolOutput object; nil refuses every call. It is never called after
+	// the turn is cancelled or its runner reported the outcome.
+	ToolCall func(tool string, input json.RawMessage) json.RawMessage
 	// Lease, when set, is the thread's run lease the caller already holds
 	// (lockLease) and keeps after the attempt (a delivery hold); unset, the
 	// attempt takes its own and releases it.
@@ -143,6 +154,8 @@ func (t *Turn) validate() error {
 		return errors.New("a rerun sends no message")
 	case t.Route != nil && t.Client != "service":
 		return errors.New("a routed turn is a service turn, not a chat or editor one")
+	case t.Profile && (t.Client != "service" || t.Rerun):
+		return errors.New("a persistent-profile turn is a service turn and is never rerun")
 	case !filepath.IsAbs(t.Home):
 		return fmt.Errorf("ZDX home %q must be absolute", t.Home)
 	case !t.Rerun && t.Text == "":
@@ -190,7 +203,7 @@ func Accept(t Turn) (Turn, Input, error) {
 		return t, Input{}, err
 	}
 	stamp := now()
-	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Text: t.Text,
+	in := Input{ID: id, ThreadID: t.ThreadID, Root: t.Root, Client: t.Client, Route: t.Route, Profile: t.Profile, Text: t.Text,
 		State: StatePending, Runner: t.Runner, CreatedAt: stamp, UpdatedAt: stamp}
 	if err := save(t.Home, in); err != nil {
 		return t, Input{}, fmt.Errorf("keep the input: %w", err)
@@ -226,7 +239,7 @@ func Retry(ctx context.Context, t Turn, id string, rerun bool) (Outcome, error) 
 	default:
 		return Outcome{}, fmt.Errorf("input %s is %s: reconcile it first (%s)", id, in.State, in.Reason)
 	}
-	t.ThreadID, t.Root, t.Client, t.Route = in.ThreadID, in.Root, in.Client, in.Route
+	t.ThreadID, t.Root, t.Client, t.Route, t.Profile = in.ThreadID, in.Root, in.Client, in.Route, in.Profile
 	t.Text = in.Text
 	if t.Rerun {
 		t.Text = ""
@@ -260,7 +273,23 @@ type childInput struct {
 	Rerun      bool       `json:"rerun"`
 	ConfigRoot string     `json:"config_root"`
 	Client     string     `json:"client"`
-	Profile    *struct{}  `json:"profile"`
+	// Profile is the workers of a persistent-profile turn (null for an
+	// ordinary one).
+	Profile        *[]json.RawMessage `json:"profile"`
+	ThreadControls []string           `json:"thread_controls,omitempty"`
+}
+
+// profileInput is t's childInput profile and thread controls.
+func (t Turn) profileInput() (*[]json.RawMessage, []string) {
+	if !t.Profile {
+		return nil, nil
+	}
+	workers := append([]json.RawMessage{}, t.Workers...)
+	controls := t.ThreadControls
+	if controls == nil {
+		controls = []string{}
+	}
+	return &workers, controls
 }
 
 // childLine is one line of the runner's stdout; exactly one field is set.
@@ -273,7 +302,9 @@ type childLine struct {
 	} `json:"refused"`
 	Event    json.RawMessage `json:"event"`
 	ToolCall *struct {
-		ID uint64 `json:"id"`
+		ID    uint64          `json:"id"`
+		Tool  string          `json:"tool"`
+		Input json.RawMessage `json:"input"`
 	} `json:"tool_call"`
 }
 
@@ -402,7 +433,8 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		return keep(t, in, untouched, "keep the input: "+err.Error())
 	}
 
-	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client})
+	profile, controls := t.profileInput()
+	files, err := writeTurnFiles(t.Home, childInput{Text: t.Text, Route: t.Route, Images: []struct{}{}, Rerun: t.Rerun, ConfigRoot: t.Root, Client: t.Client, Profile: profile, ThreadControls: controls})
 	if err != nil {
 		return keep(t, in, untouched, "write the turn files: "+err.Error())
 	}
@@ -492,7 +524,22 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		done      *finished
 		cancelled <-chan struct{} = ctx.Done()
 		grace     <-chan time.Time
+		// closed: thread-control calls get turn_ended from now on (the turn
+		// is cancelled, or its runner reported the outcome).
+		closed  bool
+		writeMu sync.Mutex
+		calls   sync.WaitGroup
 	)
+	reply := func(id uint64, output json.RawMessage) {
+		line, _ := json.Marshal(map[string]any{"id": id, "output": output})
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		_, _ = stdinW.Write(append(line, '\n'))
+	}
+	refusal := func(code, message string) json.RawMessage {
+		out, _ := json.Marshal(map[string]any{"ok": false, "error": map[string]string{"code": code, "message": message}})
+		return out
+	}
 relay:
 	for {
 		select {
@@ -507,20 +554,27 @@ relay:
 				break relay
 			case !known || line.Hello != nil || line.Refused != nil:
 			case line.ToolCall != nil:
-				// Ordinary turns have no thread controls: refuse the call
-				// as the Rust service refuses one it cannot run.
-				reply, _ := json.Marshal(map[string]any{
-					"id": line.ToolCall.ID,
-					"output": map[string]any{"ok": false, "error": map[string]string{
-						"code":    "orchestrator_unavailable",
-						"message": "This coordinator runs no thread controls",
-					}},
-				})
-				_, _ = stdinW.Write(append(reply, '\n'))
+				call := *line.ToolCall
+				switch {
+				case t.ToolCall == nil:
+					// Ordinary turns have no thread controls: refuse the
+					// call as the Rust service refuses one it cannot run.
+					reply(call.ID, refusal("orchestrator_unavailable", "This coordinator runs no thread controls"))
+				case closed:
+					reply(call.ID, refusal("turn_ended", "This turn has ended; its thread controls are closed"))
+				default:
+					// Run once, never again: the runner sends each call once.
+					calls.Add(1)
+					go func() {
+						defer calls.Done()
+						reply(call.ID, t.ToolCall(call.Tool, call.Input))
+					}()
+				}
 			case line.Event != nil:
 				var f finished
 				if json.Unmarshal(line.Event, &f) == nil && f.Type == "turn_finished" {
 					done = &f
+					closed = true
 				}
 				if t.Emit != nil {
 					t.Emit(line.Event)
@@ -528,6 +582,7 @@ relay:
 			}
 		case <-cancelled:
 			cancelled = nil
+			closed = true
 			interrupt(cmd)
 			grace = time.After(t.CancelGrace)
 		case <-grace:
@@ -535,6 +590,8 @@ relay:
 			grace = nil
 		}
 	}
+	// A call already running answers first; its effect stays either way.
+	calls.Wait()
 	stdinW.Close()
 	if persisted {
 		// The runner closed its copy of the lease before "persisted"; it
