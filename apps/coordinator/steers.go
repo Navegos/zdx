@@ -55,9 +55,10 @@ func (s *Server) admitSteer(th *threadState, q *queued) bool {
 	if r == nil || !r.steerOpen {
 		return false
 	}
-	q.input.Steered = true
+	before := q.input
+	q.input.Steered, q.input.UpdatedAt = true, now()
 	if save(s.Home, q.input) != nil {
-		q.input.Steered = false
+		q.input = before
 		return false
 	}
 	r.steerSeq++

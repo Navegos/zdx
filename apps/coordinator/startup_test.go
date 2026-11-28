@@ -157,3 +157,27 @@ func TestServerStoppedDuringItsStartupReconcileKeepsTheInputPending(t *testing.T
 	}
 	f.clean()
 }
+
+// Settling uses the record as it is on disk under the lease, not the copy
+// read before: a steer marked meanwhile (same state and time) is settled
+// ambiguous, never not_started.
+func TestSettleUsesTheRecordOnDisk(t *testing.T) {
+	f := newFixture(t)
+	stamp := now()
+	read := Input{ID: "s1", ThreadID: "thread-1", Root: f.root, Client: "chat", Text: "hello", State: StatePending,
+		Runner: "/absent", Owner: deadPID(t), CreatedAt: stamp, UpdatedAt: stamp}
+	marked := read
+	marked.Steered = true
+	if err := save(f.home, marked); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := lockLease(f.home, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	out, ok := settleLocked(context.Background(), Turn{Home: f.home}, read, lease)
+	if !ok || out.Result != Ambiguous {
+		t.Fatalf("%+v %v", out, ok)
+	}
+}

@@ -713,16 +713,15 @@ func check(ctx context.Context, t Turn, lines <-chan []byte, stdin io.Writer) (g
 			if ctx.Err() != nil {
 				return gateCancelled, ""
 			}
-			n, err := stdin.Write(append(append([]byte(nil), goLine...), stdinHeldLine...))
+			both := append(append([]byte(nil), goLine...), stdinHeldLine...)
+			n, err := stdin.Write(both)
 			switch {
-			case n >= len(goLine):
-				// The whole go was written; a cut held line only leaves
-				// the runner as a Rust service child.
+			case err == nil && n == len(both):
 				return gateAccepted, ""
 			case nothingWritten(n, err):
 				return gateRefused, "it went away before the go"
 			default:
-				return gateUnchecked, fmt.Sprintf("the go may not have been written (%d of %d bytes): %v", n, len(goLine), err)
+				return gateUnchecked, fmt.Sprintf("the go may not have been written whole (%d of %d bytes): %v", n, len(both), err)
 			}
 		}
 	}

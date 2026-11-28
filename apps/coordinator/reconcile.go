@@ -169,14 +169,16 @@ func active(in Input) bool {
 }
 
 // settleLocked settles in under its thread's lease (held by the caller),
-// as Reconcile does. It settles only the record read before: false when
-// the input changed or went meanwhile, or ctx ended during the runner's
-// check (what it found is unknown); the input is then left as it is.
+// as Reconcile does, from the record as it is on disk now. It settles only
+// the record read before: false when the input changed or went meanwhile,
+// a live coordinator keeps it now, or ctx ended during the runner's check
+// (what it found is unknown); the input is then left as it is.
 func settleLocked(ctx context.Context, t Turn, in Input, lease *os.File) (Outcome, bool) {
 	now, err := LoadInput(t.Home, in.ID)
-	if err != nil || now.State != in.State || now.UpdatedAt != in.UpdatedAt || ctx.Err() != nil {
+	if err != nil || now.State != in.State || now.UpdatedAt != in.UpdatedAt || active(now) || ctx.Err() != nil {
 		return Outcome{}, false
 	}
+	in = now
 	if in.SinceLines == nil {
 		return settleUnstarted(t, in), true
 	}
