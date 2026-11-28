@@ -231,13 +231,12 @@ func startOrchestrator(t *testing.T, dst **realRust, reply providerReply) *realR
 	r := startRealRust(t, reply)
 	*dst = r
 	r.requireHolds()
-	if r.coordinator == "" {
-		// Worker results as turns of their own, as the coordinator runs
-		// them (it never steers one into a running turn).
-		r.writeHomeConfig("[workers]\nupdate_delivery = \"queue\"\n")
-		r.restartService()
-		time.Sleep(300 * time.Millisecond) // the bridge resubscribes
-	}
+	// Worker results queued and batched, never steered into a running
+	// turn, on both services (both read [workers] update_delivery at start;
+	// steering is TestRealGatewayWorkerResultDelivery's).
+	r.writeHomeConfig("[workers]\nupdate_delivery = \"queue\"\n")
+	r.restartService()
+	time.Sleep(300 * time.Millisecond) // the bridge resubscribes
 	threadID := realThread
 	setup := engine.Submit{ThreadID: &threadID, Root: r.h.RootForChat(-100), Text: "setup"}
 	if r.coordinator == "" {
@@ -896,11 +895,8 @@ func TestRealRustOrchestratorLateSteerQueuesBehindWaitingPrompts(t *testing.T) {
 	if first > queuedAt || queuedAt > lateAt || strings.Count(joined, "Final message:") != 3 {
 		t.Fatalf("each result is reported once, in the worker's order:\n%q", updates)
 	}
-	// The Rust service runs waiting results as one turn; the coordinator
-	// runs each as its own (it does not batch them).
-	if r.coordinator != "" && len(updates) != 3 {
-		t.Fatalf("one update turn per result: %d", len(updates))
-	}
+	// Both services run results that wait together as one turn (how many
+	// wait together depends on timing).
 	if len(updates) < 2 || len(updates) > 3 {
 		t.Fatalf("update turns: %d", len(updates))
 	}
