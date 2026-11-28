@@ -392,7 +392,15 @@ impl Engine {
                 if chat_turns == crate::config::ChatTurnRunner::Child
                     && super::child_turn::eligible(&request)
                 {
-                    super::child_turn::run_in_child(request, manager).await;
+                    // A child that refused before it ran anything gives the
+                    // turn back; it then runs here, as with `in_process`.
+                    if let Some(request) = super::child_turn::run_in_child(request, manager).await {
+                        if request.ordinary {
+                            run_ordinary_turn(request).await;
+                        } else {
+                            run_profile_turn(request).await;
+                        }
+                    }
                 } else if request.ordinary {
                     run_ordinary_turn(request).await;
                 } else {
@@ -2281,8 +2289,8 @@ fn ordinary_layer(routed: bool, client: OrdinaryClient) -> OrdinaryLayer {
 
 /// Saves an ordinary turn whose runner stopped before it saved the
 /// turn's message: the message (unless `input` is `None`, a rerun or a
-/// message already saved) and `err` as the turn's failure, as a turn in the
-/// service saves a turn that could not start. A rerun then answers this
+/// message already saved) and `outcome`, as a turn in the service saves a
+/// turn that could not start (or was cancelled before it started). A rerun then answers this
 /// message.
 /// `profile_workers` is `Some` for a persistent-profile turn: the workers
 /// its message is recorded with.
@@ -2295,11 +2303,11 @@ pub(super) fn save_unfinished_turn(
     profile_workers: Option<&[WorkerSnapshot]>,
     input: Option<(String, &[InputImage])>,
     run_lease: Arc<ThreadRunLease>,
-    err: &anyhow::Error,
+    outcome: Unfinished<'_>,
 ) {
     if input.is_none() {
         match Thread::with_id(thread_id.to_string()) {
-            Ok(mut thread) => record_failure(&mut thread, err),
+            Ok(mut thread) => outcome.record(&mut thread),
             Err(open_err) => {
                 tracing::warn!(thread = %thread_id, err = %format!("{open_err:#}"), "Failed to save the turn failure");
             }
@@ -2319,7 +2327,7 @@ pub(super) fn save_unfinished_turn(
             workers,
             Some(run_lease),
         ) {
-            Ok(mut prepared) => record_failure(&mut prepared.thread, err),
+            Ok(mut prepared) => outcome.record(&mut prepared.thread),
             Err(prep_err) => {
                 tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
             }
@@ -2328,7 +2336,7 @@ pub(super) fn save_unfinished_turn(
     }
     let layer = ordinary_layer(route.is_some(), client);
     match prepare_ordinary_turn(thread_id, config_root, layer, input, Some(run_lease)) {
-        Ok(mut prepared) => record_failure(&mut prepared.thread, err),
+        Ok(mut prepared) => outcome.record(&mut prepared.thread),
         // Preparing saved the message and its own failure when it could.
         Err(prep_err) => {
             tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
@@ -2421,6 +2429,31 @@ fn prepare_ordinary_turn(
 
 /// Saves why a turn that could not start failed, as the agent's own
 /// failures are saved (a `turn_failed` notice).
+/// How a turn that never ran to its end is saved.
+#[derive(Clone, Copy)]
+pub(super) enum Unfinished<'a> {
+    /// Its runner failed: a `turn_failed` notice.
+    Failed(&'a anyhow::Error),
+    /// It was cancelled before it started: an interruption, as an
+    /// in-service turn cancelled before its first request saves.
+    Interrupted,
+}
+
+impl Unfinished<'_> {
+    fn record(self, thread: &mut Thread) {
+        match self {
+            Self::Failed(err) => record_failure(thread, err),
+            Self::Interrupted => {
+                if let Err(write_err) =
+                    thread.append(&thread_persistence::ThreadEvent::interrupted())
+                {
+                    tracing::warn!(thread = %thread.id, err = %format!("{write_err:#}"), "Failed to save the interruption");
+                }
+            }
+        }
+    }
+}
+
 fn record_failure(thread: &mut Thread, err: &anyhow::Error) {
     let notice = thread_persistence::ThreadEvent::turn_failed(&format!("{err:#}"));
     if let Err(write_err) = thread.append(&notice) {

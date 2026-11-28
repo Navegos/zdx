@@ -499,6 +499,11 @@ enum EngineCommands {
         /// The thread's locked run-lease file, inherited from the service
         #[arg(long, value_name = "FD")]
         run_lease_fd: i32,
+        /// The child protocol the service speaks; the turn starts only once
+        /// the service writes the go on stdin (absent: a pilot service from
+        /// before the check)
+        #[arg(long, value_name = "N")]
+        protocol: Option<u32>,
     },
     /// Send a message to a persistent-profile thread, or with `--ordinary` an
     /// ordinary agent thread (created when missing)
@@ -2184,7 +2189,8 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             input,
             steer_file,
             run_lease_fd,
-        } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd).await,
+            protocol,
+        } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd, protocol).await,
         EngineCommands::Send {
             thread,
             ordinary,
