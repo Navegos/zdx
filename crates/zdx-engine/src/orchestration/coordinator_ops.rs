@@ -8,14 +8,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::protocol::ErrorCode;
-use super::thread_ops::coded;
 use crate::config::ThinkingLevel;
-use crate::core::workers::{CompletionEvent, QueuedPrompt, WorkerSnapshot, WorkerStatus};
+use crate::core::workers::{
+    CompletionEvent, QueuedPrompt, SteerOutcome, SteerQueueReason, SteerReceipt, SteerState,
+    WorkerSnapshot, WorkerStatus,
+};
 use crate::tools::orchestrator::WorkerControl;
 
 /// A request line only a coordinator sends.
@@ -40,9 +41,14 @@ enum CoordinatorOp {
         config_root: PathBuf,
         tool: String,
         input: Value,
+        /// Every worker the coordinator runs, as it holds them now (it
+        /// changes none of them until it applied this call's answer).
         #[serde(default)]
         workers: Vec<WorkerSnapshot>,
-        /// The id the coordinator gives a created worker's first prompt.
+        /// Workers whose running turn is being cancelled.
+        #[serde(default)]
+        cancelling: Vec<String>,
+        /// The first prompt (and steer) id this call may use.
         next_prompt_id: u64,
     },
     /// The `[worker update]` text of a finished worker prompt.
@@ -53,16 +59,20 @@ enum CoordinatorOp {
     },
 }
 
-/// A worker a thread control created, for the coordinator to run: its
-/// first prompt (as the worker gets it) and the `-m` it runs with.
+/// What the coordinator must do after a thread control, besides taking
+/// each changed worker as described (`workers` of the answer).
 #[derive(Debug, Clone, Serialize)]
-struct CreatedWorker {
-    thread_id: String,
-    owner_thread_id: String,
-    root: PathBuf,
-    prompt: String,
-    prompt_id: u64,
-    exec_model: Option<String>,
+#[serde(tag = "effect", rename_all = "snake_case")]
+enum Effect {
+    /// Start running a worker it does not run yet (created, or an existing
+    /// thread re-attached): its root and the `-m` it runs with.
+    Spawn {
+        thread_id: String,
+        root: PathBuf,
+        exec_model: Option<String>,
+    },
+    /// Stop the worker's running turn (a cancel); it ends `cancelled`.
+    Stop { thread_id: String },
 }
 
 /// The answer to a coordinator's request line, or `None` when the line is
@@ -107,21 +117,34 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             tool,
             input,
             workers,
+            cancelling,
             next_prompt_id,
         } => {
             let scope = super::runtime::ThreadControlScope::load(&owner_thread_id, &config_root)?;
             let planned = Arc::new(PlannedWorkers {
-                workers: workers
-                    .into_iter()
-                    .filter(|worker| worker.owner_thread_id == owner_thread_id)
-                    .collect(),
-                next_prompt_id,
-                created: Mutex::new(None),
+                state: Mutex::new(Planned {
+                    workers,
+                    cancelling,
+                    next_id: next_prompt_id,
+                    changed: Vec::new(),
+                    effects: Vec::new(),
+                }),
             });
             let control: Arc<dyn WorkerControl> = Arc::<PlannedWorkers>::clone(&planned);
             let output = scope.call_control(control, &tool, &input).await;
-            let created = planned.created();
-            Ok(json!({"reply": "thread_control", "output": output, "created": created}))
+            let planned = planned.lock();
+            let changed: Vec<&WorkerSnapshot> = planned
+                .workers
+                .iter()
+                .filter(|worker| planned.changed.contains(&worker.thread_id))
+                .collect();
+            Ok(json!({
+                "reply": "thread_control",
+                "output": output,
+                "workers": changed,
+                "effects": planned.effects,
+                "next_prompt_id": planned.next_id,
+            }))
         }
         CoordinatorOp::WorkerUpdate { event, config_root } => {
             let config = crate::config::Config::load_layered(
@@ -139,47 +162,171 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
     }
 }
 
-/// A coordinator's workers of one orchestrator thread, as it described
-/// them, for one thread-control call.
+/// A coordinator's workers, as it described them, changed by one thread
+/// control call the way the engine service's `WorkerManager` changes its
+/// own (`crate::core::workers`): the coordinator then applies the changed
+/// workers and the effects, under the same lock it held while it asked.
 struct PlannedWorkers {
+    state: Mutex<Planned>,
+}
+
+struct Planned {
     workers: Vec<WorkerSnapshot>,
-    next_prompt_id: u64,
-    created: Mutex<Option<CreatedWorker>>,
+    cancelling: Vec<String>,
+    next_id: u64,
+    changed: Vec<String>,
+    effects: Vec<Effect>,
+}
+
+impl Planned {
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn worker(&mut self, thread_id: &str) -> Option<&mut WorkerSnapshot> {
+        if !self.changed.iter().any(|id| id == thread_id)
+            && self
+                .workers
+                .iter()
+                .any(|worker| worker.thread_id == thread_id)
+        {
+            self.changed.push(thread_id.to_string());
+        }
+        self.workers
+            .iter_mut()
+            .find(|worker| worker.thread_id == thread_id)
+    }
+
+    fn managed(&self, thread_id: &str) -> Option<&WorkerSnapshot> {
+        self.workers
+            .iter()
+            .find(|worker| worker.thread_id == thread_id)
+    }
+
+    /// A new worker, owned by `owner`, with one waiting prompt.
+    fn add(
+        &mut self,
+        thread_id: &str,
+        owner: &str,
+        root: PathBuf,
+        prompt: QueuedPrompt,
+        exec_model: Option<String>,
+    ) {
+        let mut worker = queued_worker(thread_id, owner, root.clone());
+        worker.queue.push(prompt);
+        worker.queue_depth = 1;
+        self.workers.push(worker);
+        self.changed.push(thread_id.to_string());
+        self.effects.push(Effect::Spawn {
+            thread_id: thread_id.to_string(),
+            root,
+            exec_model,
+        });
+    }
+
+    /// Re-attaches an existing thread the coordinator does not run (its
+    /// persisted root and model), owned by `owner`, with `text` waiting.
+    fn attach(
+        &mut self,
+        owner: &str,
+        thread_id: &str,
+        text: &str,
+        steer_id: Option<u64>,
+    ) -> Result<WorkerSnapshot> {
+        let root = local_root(&crate::core::workers::persisted_root(thread_id)?)?;
+        let model = crate::core::workers::resolve_persisted_model(thread_id);
+        let prompt_id = self.next_id();
+        let prompt = QueuedPrompt {
+            id: prompt_id,
+            text: text.to_string(),
+            requester_thread_id: owner.to_string(),
+            steer_id,
+        };
+        self.add(thread_id, owner, root, prompt, model);
+        let worker = self.worker(thread_id).expect("just added");
+        if let Some(steer_id) = steer_id {
+            worker
+                .steers
+                .push(crate::core::workers::not_managed_receipt(
+                    steer_id, prompt_id,
+                ));
+        }
+        Ok(worker.clone())
+    }
+
+    fn enqueue(&mut self, owner: &str, thread_id: &str, text: &str, steer_id: Option<u64>) -> u64 {
+        let id = self.next_id();
+        let worker = self.worker(thread_id).expect("managed");
+        worker.owner_thread_id = owner.to_string();
+        worker.queue.push(QueuedPrompt {
+            id,
+            text: text.to_string(),
+            requester_thread_id: owner.to_string(),
+            steer_id,
+        });
+        worker.queue_depth = worker.queue.len();
+        if worker.status != WorkerStatus::Running {
+            worker.status = WorkerStatus::Queued;
+        }
+        id
+    }
+}
+
+fn record_receipt(worker: &mut WorkerSnapshot, receipt: SteerReceipt) {
+    if let Some(existing) = worker
+        .steers
+        .iter_mut()
+        .find(|existing| existing.steer_id == receipt.steer_id)
+    {
+        *existing = receipt;
+        return;
+    }
+    worker.steers.push(receipt);
+    while worker.steers.len() > crate::core::workers::MAX_STEER_RECEIPTS {
+        worker.steers.remove(0);
+    }
+}
+
+/// A coordinator runs local workers: the root is a directory here.
+fn local_root(root: &Path) -> Result<PathBuf> {
+    let root = root
+        .canonicalize()
+        .with_context(|| format!("Project root does not exist: {}", root.display()))?;
+    ensure!(
+        root.is_dir(),
+        "Project root is not a directory: {}",
+        root.display()
+    );
+    Ok(root)
+}
+
+fn queued_worker(thread_id: &str, owner: &str, root: PathBuf) -> WorkerSnapshot {
+    WorkerSnapshot {
+        thread_id: thread_id.to_string(),
+        owner_thread_id: owner.to_string(),
+        root,
+        status: WorkerStatus::Queued,
+        queue_depth: 0,
+        queue: Vec::new(),
+        latest_final_text: None,
+        last_error: None,
+        mirror_url: None,
+        mirror: None,
+        current_tool: None,
+        current_tool_input: None,
+        seconds_since_last_activity: None,
+        turn_elapsed_seconds: None,
+        steers: Vec::new(),
+    }
 }
 
 impl PlannedWorkers {
-    fn created(&self) -> Option<CreatedWorker> {
-        self.created
+    fn lock(&self) -> std::sync::MutexGuard<'_, Planned> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    /// A created worker as the coordinator will hold it: queued, its first
-    /// prompt waiting.
-    fn queued(created: &CreatedWorker) -> WorkerSnapshot {
-        WorkerSnapshot {
-            thread_id: created.thread_id.clone(),
-            owner_thread_id: created.owner_thread_id.clone(),
-            root: created.root.clone(),
-            status: WorkerStatus::Queued,
-            queue_depth: 1,
-            queue: vec![QueuedPrompt {
-                id: created.prompt_id,
-                text: created.prompt.clone(),
-                requester_thread_id: created.owner_thread_id.clone(),
-                steer_id: None,
-            }],
-            latest_final_text: None,
-            last_error: None,
-            mirror_url: None,
-            mirror: None,
-            current_tool: None,
-            current_tool_input: None,
-            seconds_since_last_activity: None,
-            turn_elapsed_seconds: None,
-            steers: Vec::new(),
-        }
     }
 }
 
@@ -194,25 +341,7 @@ impl WorkerControl for PlannedWorkers {
         thinking_level: Option<ThinkingLevel>,
     ) -> Result<String> {
         ensure!(!prompt.trim().is_empty(), "Worker prompt cannot be empty");
-        let mut created = self
-            .created
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if created.is_some() {
-            return Err(coded(
-                ErrorCode::Invalid,
-                "one thread control creates one worker",
-            ));
-        }
-        // A coordinator runs local workers: the root is a directory here.
-        let root = root
-            .canonicalize()
-            .with_context(|| format!("Project root does not exist: {}", root.display()))?;
-        ensure!(
-            root.is_dir(),
-            "Project root is not a directory: {}",
-            root.display()
-        );
+        let root = local_root(root)?;
         let thread_id = crate::core::workers::write_worker_thread(
             owner_thread_id,
             &root,
@@ -226,35 +355,170 @@ impl WorkerControl for PlannedWorkers {
                 |level| crate::models::format_model_thinking(&model, level),
             )
         });
-        *created = Some(CreatedWorker {
-            thread_id: thread_id.clone(),
-            owner_thread_id: owner_thread_id.to_string(),
-            root,
-            prompt: prompt.to_string(),
-            prompt_id: self.next_prompt_id,
-            exec_model,
-        });
+        let mut planned = self.lock();
+        let id = planned.next_id();
+        let first = QueuedPrompt {
+            id,
+            text: prompt.to_string(),
+            requester_thread_id: owner_thread_id.to_string(),
+            steer_id: None,
+        };
+        planned.add(&thread_id, owner_thread_id, root, first, exec_model);
         Ok(thread_id)
     }
 
     fn snapshot(&self, worker_thread_id: &str) -> Option<WorkerSnapshot> {
-        if let Some(created) = self.created().filter(|c| c.thread_id == worker_thread_id) {
-            return Some(Self::queued(&created));
-        }
-        self.workers
-            .iter()
-            .find(|worker| worker.thread_id == worker_thread_id)
-            .cloned()
+        self.lock().managed(worker_thread_id).cloned()
     }
 
     fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot> {
-        let mut out: Vec<WorkerSnapshot> = self
+        self.lock()
             .workers
             .iter()
             .filter(|worker| worker.owner_thread_id == owner_thread_id)
             .cloned()
-            .collect();
-        out.extend(self.created().as_ref().map(Self::queued));
-        out
+            .collect()
+    }
+
+    fn send_message(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> Result<WorkerSnapshot> {
+        ensure!(!message.trim().is_empty(), "Worker message cannot be empty");
+        let mut planned = self.lock();
+        if planned.managed(worker_thread_id).is_none() {
+            return planned.attach(owner_thread_id, worker_thread_id, message, None);
+        }
+        planned.enqueue(owner_thread_id, worker_thread_id, message, None);
+        Ok(planned.managed(worker_thread_id).cloned().expect("managed"))
+    }
+
+    fn steer(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> Result<(SteerOutcome, WorkerSnapshot)> {
+        ensure!(!message.trim().is_empty(), "Worker message cannot be empty");
+        let mut planned = self.lock();
+        let steer_id = planned.next_id();
+        let Some(worker) = planned.managed(worker_thread_id) else {
+            let snapshot =
+                planned.attach(owner_thread_id, worker_thread_id, message, Some(steer_id))?;
+            let prompt_id = snapshot.queue.last().map_or(0, |prompt| prompt.id);
+            let reason = SteerQueueReason::NotManaged;
+            return Ok((
+                SteerOutcome::Queued {
+                    steer_id,
+                    prompt_id,
+                    reason,
+                },
+                snapshot,
+            ));
+        };
+        // A coordinator's workers take no steers into a running turn, as an
+        // external worker runner takes none: the message is queued.
+        let reason = if worker.status != WorkerStatus::Running {
+            SteerQueueReason::NotRunning
+        } else if planned.cancelling.iter().any(|id| id == worker_thread_id) {
+            SteerQueueReason::Cancelling
+        } else {
+            SteerQueueReason::UnsupportedRunner
+        };
+        let prompt_id = planned.enqueue(owner_thread_id, worker_thread_id, message, Some(steer_id));
+        let worker = planned.worker(worker_thread_id).expect("managed");
+        record_receipt(
+            worker,
+            SteerReceipt {
+                steer_id,
+                state: SteerState::Queued,
+                prompt_id: Some(prompt_id),
+                reason: Some(reason),
+            },
+        );
+        Ok((
+            SteerOutcome::Queued {
+                steer_id,
+                prompt_id,
+                reason,
+            },
+            worker.clone(),
+        ))
+    }
+
+    fn update_title(&self, thread_id: &str, title: &str) -> Result<Option<String>> {
+        if let Some(worker) = self.lock().managed(thread_id) {
+            ensure!(
+                worker.status != WorkerStatus::Running,
+                "Worker '{thread_id}' is running; retry the title update when it is idle"
+            );
+        }
+        crate::core::thread_persistence::set_thread_title(thread_id, Some(title.to_string()))
+    }
+
+    fn remove_queued_prompt(
+        &self,
+        worker_thread_id: &str,
+        prompt_id: u64,
+    ) -> Result<(QueuedPrompt, WorkerSnapshot)> {
+        let mut planned = self.lock();
+        if planned.managed(worker_thread_id).is_none() {
+            bail!("Worker '{worker_thread_id}' is not managed");
+        }
+        let worker = planned.worker(worker_thread_id).expect("managed");
+        let Some(index) = worker.queue.iter().position(|p| p.id == prompt_id) else {
+            bail!(
+                "Worker '{worker_thread_id}' has no queued prompt {prompt_id}; it may already be running or finished"
+            );
+        };
+        let prompt = worker.queue.remove(index);
+        worker.queue_depth = worker.queue.len();
+        if let Some(steer_id) = prompt.steer_id {
+            record_receipt(
+                worker,
+                SteerReceipt {
+                    steer_id,
+                    state: SteerState::Discarded,
+                    prompt_id: Some(prompt.id),
+                    reason: None,
+                },
+            );
+        }
+        Ok((prompt, worker.clone()))
+    }
+
+    fn cancel(&self, worker_thread_id: &str) -> Result<WorkerSnapshot> {
+        let mut planned = self.lock();
+        if planned.managed(worker_thread_id).is_none() {
+            bail!("Worker '{worker_thread_id}' is not managed");
+        }
+        let worker = planned.worker(worker_thread_id).expect("managed");
+        let cleared: Vec<QueuedPrompt> = std::mem::take(&mut worker.queue);
+        worker.queue_depth = 0;
+        for steer_id in cleared.iter().filter_map(|prompt| prompt.steer_id) {
+            record_receipt(
+                worker,
+                SteerReceipt {
+                    steer_id,
+                    state: SteerState::Discarded,
+                    prompt_id: None,
+                    reason: None,
+                },
+            );
+        }
+        let running = worker.status == WorkerStatus::Running;
+        if !running {
+            worker.status = WorkerStatus::Cancelled;
+        }
+        let snapshot = worker.clone();
+        if running {
+            // Status flips to cancelled when the run returns.
+            planned.effects.push(Effect::Stop {
+                thread_id: worker_thread_id.to_string(),
+            });
+        }
+        Ok(snapshot)
     }
 }

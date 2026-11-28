@@ -209,9 +209,9 @@ struct RunSteer {
 }
 
 /// Receipts kept per worker for status (the newest last).
-const MAX_STEER_RECEIPTS: usize = 20;
+pub const MAX_STEER_RECEIPTS: usize = 20;
 
-fn not_managed_receipt(steer_id: u64, prompt_id: u64) -> SteerReceipt {
+pub fn not_managed_receipt(steer_id: u64, prompt_id: u64) -> SteerReceipt {
     SteerReceipt {
         steer_id,
         state: SteerState::Queued,
@@ -1396,7 +1396,10 @@ pub fn write_worker_thread(
 }
 
 /// An existing thread's persisted project root, for re-attachment.
-fn persisted_root(worker_thread_id: &str) -> Result<PathBuf> {
+///
+/// # Errors
+/// When the thread does not exist or records no root.
+pub fn persisted_root(worker_thread_id: &str) -> Result<PathBuf> {
     ensure!(
         thread_persistence::thread_exists(worker_thread_id),
         "Thread '{worker_thread_id}' not found"
@@ -1411,7 +1414,7 @@ fn persisted_root(worker_thread_id: &str) -> Result<PathBuf> {
 /// cards report instead of falling back to whatever the project root's config
 /// layers resolve to now. `None` means the worker was never pinned to a model
 /// and follows those layers by design.
-fn resolve_persisted_model(worker_thread_id: &str) -> Option<String> {
+pub fn resolve_persisted_model(worker_thread_id: &str) -> Option<String> {
     match thread_persistence::read_thread_model_override(worker_thread_id) {
         Ok(model) => model,
         Err(err) => {

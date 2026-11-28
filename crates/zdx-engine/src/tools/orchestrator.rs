@@ -80,6 +80,45 @@ pub trait WorkerControl: Send + Sync {
     ) -> anyhow::Result<String>;
     fn snapshot(&self, worker_thread_id: &str) -> Option<WorkerSnapshot>;
     fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot>;
+    /// Queues `message` for the worker (re-attaching an unmanaged thread).
+    ///
+    /// # Errors
+    /// As [`WorkerManager::send_message`].
+    fn send_message(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> anyhow::Result<WorkerSnapshot>;
+    /// Adds `message` to the worker's running turn, or queues it.
+    ///
+    /// # Errors
+    /// As [`WorkerManager::steer`].
+    fn steer(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> anyhow::Result<(SteerOutcome, WorkerSnapshot)>;
+    /// Renames a worker thread that is not running a turn.
+    ///
+    /// # Errors
+    /// As [`WorkerManager::update_title`].
+    fn update_title(&self, thread_id: &str, title: &str) -> anyhow::Result<Option<String>>;
+    /// Removes one waiting prompt.
+    ///
+    /// # Errors
+    /// As [`WorkerManager::remove_queued_prompt`].
+    fn remove_queued_prompt(
+        &self,
+        worker_thread_id: &str,
+        prompt_id: u64,
+    ) -> anyhow::Result<(crate::core::workers::QueuedPrompt, WorkerSnapshot)>;
+    /// Stops the running turn and clears the queue.
+    ///
+    /// # Errors
+    /// As [`WorkerManager::cancel`].
+    fn cancel(&self, worker_thread_id: &str) -> anyhow::Result<WorkerSnapshot>;
 }
 
 impl WorkerControl for Arc<WorkerManager> {
@@ -110,6 +149,40 @@ impl WorkerControl for Arc<WorkerManager> {
     fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot> {
         WorkerManager::list_for_owner(self, owner_thread_id)
     }
+
+    fn send_message(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> anyhow::Result<WorkerSnapshot> {
+        WorkerManager::send_message(self, owner_thread_id, worker_thread_id, message)
+    }
+
+    fn steer(
+        &self,
+        owner_thread_id: &str,
+        worker_thread_id: &str,
+        message: &str,
+    ) -> anyhow::Result<(SteerOutcome, WorkerSnapshot)> {
+        WorkerManager::steer(self, owner_thread_id, worker_thread_id, message)
+    }
+
+    fn update_title(&self, thread_id: &str, title: &str) -> anyhow::Result<Option<String>> {
+        WorkerManager::update_title(self, thread_id, title)
+    }
+
+    fn remove_queued_prompt(
+        &self,
+        worker_thread_id: &str,
+        prompt_id: u64,
+    ) -> anyhow::Result<(crate::core::workers::QueuedPrompt, WorkerSnapshot)> {
+        WorkerManager::remove_queued_prompt(self, worker_thread_id, prompt_id)
+    }
+
+    fn cancel(&self, worker_thread_id: &str) -> anyhow::Result<WorkerSnapshot> {
+        WorkerManager::cancel(self, worker_thread_id)
+    }
 }
 
 /// Whether `name` is one of the six thread-control tools.
@@ -120,12 +193,8 @@ pub fn is_thread_control(name: &str) -> bool {
         .any(|op| definition_for(op).name.eq_ignore_ascii_case(name))
 }
 
-/// The thread controls a [`WorkerControl`] other than the engine service's
-/// manager serves.
-pub const CONTROL_SERVED: [&str; 2] = ["Create_Thread", "Get_Thread_Status"];
-
-/// Runs `tool` (one of [`CONTROL_SERVED`]) with `control`, as the thread of
-/// `ctx`; any other tool is refused `not_served`.
+/// Runs thread control `tool` with `control`, as the thread of `ctx`; a
+/// name that is not a thread control is refused `not_served`.
 pub async fn run_with_control(
     control: Arc<dyn WorkerControl>,
     tool: &str,
@@ -141,6 +210,18 @@ pub async fn run_with_control(
     };
     if tool.eq_ignore_ascii_case("Create_Thread") {
         return create_thread(control.as_ref(), &owner, input, ctx);
+    }
+    if tool.eq_ignore_ascii_case("Send_Thread_Message") {
+        return send_thread_message(control.as_ref(), &owner, input);
+    }
+    if tool.eq_ignore_ascii_case("Update_Thread") {
+        return update_thread(control.as_ref(), input);
+    }
+    if tool.eq_ignore_ascii_case("Remove_Thread_Prompt") {
+        return remove_thread_prompt(control.as_ref(), input);
+    }
+    if tool.eq_ignore_ascii_case("Cancel_Thread") {
+        return cancel_thread(control.as_ref(), input);
     }
     if tool.eq_ignore_ascii_case("Get_Thread_Status") {
         let input = input.clone();
@@ -159,9 +240,7 @@ pub async fn run_with_control(
     }
     ToolOutput::failure(
         "not_served",
-        format!(
-            "`{tool}` is not served by this coordinator; it serves Create_Thread and Get_Thread_Status"
-        ),
+        format!("`{tool}` is not a thread control"),
         None,
     )
 }
@@ -658,7 +737,7 @@ fn frame_worker_prompt(owner: &str, prompt: &str) -> String {
     format!("[Sent by the orchestrator in thread {owner}]\n\n{prompt}")
 }
 
-fn send_thread_message(manager: &Arc<WorkerManager>, owner: &str, input: &Value) -> ToolOutput {
+fn send_thread_message(manager: &dyn WorkerControl, owner: &str, input: &Value) -> ToolOutput {
     let thread_id = match required_str(input, "thread_id") {
         Ok(value) => value,
         Err(failure) => return failure,
@@ -834,7 +913,7 @@ fn get_thread_status(
     ToolOutput::success(json!({ "count": workers.len(), "workers": workers }))
 }
 
-fn update_thread(manager: &Arc<WorkerManager>, input: &Value) -> ToolOutput {
+fn update_thread(manager: &dyn WorkerControl, input: &Value) -> ToolOutput {
     let thread_id = match required_str(input, "thread_id") {
         Ok(value) => value,
         Err(failure) => return failure,
@@ -864,7 +943,7 @@ fn prompt_id_value(input: &Value) -> Option<u64> {
     }
 }
 
-fn remove_thread_prompt(manager: &Arc<WorkerManager>, input: &Value) -> ToolOutput {
+fn remove_thread_prompt(manager: &dyn WorkerControl, input: &Value) -> ToolOutput {
     let thread_id = match required_str(input, "thread_id") {
         Ok(value) => value,
         Err(failure) => return failure,
@@ -889,7 +968,7 @@ fn remove_thread_prompt(manager: &Arc<WorkerManager>, input: &Value) -> ToolOutp
     }
 }
 
-fn cancel_thread(manager: &Arc<WorkerManager>, input: &Value) -> ToolOutput {
+fn cancel_thread(manager: &dyn WorkerControl, input: &Value) -> ToolOutput {
     let thread_id = match required_str(input, "thread_id") {
         Ok(value) => value,
         Err(failure) => return failure,
