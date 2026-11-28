@@ -2,6 +2,7 @@ package sandbox
 
 import (
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -20,7 +21,29 @@ const (
 	// served by its Go coordinator (`zdx-go coordinator serve`), which runs
 	// every turn through the zdx of RustBinaryEnv as its pinned runner.
 	CoordinatorEnv = "ZDX_GATEWAY_RUST_COORDINATOR"
+	// OldRunnersEnv is a comma-separated list of absolute real zdx builds
+	// that cannot run the Go coordinator's workers (from before the worker
+	// exec contract), for the coordinator's runner pairing checks.
+	OldRunnersEnv = "ZDX_GATEWAY_RUST_OLD_RUNNERS"
 )
+
+// OldRunners are the builds of OldRunnersEnv; it skips (strict: fails)
+// when none is set.
+func OldRunners(t testing.TB) []string {
+	t.Helper()
+	list := os.Getenv(OldRunnersEnv)
+	if list == "" {
+		RustFeatureMissing(t, OldRunnersEnv+" not set")
+	}
+	var out []string
+	for _, bin := range strings.Split(list, ",") {
+		if bin == "" || bin[0] != '/' {
+			t.Fatalf("%s=%q: want absolute paths", OldRunnersEnv, list)
+		}
+		out = append(out, bin)
+	}
+	return out
+}
 
 // Coordinator is the zdx-go whose coordinator serves the engine socket, or
 // "" for a Rust engine service.

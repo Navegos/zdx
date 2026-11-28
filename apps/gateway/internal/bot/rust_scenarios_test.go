@@ -56,6 +56,10 @@ type realRust struct {
 	// coordinator is the zdx-go whose Go coordinator serves the socket
 	// (sandbox.CoordinatorEnv), running turns through the zdx binary.
 	coordinator string
+	// runner is the zdx the service runs (the coordinator's --runner):
+	// the binary of sandbox.RustBinaryEnv unless a test points it at
+	// another path before a restart.
+	runner string
 
 	mu       sync.Mutex
 	requests []string
@@ -96,6 +100,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	})
 	root := t.TempDir()
 	r := &realRust{t: t, home: home, root: root, logPath: filepath.Join(home, "service.log"), stopBridge: func() {}}
+	r.runner = bin
 	r.chatTurns = sandbox.RustChatTurns(t)
 	r.coordinator = sandbox.Coordinator(t)
 	r.writeHomeConfig("")
@@ -112,9 +117,9 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 
 	r.serve = func() (func(), func()) {
 		logFile, _ := os.OpenFile(r.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		cmd := exec.Command(bin, "--root", root, "engine", "serve")
+		cmd := exec.Command(r.runner, "--root", root, "engine", "serve")
 		if r.coordinator != "" {
-			cmd = exec.Command(r.coordinator, "coordinator", "--root", root, "serve", "--runner", bin)
+			cmd = exec.Command(r.coordinator, "coordinator", "--root", root, "serve", "--runner", r.runner)
 		}
 		cmd.Dir = root
 		cmd.Env = childEnv(os.Environ(), home, "ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL="+provider.URL)
