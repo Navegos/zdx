@@ -141,6 +141,10 @@ struct ChildInput {
     config_root: PathBuf,
     client: OrdinaryClient,
     profile: Option<Vec<WorkerSnapshot>>,
+    /// The thread controls a profile turn may offer its model (a Go
+    /// coordinator serves only some); absent: every one of the profile's.
+    #[serde(default)]
+    thread_controls: Option<Vec<String>>,
 }
 
 /// [`ChildInput`] as the service writes it.
@@ -188,6 +192,7 @@ impl From<LegacyChildInput> for ChildInput {
             config_root: input.config_root,
             client: input.client,
             profile: input.profile,
+            thread_controls: None,
         }
     }
 }
@@ -531,6 +536,7 @@ async fn run_in_child_unix(
         config_root: config_root.clone(),
         client,
         profile: (!ordinary).then_some(worker_snapshots),
+        thread_controls: None,
     };
 
     let mut injected: HashSet<String> = HashSet::new();
@@ -1197,6 +1203,7 @@ async fn run_child(
             cancel,
             registry,
             workers,
+            thread_controls: input.thread_controls,
             steer,
             run_lease: Some(lease),
         })

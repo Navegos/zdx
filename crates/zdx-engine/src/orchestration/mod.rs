@@ -11,6 +11,7 @@ pub(crate) mod bounded;
 pub mod catalog;
 pub mod child_turn;
 pub mod client;
+pub mod coordinator_ops;
 pub mod feedback;
 pub mod helpers;
 pub mod prompt;

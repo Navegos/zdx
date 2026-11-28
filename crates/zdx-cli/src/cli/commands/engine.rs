@@ -138,6 +138,10 @@ pub async fn thread_op(
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
+    if let Some(reply) = zdx_engine::orchestration::coordinator_ops::answer(&line).await {
+        println!("{}", serde_json::to_string(&reply)?);
+        return Ok(());
+    }
     let error = |code: ErrorCode, message: String| Reply::Error {
         message,
         code: Some(code),

@@ -61,6 +61,111 @@ enum Backend {
     Remote(Arc<dyn RemoteThreadControls>),
 }
 
+/// What `Create_Thread` and `Get_Thread_Status` need of a worker manager:
+/// the engine service's [`WorkerManager`], or a Go coordinator's workers
+/// (described to `zdx engine thread-op`).
+pub trait WorkerControl: Send + Sync {
+    /// Creates a worker thread and queues its first prompt; its id.
+    ///
+    /// # Errors
+    /// When the worker cannot be created.
+    fn create_worker(
+        &self,
+        owner_thread_id: &str,
+        root: &Path,
+        prompt: &str,
+        title: Option<&str>,
+        model: Option<String>,
+        thinking_level: Option<crate::config::ThinkingLevel>,
+    ) -> anyhow::Result<String>;
+    fn snapshot(&self, worker_thread_id: &str) -> Option<WorkerSnapshot>;
+    fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot>;
+}
+
+impl WorkerControl for Arc<WorkerManager> {
+    fn create_worker(
+        &self,
+        owner_thread_id: &str,
+        root: &Path,
+        prompt: &str,
+        title: Option<&str>,
+        model: Option<String>,
+        thinking_level: Option<crate::config::ThinkingLevel>,
+    ) -> anyhow::Result<String> {
+        WorkerManager::create_worker(
+            self,
+            owner_thread_id,
+            root,
+            prompt,
+            title,
+            model,
+            thinking_level,
+        )
+    }
+
+    fn snapshot(&self, worker_thread_id: &str) -> Option<WorkerSnapshot> {
+        WorkerManager::snapshot(self, worker_thread_id)
+    }
+
+    fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot> {
+        WorkerManager::list_for_owner(self, owner_thread_id)
+    }
+}
+
+/// Whether `name` is one of the six thread-control tools.
+#[must_use]
+pub fn is_thread_control(name: &str) -> bool {
+    ALL_OPS
+        .into_iter()
+        .any(|op| definition_for(op).name.eq_ignore_ascii_case(name))
+}
+
+/// The thread controls a [`WorkerControl`] other than the engine service's
+/// manager serves.
+pub const CONTROL_SERVED: [&str; 2] = ["Create_Thread", "Get_Thread_Status"];
+
+/// Runs `tool` (one of [`CONTROL_SERVED`]) with `control`, as the thread of
+/// `ctx`; any other tool is refused `not_served`.
+pub async fn run_with_control(
+    control: Arc<dyn WorkerControl>,
+    tool: &str,
+    input: &Value,
+    ctx: &ToolContext,
+) -> ToolOutput {
+    let Some(owner) = ctx.current_thread_id.clone() else {
+        return ToolOutput::failure(
+            "no_thread",
+            "Orchestrator tools require a persisted thread",
+            None,
+        );
+    };
+    if tool.eq_ignore_ascii_case("Create_Thread") {
+        return create_thread(control.as_ref(), &owner, input, ctx);
+    }
+    if tool.eq_ignore_ascii_case("Get_Thread_Status") {
+        let input = input.clone();
+        let config = ctx.config.clone();
+        return tokio::task::spawn_blocking(move || {
+            get_thread_status(control.as_ref(), &owner, &input, config.as_ref())
+        })
+        .await
+        .unwrap_or_else(|err| {
+            ToolOutput::failure(
+                "status_failed",
+                "Failed to read thread status",
+                Some(err.to_string()),
+            )
+        });
+    }
+    ToolOutput::failure(
+        "not_served",
+        format!(
+            "`{tool}` is not served by this coordinator; it serves Create_Thread and Get_Thread_Status"
+        ),
+        None,
+    )
+}
+
 /// One orchestrator thread-control tool, optionally bound to a live manager.
 pub struct OrchestratorTool {
     op: Op,
@@ -485,7 +590,7 @@ fn resolve_worker_root(
 }
 
 fn create_thread(
-    manager: &Arc<WorkerManager>,
+    manager: &dyn WorkerControl,
     owner: &str,
     input: &Value,
     ctx: &ToolContext,
@@ -672,7 +777,7 @@ fn usage_context_json<'a>(
 }
 
 fn get_thread_status(
-    manager: &Arc<WorkerManager>,
+    manager: &dyn WorkerControl,
     owner: &str,
     input: &Value,
     config: Option<&crate::config::Config>,

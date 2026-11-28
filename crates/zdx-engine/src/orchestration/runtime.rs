@@ -1887,7 +1887,16 @@ fn open_ordinary_thread(
 }
 
 /// Opens (or creates) a persistent-profile thread and returns its id.
-fn open_profile_thread(
+/// Opens (or creates) a persistent-profile thread and returns its id: an
+/// existing one must run `profile` (when given) and takes no `model`; a new
+/// one is written with its root, its profile (default `orchestrator`), and
+/// `model`. A Go coordinator opens its profile threads with this
+/// (`zdx engine thread-op`).
+///
+/// # Errors
+/// When the id is invalid, the thread is of another kind, or the profile
+/// cannot run.
+pub fn open_profile_thread(
     thread_id: Option<&str>,
     root: &Path,
     profile: Option<&str>,
@@ -2037,6 +2046,7 @@ async fn run_profile_turn(request: TurnRequest) {
         cancel: request.cancel,
         registry: request.registry,
         workers: request.workers,
+        thread_controls: None,
         steer: SteerSource::Inbox(request.steer),
         run_lease: request.run_lease,
     })
@@ -2058,6 +2068,9 @@ pub struct ProfileTurn {
     pub registry: ToolRegistry,
     /// The thread's workers as the service held them when the turn started.
     pub workers: Vec<WorkerSnapshot>,
+    /// The thread controls the model is offered, when not every one of the
+    /// profile's (a Go coordinator's).
+    pub thread_controls: Option<Vec<String>>,
     pub steer: SteerSource,
     pub run_lease: Option<Arc<ThreadRunLease>>,
 }
@@ -2075,6 +2088,7 @@ pub async fn run_profile(turn: ProfileTurn) {
         cancel,
         registry,
         workers,
+        thread_controls,
         steer,
         run_lease,
     } = turn;
@@ -2099,12 +2113,19 @@ pub async fn run_profile(turn: ProfileTurn) {
         config,
         run_root,
         system_prompt,
-        tools,
+        mut tools,
         allowed_subagents,
         skill_scope,
         thread,
         messages,
     } = prepared;
+    if let Some(served) = &thread_controls {
+        // A thread control the coordinator does not serve is not offered.
+        tools.retain(|tool| {
+            !crate::tools::orchestrator::is_thread_control(tool)
+                || served.iter().any(|name| name.eq_ignore_ascii_case(tool))
+        });
+    }
 
     let options = AgentOptions {
         conversation_id: None,
@@ -2512,14 +2533,18 @@ fn profile_turn_config(
 /// the service's workers: the thread-control tools of its profile, as its
 /// thread, with the turn's config. Everything comes from the service's own
 /// view of the thread, never from the child.
-pub(super) struct ThreadControlScope {
+pub struct ThreadControlScope {
     pub thread_id: String,
     pub allowed: Vec<String>,
     pub ctx: crate::tools::ToolContext,
 }
 
 impl ThreadControlScope {
-    pub(super) fn load(thread_id: &str, config_root: &Path) -> Result<Self> {
+    /// The scope of `thread_id`'s persistent-profile turn.
+    ///
+    /// # Errors
+    /// When the thread's profile or config cannot be loaded.
+    pub fn load(thread_id: &str, config_root: &Path) -> Result<Self> {
         let run_root = thread_persistence::read_thread_root_path(thread_id)?
             .map_or_else(|| config_root.to_path_buf(), PathBuf::from);
         let (config, definition) = profile_turn_config(thread_id, config_root, &run_root)?;
@@ -2531,6 +2556,36 @@ impl ThreadControlScope {
             allowed: definition.tools.unwrap_or_default(),
             ctx,
         })
+    }
+
+    /// Whether the thread's profile has `tool`.
+    #[must_use]
+    pub fn allows(&self, tool: &str) -> bool {
+        self.allowed
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(tool))
+    }
+
+    /// Runs `tool` for this scope's thread with a coordinator's `control`
+    /// (only the tools it serves), or refuses it when it is not a
+    /// thread-control tool of the profile.
+    pub async fn call_control(
+        &self,
+        control: Arc<dyn crate::tools::orchestrator::WorkerControl>,
+        tool: &str,
+        input: &serde_json::Value,
+    ) -> ToolOutput {
+        if !self.allows(tool) || !crate::tools::orchestrator::is_thread_control(tool) {
+            return ToolOutput::failure(
+                "tool_not_allowed",
+                format!(
+                    "`{tool}` is not a thread-control tool of thread '{}'",
+                    self.thread_id
+                ),
+                None,
+            );
+        }
+        crate::tools::orchestrator::run_with_control(control, tool, input, &self.ctx).await
     }
 
     /// Runs `tool` for this scope's thread with `manager`, or refuses it when

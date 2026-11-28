@@ -656,37 +656,13 @@ impl WorkerManager {
     ) -> Result<String> {
         ensure!(!prompt.trim().is_empty(), "Worker prompt cannot be empty");
         let root = self.worker_root(root)?;
-
-        let mut thread = thread_persistence::Thread::new_with_root(&root)
-            .context("Failed to create worker thread")?;
-        // The owning orchestrator is the worker's parent (lineage only: no
-        // `origin_kind`, so the worker stays a visible top-level thread).
-        // Persisted so surfaces can link back to the orchestrator after a
-        // restart, when the manager no longer knows the owner.
-        thread.set_origin(None, Some(owner_thread_id.to_string()), None);
-        // Write the meta line now so the worker thread exists on disk (visible
-        // in listings, re-attachable after restart) before the first turn runs.
-        thread
-            .set_root_path(&root)
-            .context("Failed to persist worker thread root")?;
-        if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
-            thread
-                .set_title(Some(title.to_string()))
-                .context("Failed to set worker thread title")?;
-        }
-        // Record the overrides on the thread too, so surfaces that describe
-        // the worker (status cards, `zdx threads`) report what it really runs
-        // with; the runner still passes them explicitly to the child.
-        if let Some(model_spec) = model.as_deref() {
-            let persisted = thinking_level.map_or_else(
-                || model_spec.to_string(),
-                |level| crate::models::format_model_thinking(model_spec, level),
-            );
-            thread
-                .set_model_override(Some(persisted))
-                .context("Failed to set worker model override")?;
-        }
-        let worker_id = thread.id.clone();
+        let worker_id = write_worker_thread(
+            owner_thread_id,
+            &root,
+            title,
+            model.as_deref(),
+            thinking_level,
+        )?;
 
         // Emit Created before the FIFO task can exist: a fast first prompt
         // could otherwise complete and emit Completed ahead of Created.
@@ -1373,6 +1349,50 @@ impl WorkerManager {
         );
         Ok(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
     }
+}
+
+/// Writes a new worker thread's meta line (so it exists on disk, visible in
+/// listings and re-attachable after a restart, before its first turn runs)
+/// and returns its id: rooted at `root` (a checked worker root), with its
+/// orchestrator as parent, its title, and the model it runs with.
+///
+/// # Errors
+/// When the thread cannot be written.
+pub fn write_worker_thread(
+    owner_thread_id: &str,
+    root: &Path,
+    title: Option<&str>,
+    model: Option<&str>,
+    thinking_level: Option<ThinkingLevel>,
+) -> Result<String> {
+    let mut thread = thread_persistence::Thread::new_with_root(root)
+        .context("Failed to create worker thread")?;
+    // The owning orchestrator is the worker's parent (lineage only: no
+    // `origin_kind`, so the worker stays a visible top-level thread).
+    // Persisted so surfaces can link back to the orchestrator after a
+    // restart, when the manager no longer knows the owner.
+    thread.set_origin(None, Some(owner_thread_id.to_string()), None);
+    thread
+        .set_root_path(root)
+        .context("Failed to persist worker thread root")?;
+    if let Some(title) = title.map(str::trim).filter(|t| !t.is_empty()) {
+        thread
+            .set_title(Some(title.to_string()))
+            .context("Failed to set worker thread title")?;
+    }
+    // Record the overrides on the thread too, so surfaces that describe the
+    // worker (status cards, `zdx threads`) report what it really runs with;
+    // the runner still passes them explicitly to the child.
+    if let Some(model_spec) = model {
+        let persisted = thinking_level.map_or_else(
+            || model_spec.to_string(),
+            |level| crate::models::format_model_thinking(model_spec, level),
+        );
+        thread
+            .set_model_override(Some(persisted))
+            .context("Failed to set worker model override")?;
+    }
+    Ok(thread.id.clone())
 }
 
 /// An existing thread's persisted project root, for re-attachment.
