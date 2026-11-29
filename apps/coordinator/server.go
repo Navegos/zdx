@@ -106,8 +106,8 @@ const requestLimit = 64 << 20
 type Server struct {
 	Home   string
 	Runner string
-	// Root is the views root: thread views are built for it (as `zdx
-	// engine serve --root`). Empty is the ZDX home's parent working
+	// Root is the views root: thread views are built for it (`zdx-go
+	// coordinator --root`). Empty is the ZDX home's parent working
 	// directory at Serve.
 	Root string
 	// Env is the runners' environment; nil is this process's.
@@ -365,9 +365,9 @@ func errorReply(code, format string, args ...any) map[string]any {
 }
 
 // Listen takes the home's engine socket for this server. It refuses when
-// an engine service (Rust or another coordinator) runs on the home, and
-// writes run/engine.pid with this process, so `zdx engine serve` refuses
-// to start while it runs. The returned stop closes the listener and
+// an engine service (another coordinator, or an older build's Rust engine
+// service) runs on the home, and writes run/engine.pid with this process,
+// so such a service refuses to start while it runs. The returned stop closes the listener and
 // removes both files it still owns.
 func (s *Server) Listen() (net.Listener, func(), error) {
 	run := filepath.Join(s.Home, "run")
@@ -498,8 +498,7 @@ func (s *Server) drain() {
 	}
 	s.workers.wg.Wait()
 	s.startup.Wait()
-	// Runners still waiting for background commands stop with the server,
-	// as the Rust service's children stop with it.
+	// Runners still waiting for background commands stop with the server.
 	s.mu.Lock()
 	var waits []chan struct{}
 	for done, stop := range s.draining {
@@ -1085,8 +1084,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		cancelled := turnCtx.Err() != nil
 		cancel()
 		if !sawFinished {
-			// The runner reported no outcome: say how the turn ended, as
-			// the Rust service ends a turn that could not run.
+			// The runner reported no outcome: say how the turn ended.
 			status := map[string]any{"status": "failed", "kind": "internal", "message": outcomeMessage(out)}
 			if out.Result == NotStarted && cancelled {
 				status = map[string]any{"status": "interrupted"}

@@ -36,7 +36,7 @@ func servedControl(tool string) bool {
 // whose prompts run, one at a time, as `zdx --thread <id> exec` of the
 // runner binary, created by an orchestrator thread's Create_Thread. Its
 // results go back to that thread as `[worker update]` input, steered into
-// its running turn or queued (update_delivery). Like the Rust service's WorkerManager, it lives in memory: a
+// its running turn or queued (update_delivery). It lives in memory: a
 // coordinator that stops stops its workers.
 type worker struct {
 	id, owner, root string
@@ -740,8 +740,7 @@ type execResult struct {
 }
 
 // execWorker runs one prompt as `zdx --root ROOT --thread ID exec` of the
-// runner (the Rust service's worker runner: activity kind worker, parent
-// the orchestrator, `--steer-file` when the prompt takes steers), and reads
+// runner (activity kind worker, parent the orchestrator, `--steer-file` when the prompt takes steers), and reads
 // its JSONL stdout as Rust does (run_child_streaming): the turn's answer,
 // the steers it added (user_message_injected), and its closing steer
 // marker.
@@ -959,7 +958,7 @@ func (s *Server) queueWorkerUpdate(w *worker, owner string, completion json.RawM
 	}()
 	if s.ctx.Err() != nil {
 		// A stopping coordinator stops its workers; their results are not
-		// delivered, as a Rust service restart loses them.
+		// delivered.
 		return
 	}
 	s.mu.Lock()

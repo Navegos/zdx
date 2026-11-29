@@ -13,9 +13,9 @@ import (
 const (
 	RustBinaryEnv = "ZDX_GATEWAY_RUST_ZDX"
 	RustStrictEnv = "ZDX_GATEWAY_RUST_STRICT"
-	// CoordinatorEnv names an absolute zdx-go: the engine socket is then
-	// served by its Go coordinator (`zdx-go coordinator serve`), which runs
-	// every turn through the zdx of RustBinaryEnv as its pinned runner.
+	// CoordinatorEnv names an absolute zdx-go: its Go coordinator
+	// (`zdx-go coordinator serve`) serves the engine socket and runs every
+	// turn through the zdx of RustBinaryEnv as its pinned runner.
 	CoordinatorEnv = "ZDX_GATEWAY_RUST_COORDINATOR"
 	// OldRunnersEnv is a comma-separated list of absolute real zdx builds
 	// that cannot run the Go coordinator's workers (from before the worker
@@ -62,12 +62,15 @@ func OldRunners(t testing.TB) []string {
 	return out
 }
 
-// Coordinator is the zdx-go whose coordinator serves the engine socket, or
-// "" for a Rust engine service.
+// Coordinator is the zdx-go whose coordinator serves the engine socket; it
+// skips (strict: fails) when none is set.
 func Coordinator(t testing.TB) string {
 	t.Helper()
 	bin := os.Getenv(CoordinatorEnv)
-	if bin != "" && bin[0] != '/' {
+	if bin == "" {
+		RustFeatureMissing(t, CoordinatorEnv+" not set")
+	}
+	if bin[0] != '/' {
 		t.Fatalf("%s=%q: want an absolute path", CoordinatorEnv, bin)
 	}
 	return bin

@@ -57,13 +57,13 @@ var goLine = []byte("\"go\"\n")
 // STDIN_HELD_LINE): this coordinator keeps the runner's stdin open until
 // the runner exits, so its end, even after the turn is saved, tells the
 // runner the coordinator is gone. The runner then stops waiting for its
-// background commands, as the Rust service's children stop with it. One
+// background commands. One
 // write (below PIPE_BUF, so whole or nothing) leaves no window in which a
 // runner has the go but not the line. A runner that does not know the
 // line skips it.
 var stdinHeldLine = []byte("\"stdin_held\"\n")
 
-// Defaults of the Rust service (child_turn.rs).
+// Defaults of the runner protocol (child_turn.rs).
 const (
 	DefaultHelloTimeout = 30 * time.Second
 	DefaultCancelGrace  = 15 * time.Second
@@ -335,7 +335,7 @@ type childLine struct {
 }
 
 // parseLine reads one stdout line: persisted, a known line, or neither
-// (skipped, as the Rust service skips lines it does not know).
+// (skipped).
 func parseLine(raw []byte) (line childLine, persisted, known bool) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == `"persisted"` {
@@ -611,7 +611,7 @@ relay:
 				switch {
 				case t.ToolCall == nil:
 					// Ordinary turns have no thread controls: refuse the
-					// call as the Rust service refuses one it cannot run.
+					// call.
 					reply(call.ID, refusal("orchestrator_unavailable", "This coordinator runs no thread controls"))
 				case closed:
 					reply(call.ID, refusal("turn_ended", "This turn has ended; its thread controls are closed"))

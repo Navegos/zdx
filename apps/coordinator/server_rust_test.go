@@ -170,13 +170,18 @@ func TestRealServerCancel(t *testing.T) {
 	}
 }
 
-// A Rust engine service on the same home refuses to start while the
-// server runs (the server holds run/engine.pid).
+// A rolled-back build's Rust engine service (RollbackZdxEnv) on the same
+// home refuses to start while the server runs (the server holds
+// run/engine.pid).
 func TestRealServerKeepsRustEngineOff(t *testing.T) {
 	runner := realRunner(t)
+	oldZdx := os.Getenv(RollbackZdxEnv)
+	if oldZdx == "" {
+		missing(t, RollbackZdxEnv+" not set")
+	}
 	h := newRealHome(t, nil)
 	served(t, h.fixture, runner, h.env)
-	cmd := exec.Command(runner, "--root", h.root, "engine", "serve")
+	cmd := exec.Command(oldZdx, "--root", h.root, "engine", "serve")
 	cmd.Env = append(append([]string(nil), h.env...), "ZDX_HOME="+h.home)
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "already running") {

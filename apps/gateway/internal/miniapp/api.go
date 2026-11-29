@@ -24,7 +24,7 @@ import (
 )
 
 // ErrUnavailable is returned (or wrapped) by an [Engine] when the running
-// Rust service does not offer the capability an operation needs. Routes
+// engine service does not offer the capability an operation needs. Routes
 // answer it with 503 and a message that names the missing capability,
 // never with an empty success.
 var ErrUnavailable = errors.New("engine capability unavailable")
@@ -48,7 +48,7 @@ var (
 	ErrOutcomeUnknown = errors.New("engine did not answer; the request may still complete")
 )
 
-// EngineError is a `{"reply":"error"}` answer of the Rust service.
+// EngineError is a `{"reply":"error"}` answer of the engine service.
 type EngineError struct {
 	// Code is the machine code of the Rust reply (the Code constants).
 	// Empty when the service sent none; routes answer 500 for an empty or

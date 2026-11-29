@@ -15,8 +15,7 @@ import (
 )
 
 // ReleaseTimeout bounds a delivery hold: a turn not released this long
-// after it ended frees its thread (an undelivered reply is lost), as in the
-// Rust service (RELEASE_TIMEOUT in crates/zdx-engine/src/orchestration/runtime.rs).
+// after it ended frees its thread (an undelivered reply is lost).
 var ReleaseTimeout = 10 * time.Minute
 
 // holderRef is who delivers a held turn's reply: a subscription (the
@@ -27,8 +26,8 @@ type holderRef struct {
 	replay bool
 }
 
-// hold is a routed thread waiting for the delivery of one turn's reply,
-// the Rust service's Hold: the thread's run lease stays held, the next
+// hold is a routed thread waiting for the delivery of one turn's reply:
+// the thread's run lease stays held, the next
 // queued input waits, and only the holder's token may record the
 // delivery or release the turn.
 type hold struct {

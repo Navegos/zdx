@@ -74,7 +74,8 @@ func find(th data.Thread, kind, id string) *data.Activity {
 // against what the engine sends: a full load, an alias, incremental polls
 // with the cursor, a running tool from a run marker and its completion,
 // and the trajectory view. Then it drives the UI model over the real
-// backend. Opt in with ZDX_MONITOR_TEST_ZDX (a prebuilt binary).
+// backend. Opt in with ZDX_MONITOR_TEST_ZDX and ZDX_MONITOR_TEST_GO (a
+// prebuilt zdx and zdx-go).
 func TestRealServiceTranscript(t *testing.T) {
 	bin := realsvc.Binary(t)
 	home, root := realsvc.Home(t), realsvc.Home(t)

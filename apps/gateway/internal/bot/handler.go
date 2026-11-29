@@ -66,7 +66,7 @@ type Turns interface {
 }
 
 // Handler is the bot's message intake and button handling. Intake runs one
-// message at a time per topic, only up to the submit: the Rust service owns
+// message at a time per topic, only up to the submit: the engine service owns
 // the execution queue, steering and cancellation, so a running turn never
 // blocks the next message of its topic.
 type Handler struct {

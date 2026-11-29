@@ -55,46 +55,26 @@ var realCaps = []string{
 	engine.CapRecordDelivery, engine.CapReplyParts,
 }
 
-// pinnedModel sets the model of a thread the real service creates, so it
-// answers from the mock provider whatever config the machine has. Rust
-// accepts a model only when it creates the thread, so later submits to an
-// existing thread send none.
-type pinnedModel struct{ *engine.Client }
-
-func (p pinnedModel) pin(ctx context.Context, s engine.Submit) engine.Submit {
-	if s.ThreadID != nil && s.Route != nil {
-		route, err := p.Client.ResolveThread(ctx, s.Route.Chat, s.Route.Topic)
-		if err == nil && route.Exists {
-			return s
-		}
-	}
-	m := mockModel
-	s.Model = &m
-	return s
-}
-
-func (p pinnedModel) SubmitOrdinary(ctx context.Context, s engine.Submit) (*engine.Submission, error) {
-	return p.Client.SubmitOrdinary(ctx, p.pin(ctx, s))
-}
-
-func (p pinnedModel) SubmitFollow(ctx context.Context, s engine.Submit) (*engine.Submission, error) {
-	return p.Client.SubmitFollow(ctx, p.pin(ctx, s))
-}
-
 // TestRealRustPlainTextSlice runs one plain-text message through the Go
-// intake, presenter and delivery against a real `zdx engine serve`
-// (temp home, mock Anthropic endpoint, fake Bot API). Every engine call is
+// intake, presenter and delivery against a real engine service (the Go
+// coordinator with a real zdx runner; temp home, mock Anthropic endpoint,
+// fake Bot API). Every engine call is
 // real: resolve_thread, compose_user_text, ordinary submit, the followed
 // turn, reply_parts, record_delivery, release. Telegram is fake, and only
 // plain text is covered (no media, commands, or Mini App).
 func TestRealRustPlainTextSlice(t *testing.T) {
 	bin := sandbox.RustBinary(t)
+	coordinator := sandbox.Coordinator(t)
 	home, err := os.MkdirTemp("", "zr")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(home)
 	root := t.TempDir()
+	// The coordinator takes no model in a submit: the config sets it.
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(fmt.Sprintf("model = %q\n", mockModel)), 0o600); err != nil {
+		t.Fatal(err)
+	}
 
 	var mu sync.Mutex
 	var modelRequests []string
@@ -110,7 +90,7 @@ func TestRealRustPlainTextSlice(t *testing.T) {
 
 	logPath := filepath.Join(home, "service.log")
 	logFile, _ := os.Create(logPath)
-	cmd := exec.Command(bin, "--root", root, "engine", "serve")
+	cmd := exec.Command(coordinator, "coordinator", "--root", root, "serve", "--runner", bin)
 	cmd.Dir = root
 	cmd.Env = childEnv(os.Environ(), home, "ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL="+provider.URL)
 	cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -152,7 +132,7 @@ func TestRealRustPlainTextSlice(t *testing.T) {
 	}
 	h := &Handler{
 		Telegram: client, Engine: eng, Resolver: ServiceResolver{Engine: eng}, Composer: eng,
-		Turns: pinnedModel{eng}, Queues: NewTopicQueues(context.Background()), Presenter: pres, Acks: &SteerAcks{},
+		Turns: eng, Queues: NewTopicQueues(context.Background()), Presenter: pres, Acks: &SteerAcks{},
 		Artifacts: UnavailableArtifacts{}, RootForChat: func(int64) string { return root }, Log: quiet,
 		TurnReady: func(ctx context.Context) error {
 			return eng.RequireAll(ctx, turnCaps...)
@@ -223,9 +203,8 @@ func TestRealRustPlainTextSlice(t *testing.T) {
 }
 
 // waitListening waits until the service at socket answers a status call.
-// The socket file alone is not enough: Rust creates it before the listener
-// accepts, and a connect in between is refused (seen in about 1 of 20
-// starts under parallel load).
+// The socket file alone is not enough: a connect before the listener
+// accepts is refused.
 func waitListening(t *testing.T, socket string, exited <-chan error, log func() string) {
 	t.Helper()
 	c := engine.NewClient(socket)

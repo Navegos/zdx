@@ -1,5 +1,4 @@
-// Package engine is the gateway's side of the Rust engine service
-// protocol: newline-delimited JSON over the Unix socket at
+// Package engine is the gateway's side of the engine service protocol: newline-delimited JSON over the Unix socket at
 // $ZDX_HOME/run/engine.sock. The Rust definitions in
 // crates/zdx-engine/src/orchestration/protocol.rs are the source of truth.
 // The shared module (apps/shared: protocol, socket) holds the transport and

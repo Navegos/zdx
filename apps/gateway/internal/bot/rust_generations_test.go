@@ -150,9 +150,6 @@ func (i *installRoot) count(name string, words ...string) int {
 // nothing reconciled, no model request); the start on A reconciles it
 // (its failure saved once, never run again).
 func TestRealRustCoordinatorKeepsItsRunnerThroughAnUpgradeAndRollback(t *testing.T) {
-	if sandbox.Coordinator(t) == "" {
-		t.Skip("an install root of the Go coordinator's generations")
-	}
 	coordinatorBin := sandbox.Coordinator(t)
 	current := sandbox.RustBinary(t)
 	old := sandbox.OldRunners(t)[0]

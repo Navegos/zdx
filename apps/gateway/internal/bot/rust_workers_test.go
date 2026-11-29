@@ -154,8 +154,7 @@ func (r *realRust) countPrefix(topic int64, prefix string) int {
 	return n
 }
 
-// A real worker, end to end, against the Rust service and the Go
-// coordinator: an orchestrator topic's turn creates a worker through the
+// A real worker, end to end, against the Go coordinator: an orchestrator topic's turn creates a worker through the
 // Create_Thread tool, the worker runs as its own process, and its result
 // comes back as a worker_update turn that the Go renderer bridge delivers to
 // the topic, after the worker's completion notice. Then a legacy mirror
@@ -372,7 +371,7 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 	}
 	// setup, start, review, steer review, prompt, review.
 	r.requireRunner(realThread, 6)
-	if r.coordinator != "" && strings.Count(r.log(), "worker "+worker+" of thread "+realThread+" runs") != 3 {
+	if strings.Count(r.log(), "worker "+worker+" of thread "+realThread+" runs") != 3 {
 		t.Fatalf("the coordinator ran the worker's three prompts:\n%s", r.log())
 	}
 	// The worker events, as the bridge got them: per prompt, the same
@@ -464,8 +463,7 @@ func TestRealRustConcurrentTurnsSeeTheirOwnEnvironment(t *testing.T) {
 var envResult = regexp.MustCompile(`ENV\[(telegram-[^|\]]+)\|([^\]]*)\]`)
 
 // The bot's `⏹ Cancel worker` (cancel_worker, what the mirror topic's
-// button sends), against the Rust service and the Go coordinator: a
-// running worker is stopped, the reply is its snapshot, its cancelled
+// button sends), against the Go coordinator: a running worker is stopped, the reply is its snapshot, its cancelled
 // result gets one notice in its owner's topic before one review answer,
 // and its prompt never answers. Cancelling a thread that is not a managed
 // worker is refused.

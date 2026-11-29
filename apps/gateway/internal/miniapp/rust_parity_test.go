@@ -39,9 +39,9 @@ import (
 )
 
 // The real-route checks are opt-in: they run the prebuilt zdx binary named
-// by sandbox.RustBinaryEnv (never built here) as an isolated `zdx
-// engine serve` on a temp HOME and ZDX_HOME with mock providers, and
-// put the Mini App handler and the real gateway adapter in front of its
+// by sandbox.RustBinaryEnv (never built here) as the runner of an isolated
+// Go coordinator (sandbox.CoordinatorEnv) on a temp HOME and ZDX_HOME with
+// mock providers, and put the Mini App handler and the real gateway adapter in front of its
 // socket. Without a binary, or on one that lacks a capability they need,
 // they skip; with sandbox.RustStrictEnv set they fail instead.
 
@@ -124,9 +124,6 @@ type parity struct {
 	notes    string
 	// report is the service's status at start: its capabilities.
 	report *engine.StatusReport
-	// coordinator: the socket is served by the Go coordinator
-	// (sandbox.CoordinatorEnv) with bin as its runner.
-	coordinator bool
 
 	mu     sync.Mutex
 	models []string // model request bodies, in order
@@ -192,7 +189,7 @@ func startParityWith(t *testing.T, opts parityOptions) *parity {
 	}
 	t.Cleanup(func() { os.RemoveAll(home) })
 	coordinator := sandbox.Coordinator(t)
-	p := &parity{t: t, bin: bin, home: home, root: t.TempDir(), logPath: filepath.Join(home, "service.log"), coordinator: coordinator != ""}
+	p := &parity{t: t, bin: bin, home: home, root: t.TempDir(), logPath: filepath.Join(home, "service.log")}
 
 	// The project root is a small Git repository: one commit, one change,
 	// one untracked file, so the Git views have something to show.
@@ -242,13 +239,9 @@ func startParityWith(t *testing.T, opts parityOptions) *parity {
 	}
 	// The coordinator takes no per-submit model: the home's default is the
 	// mock's.
-	if config := opts.config; config != "" || p.coordinator {
-		if p.coordinator {
-			config = "model = \"" + parityModel + "\"\n" + config
-		}
-		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
-			t.Fatal(err)
-		}
+	config := "model = \"" + parityModel + "\"\n" + opts.config
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(config), 0o600); err != nil {
+		t.Fatal(err)
 	}
 
 	provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -281,10 +274,7 @@ func startParityWith(t *testing.T, opts parityOptions) *parity {
 		t.Fatalf("socket path is %d bytes, over the Unix socket limit: %s", n, engine.SocketPath(home))
 	}
 	logFile, _ := os.Create(p.logPath)
-	cmd := exec.Command(bin, "--root", p.root, "engine", "serve")
-	if p.coordinator {
-		cmd = exec.Command(coordinator, "coordinator", "--root", p.root, "serve", "--runner", bin)
-	}
+	cmd := exec.Command(coordinator, "coordinator", "--root", p.root, "serve", "--runner", bin)
 	cmd.Dir, cmd.Env = p.root, p.env
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
@@ -396,13 +386,9 @@ func (p *parity) log() string {
 func (p *parity) turn(text string) {
 	p.t.Helper()
 	ctx := context.Background()
-	thread, model, topic := parityThread, parityModel, int64(5)
-	submitModel := &model
-	if p.coordinator {
-		submitModel = nil
-	}
+	thread, topic := parityThread, int64(5)
 	sub, err := p.eng.SubmitOrdinary(ctx, engine.Submit{
-		ThreadID: &thread, Root: p.root, Model: submitModel,
+		ThreadID: &thread, Root: p.root,
 		Route: &engine.Route{Chat: -100, Topic: &topic}, Text: text, Delivery: engine.DeliveryQueue,
 	})
 	if err != nil {
@@ -453,15 +439,11 @@ func (p *parity) get(path string) answer {
 	return answer{res.StatusCode, res.Header, body}
 }
 
-// sameAsRust compares, on the coordinator, the view the socket answers
-// with Rust's own view functions on the same home (the `zdx views` CLI):
-// the socket body is the relay's, the reference is Rust's. On the Rust
-// service the socket is the reference already.
+// sameAsRust compares the view the coordinator's socket answers with
+// Rust's own view functions on the same home (the `zdx views` CLI): the
+// socket body is the relay's, the reference is Rust's.
 func (p *parity) sameAsRust(t *testing.T, what, request string) {
 	t.Helper()
-	if !p.coordinator {
-		return
-	}
 	line, err := socket.NewClient(p.sockPath).Call(context.Background(), []byte(request), 0)
 	if err != nil {
 		t.Fatalf("%s: %v", what, err)
@@ -556,10 +538,8 @@ func sha(b []byte) string {
 
 // TestRealRouteParity compares every Mini App read route, served by Go
 // through the real adapter, with the same view read straight from the
-// isolated Rust service (and, for some, from the `zdx views` CLI), on one
-// real thread made by a real turn. Rust's own HTTP server is not part of
-// it: the reference is the view provider server.rs installs in the
-// service, which calls the route handlers.
+// isolated engine service (and, for some, from the `zdx views` CLI), on
+// one real thread made by a real turn.
 func TestRealRouteParity(t *testing.T) {
 	p := startParity(t)
 	thread := parityThread
@@ -752,10 +732,7 @@ func TestRealRouteParity(t *testing.T) {
 		if err := json.Unmarshal(line, &reply); err != nil {
 			t.Fatalf("%s: %v", line, err)
 		}
-		refusal := "invalid request"
-		if p.coordinator {
-			refusal = `does not serve "subscription_quotas"`
-		}
+		refusal := `does not serve "subscription_quotas"`
 		if reply.Kind != protocol.ReplyError || reply.Code != "invalid" || !strings.Contains(reply.Message, refusal) {
 			t.Fatalf("want an invalid-request refusal, got %s", line)
 		}

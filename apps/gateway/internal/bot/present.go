@@ -52,7 +52,7 @@ type cancelEntry struct {
 }
 
 // Cancels maps live Cancel buttons to their turns. Cancelling asks the
-// Rust service to stop the work (the running turn, or the input while it
+// engine service to stop the work (the running turn, or the input while it
 // still waits in the service queue).
 type Cancels struct {
 	mu sync.Mutex
