@@ -275,7 +275,7 @@ async fn handle_connection(engine: Arc<Engine>, stream: UnixStream) -> Result<()
             Err(err) => error_reply(&err),
         },
         Request::Catalog(query) => {
-            let workers = Arc::clone(engine.workers());
+            let workers = engine.workers().list_all();
             match tokio::task::spawn_blocking(move || {
                 super::catalog::catalog(query, Some(&workers))
             })

@@ -146,14 +146,15 @@ pub async fn thread_op(
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
-    // A coordinator's live workers for the thread views, never part of the
-    // engine-service request itself (a coordinator's own requests, such as
-    // a thread control, carry their `workers` as their own field).
+    // A coordinator's live workers for the catalog and the thread views,
+    // never part of the engine-service request itself (a coordinator's own
+    // requests, such as a thread control, carry their `workers` as their own
+    // field).
     let mut live_workers = None;
     if let Ok(mut request) = serde_json::from_str::<serde_json::Value>(&line)
         && matches!(
             request["op"].as_str(),
-            Some("threads_list" | "thread_view" | "thread_workers")
+            Some("catalog" | "threads_list" | "thread_view" | "thread_workers")
         )
         && let Some(workers) = request.as_object_mut().and_then(|r| r.remove("workers"))
     {
@@ -187,7 +188,7 @@ pub async fn thread_op(
         code: Some(code),
     };
     let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(Request::Catalog(query)) => match catalog::catalog(query, None) {
+        Ok(Request::Catalog(query)) => match catalog::catalog(query, live_workers.as_deref()) {
             Ok(body) => Reply::Catalog { body },
             Err(err) => coded_reply(&err),
         },

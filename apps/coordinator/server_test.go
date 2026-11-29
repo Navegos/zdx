@@ -379,7 +379,9 @@ printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
 	if body, _ := reply["body"].(map[string]any); reply["reply"] != "catalog" || body["from"] != "runner" {
 		t.Fatalf("%v", reply)
 	}
-	if f.read("op") != `{"op":"catalog","kind":"picker","root":"/r"}` {
+	// The catalog gets this server's live workers too (none here), keys in
+	// order.
+	if f.read("op") != `{"kind":"picker","op":"catalog","root":"/r","workers":[]}` {
 		t.Fatalf("the runner got %q", f.read("op"))
 	}
 	for _, op := range []string{"threads_list", "thread_view", "thread_trajectory", "thread_workers", "thread_context", "thread_root",

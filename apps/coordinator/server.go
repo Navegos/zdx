@@ -82,11 +82,11 @@ const CanonicalTimeout = 2 * time.Minute
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true, "thread_context": true}
 
-// liveWorkerViews are the thread views built with this server's live
-// workers (their status, queue, error, and the list rollups), passed to the
-// runner with the request, as the engine service builds them from its own
-// worker manager.
-var liveWorkerViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_workers": true}
+// liveWorkerViews are the catalog and the thread views built with this
+// server's live workers (their status, queue, error, the list rollups, an
+// orchestrator's card, and which threads are managed workers), passed to the
+// runner with the request.
+var liveWorkerViews = map[string]bool{"catalog": true, "threads_list": true, "thread_view": true, "thread_workers": true}
 
 // ThreadOpTimeout bounds one runner-answered catalog or update_thread.
 const ThreadOpTimeout = 30 * time.Second
