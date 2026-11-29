@@ -1752,6 +1752,13 @@ async fn run_turn_inner(
                     }
                 };
 
+                let rejected = match &outcome {
+                    Ok(state) | Err((_, _, Some(state))) => state.thinking_replay_rejected,
+                    Err((_, _, None)) => false,
+                };
+                if rejected {
+                    zdx_types::cut_earlier_thinking_replay(&mut messages);
+                }
                 match outcome {
                     Ok(mut state) => {
                         // Commit the attempt: flush any buffered usage that
@@ -2469,6 +2476,9 @@ struct StreamState {
     /// `UsageUpdate` events so a trajectory can tell a changed prompt prefix
     /// from other cache losses. `None` in unit tests.
     prefix_key: Option<String>,
+    /// The provider rejected the earlier turns' thinking this request sent
+    /// back and sent it again without it (`StreamEvent::ThinkingReplayRejected`).
+    thinking_replay_rejected: bool,
     /// Explicit prompt-cache TTL this attempt's request asked for
     /// (`RunTurnSetup::cache_ttl_secs`), attached to emitted `UsageUpdate`s.
     cache_ttl_secs: Option<u64>,
@@ -2548,6 +2558,7 @@ impl StreamState {
             first_token_at: None,
             output_loop: None,
             prefix_key: None,
+            thinking_replay_rejected: false,
             cache_ttl_secs: None,
             input_transformations: None,
         }
@@ -3040,6 +3051,10 @@ fn handle_stream_event(
                 tb.signature_provider = Some(provider);
                 tb.signature_origin = origin;
             }
+        }
+        StreamEvent::ThinkingReplayRejected => {
+            state.thinking_replay_rejected = true;
+            sender.send(AgentEvent::ThinkingReplayCutoff);
         }
         StreamEvent::ContentBlockCompleted { index, signature } => {
             let reasoning_event = build_reasoning_completion(&mut state.turn, index);

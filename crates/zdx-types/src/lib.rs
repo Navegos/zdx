@@ -19,7 +19,8 @@ pub use events::{
 pub use messages::{
     ChatContentBlock, ChatMessage, ContentBlockType, IdOrigin, MessageContent, ReasoningBlock,
     ReasoningReplay, ReplayToken, STEER_PHASE, SignatureProvider, current_turn_start,
-    estimated_input_tokens, strip_voice_transcript, wrap_voice_transcript,
+    cut_earlier_thinking_replay, estimated_input_tokens, strip_voice_transcript,
+    wrap_voice_transcript,
 };
 pub use providers::{
     InputTransformations, ProviderError, ProviderErrorKind, ProviderResult, ProviderStream,

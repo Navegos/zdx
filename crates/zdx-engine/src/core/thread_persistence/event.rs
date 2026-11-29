@@ -294,6 +294,12 @@ pub enum ThreadEvent {
         ts: String,
     },
 
+    /// The provider rejected the earlier turns' thinking a request sent back
+    /// (`AgentEvent::ThinkingReplayCutoff`). On replay, signed thinking before
+    /// the turn this event belongs to is not sent back again
+    /// (`zdx_types::cut_earlier_thinking_replay`). Holds no reasoning content.
+    ThinkingReplayCutoff { ts: String },
+
     /// A message another run posted into this chat conversation (see
     /// `crate::core::posted`). Never a conversation turn: replay projects it
     /// into the next user message as a note.
@@ -612,6 +618,9 @@ impl ThreadEvent {
             // exceeded) as a non-replayable thread event so they survive
             // reload but are NEVER re-sent to the provider as part of
             // the conversation history.
+            AgentEvent::ThinkingReplayCutoff => Some(Self::ThinkingReplayCutoff {
+                ts: chrono_timestamp(),
+            }),
             AgentEvent::Notice { kind, message, .. } => Some(Self::Notice {
                 kind: kind.clone(),
                 message: message.clone(),

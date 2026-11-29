@@ -3878,3 +3878,81 @@ fn reasoning_saved_without_an_origin_is_not_replayed_on_later_turns() {
     .unwrap();
     assert!(unstamped.get("origin").is_none());
 }
+
+fn anthropic_thinking(signature: &str, origin: &str) -> ThreadEvent {
+    ThreadEvent::reasoning(
+        Some("synthetic".to_string()),
+        Some(crate::providers::ReplayToken::Anthropic {
+            signature: signature.to_string(),
+            origin: origin.to_string(),
+        }),
+    )
+}
+
+/// `(signature, origin)` of every Anthropic thinking block a replay holds.
+fn thinking_origins(replay: &ThreadReplay) -> Vec<(String, String)> {
+    replay
+        .messages
+        .iter()
+        .filter_map(|m| match &m.content {
+            crate::providers::MessageContent::Blocks(blocks) => Some(blocks),
+            crate::providers::MessageContent::Text(_) => None,
+        })
+        .flatten()
+        .filter_map(|b| match b {
+            crate::providers::ChatContentBlock::Reasoning(crate::providers::ReasoningBlock {
+                replay: Some(crate::providers::ReplayToken::Anthropic { signature, origin }),
+                ..
+            }) => Some((signature.clone(), origin.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_thinking_replay_cutoff_clears_earlier_origins_on_reload() {
+    let pair = |sig: &str, origin: &str| (sig.to_string(), origin.to_string());
+    let events = vec![
+        ThreadEvent::user_message("one"),
+        anthropic_thinking("s1", "o"),
+        ThreadEvent::assistant_message("a1"),
+        ThreadEvent::user_message("two"),
+        ThreadEvent::ThinkingReplayCutoff {
+            ts: "2026-01-01T00:00:00Z".to_string(),
+        },
+        ThreadEvent::assistant_message("a2"),
+        ThreadEvent::user_message("three"),
+        anthropic_thinking("s3", "o"),
+        ThreadEvent::assistant_message("a3"),
+    ];
+    let replay = thread_events_to_replay(events.clone());
+    assert_eq!(
+        thinking_origins(&replay),
+        vec![pair("s1", ""), pair("s3", "o")]
+    );
+
+    // A thread without a cutoff loads as before.
+    let without: Vec<ThreadEvent> = events
+        .into_iter()
+        .filter(|e| !matches!(e, ThreadEvent::ThinkingReplayCutoff { .. }))
+        .collect();
+    let replay = thread_events_to_replay(without);
+    assert_eq!(
+        thinking_origins(&replay),
+        vec![pair("s1", "o"), pair("s3", "o")]
+    );
+}
+
+#[test]
+fn a_thinking_replay_cutoff_line_round_trips_without_content() {
+    let line = serde_json::to_value(ThreadEvent::ThinkingReplayCutoff {
+        ts: "2026-01-01T00:00:00Z".to_string(),
+    })
+    .unwrap();
+    assert_eq!(
+        line,
+        serde_json::json!({"type": "thinking_replay_cutoff", "ts": "2026-01-01T00:00:00Z"})
+    );
+    let parsed: ThreadEvent = serde_json::from_value(line).unwrap();
+    assert!(matches!(parsed, ThreadEvent::ThinkingReplayCutoff { .. }));
+}

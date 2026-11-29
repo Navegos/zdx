@@ -251,7 +251,7 @@ fn render_event(event: &ThreadEvent) -> Option<Block> {
             )
             .expect("write");
         }
-        ThreadEvent::Usage { .. } => return None,
+        ThreadEvent::Usage { .. } | ThreadEvent::ThinkingReplayCutoff { .. } => return None,
     }
     Some(Block {
         text,

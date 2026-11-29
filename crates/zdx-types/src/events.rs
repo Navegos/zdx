@@ -15,6 +15,11 @@ pub enum AgentEvent {
     /// Turn has started processing.
     TurnStarted,
 
+    /// The provider rejected the earlier turns' thinking a request sent
+    /// back. Thinking before the current turn is not sent back again (see
+    /// `cut_earlier_thinking_replay`); persisted as a thread cutoff.
+    ThinkingReplayCutoff,
+
     /// Incremental reasoning chunk from the assistant (extended thinking).
     ReasoningDelta { text: String },
 

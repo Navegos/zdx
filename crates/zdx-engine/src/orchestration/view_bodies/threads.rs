@@ -983,7 +983,7 @@ fn project_thread(
                     text,
                 });
             }
-            ThreadEvent::Meta { .. } => {}
+            ThreadEvent::Meta { .. } | ThreadEvent::ThinkingReplayCutoff { .. } => {}
         }
     }
 

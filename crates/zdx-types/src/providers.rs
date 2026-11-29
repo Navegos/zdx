@@ -430,6 +430,11 @@ pub enum StreamEvent {
         /// the id on the wire — see `IdOrigin` docs.
         id_origin: Option<IdOrigin>,
     },
+    /// The provider rejected the earlier turns' thinking a request sent back
+    /// and the request was sent again without it (Anthropic first-party
+    /// routes). First event of the retried stream. The caller stops sending
+    /// those blocks back (`cut_earlier_thinking_replay`).
+    ThinkingReplayRejected,
     /// Text delta within a content block
     TextDelta { index: usize, text: String },
     /// Partial JSON delta for tool input

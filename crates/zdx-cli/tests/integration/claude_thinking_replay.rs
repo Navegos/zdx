@@ -1,7 +1,8 @@
 //! Claude thinking replay: on Anthropic's first-party routes a later turn
 //! sends earlier turns' signed thinking back, stamped with the request's
 //! origin; `claude_thinking_replay = false` turns it off; a 400 that rejects
-//! the replayed thinking is sent once more without it.
+//! the replayed thinking is sent once more without it, and the rejected
+//! blocks are cut for good (`thinking_replay_cutoff`).
 
 use std::fmt::Write as _;
 use std::fs;
@@ -13,7 +14,7 @@ use tempfile::TempDir;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
-use crate::fixtures::sse_response;
+use crate::fixtures::{sse_response, text_sse, tool_use_sse};
 
 const SUBSCRIPTION_MODEL: &str = "claude-cli:claude-sonnet-5@high";
 const API_KEY_MODEL: &str = "anthropic:claude-sonnet-5@high";
@@ -257,19 +258,88 @@ async fn test_replay_off_sends_only_the_current_turn() {
     );
 }
 
+/// A mock that rejects any request sending `sig-1` back, the way the API
+/// rejects a stale block; `retry_thinks` decides whether the answer to the
+/// retried request carries thinking.
+fn rejecting_sig_1(retry_thinks: bool) -> impl Fn(&Value, usize) -> ResponseTemplate {
+    let rejection = json!({"type": "error", "error": {"type": "invalid_request_error",
+        "message": "messages.1.content.0: thinking block is bound to a different conversation"}});
+    move |body, nth| {
+        if earlier_signatures(body).iter().any(|s| s == "sig-1") {
+            ResponseTemplate::new(400).set_body_json(rejection.clone())
+        } else if nth == 3 && !retry_thinks {
+            sse_response(&text_sse("done"))
+        } else {
+            answer(nth)
+        }
+    }
+}
+
+/// Cutoff events in a thread file, as raw JSON objects.
+fn cutoffs(home: &Path, thread: &str) -> Vec<Value> {
+    fs::read_to_string(home.join("threads").join(format!("{thread}.jsonl")))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|e| e["type"] == "thinking_replay_cutoff")
+        .collect()
+}
+
+/// The rejected blocks stay cut after a text-only retry and a reload: the
+/// next turn neither sends them nor gets rejected again, and thinking
+/// produced after the cutoff is sent back as usual. Other threads keep
+/// replaying.
 #[tokio::test]
-async fn test_a_rejected_replay_is_sent_once_more_without_earlier_thinking() {
+async fn test_a_rejection_cuts_the_rejected_thinking_for_good() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
     }
-    let rejection = json!({"type": "error", "error": {"type": "invalid_request_error",
-        "message": "messages.1.content.0: thinking block is bound to a different conversation"}});
+    let h = harness("", rejecting_sig_1(false)).await;
+    for prompt in ["one", "two", "three", "four"] {
+        h.turn("ordinary-thread", SUBSCRIPTION_MODEL, prompt)
+            .success();
+    }
+
+    let requests = h.requests();
+    let sent: Vec<Vec<String>> = requests.iter().map(earlier_signatures).collect();
+    assert_eq!(
+        sent,
+        vec![
+            vec![],
+            vec!["sig-1".to_string()],
+            vec![],
+            vec![],
+            vec!["sig-4".to_string()],
+        ],
+        "one rejection and one retry; each later turn is a new process that reloads the thread"
+    );
+    let cuts = cutoffs(h.home.path(), "ordinary-thread");
+    assert_eq!(cuts.len(), 1);
+    let keys: Vec<&String> = cuts[0].as_object().unwrap().keys().collect();
+    assert_eq!(keys, ["ts", "type"], "no signature or reasoning content");
+
+    h.turn("other-thread", SUBSCRIPTION_MODEL, "one").success();
+    h.turn("other-thread", SUBSCRIPTION_MODEL, "two").success();
+    let requests = h.requests();
+    assert_eq!(earlier_signatures(&requests[6]), vec!["sig-6"]);
+    assert!(cutoffs(h.home.path(), "other-thread").is_empty());
+}
+
+/// The cut applies inside the turn too: after a retry that calls a tool, the
+/// turn's next request does not send the rejected block again.
+#[tokio::test]
+async fn test_the_turn_after_a_rejection_does_not_resend_the_rejected_thinking() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let reject = rejecting_sig_1(true);
     let h = harness("", move |body, nth| {
-        if nth == 2 && !earlier_signatures(body).is_empty() {
-            ResponseTemplate::new(400).set_body_json(rejection.clone())
+        if nth == 3 {
+            sse_response(&tool_use_sse("toolu_1", "bash", r#"{"command":"echo ok"}"#))
         } else {
-            answer(nth)
+            reject(body, nth)
         }
     })
     .await;
@@ -277,22 +347,41 @@ async fn test_a_rejected_replay_is_sent_once_more_without_earlier_thinking() {
         .success();
     h.turn("ordinary-thread", SUBSCRIPTION_MODEL, "two")
         .success();
-    h.turn("ordinary-thread", SUBSCRIPTION_MODEL, "three")
-        .success();
-
-    let requests = h.requests();
-    assert_eq!(requests.len(), 4, "one retry, never more");
-    assert_eq!(earlier_signatures(&requests[1]), vec!["sig-1"]);
-    assert!(
-        earlier_signatures(&requests[2]).is_empty(),
-        "the retry drops it"
+    let sent: Vec<Vec<String>> = h.requests().iter().map(earlier_signatures).collect();
+    assert_eq!(
+        sent,
+        vec![vec![], vec!["sig-1".to_string()], vec![], vec![]],
+        "the tool round's request is not rejected again"
     );
-    // The retried answer is stamped with no origin, so the rejected block is
-    // not sent again on the next turn either.
-    assert!(earlier_signatures(&requests[3]).is_empty());
+    assert_eq!(cutoffs(h.home.path(), "ordinary-thread").len(), 1);
+}
+
+/// Thinking in the answer to the retried request is sent back on the next
+/// turn; the rejected block is not.
+#[tokio::test]
+async fn test_thinking_after_a_rejection_is_sent_back() {
+    if !can_bind_localhost() {
+        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+        return;
+    }
+    let h = harness("", rejecting_sig_1(true)).await;
+    for prompt in ["one", "two", "three"] {
+        h.turn("ordinary-thread", SUBSCRIPTION_MODEL, prompt)
+            .success();
+    }
+    let sent: Vec<Vec<String>> = h.requests().iter().map(earlier_signatures).collect();
+    assert_eq!(
+        sent,
+        vec![
+            vec![],
+            vec!["sig-1".to_string()],
+            vec![],
+            vec!["sig-3".to_string()],
+        ]
+    );
     let origins = persisted_origins(h.home.path(), "ordinary-thread");
     assert_eq!(origins.len(), 3);
-    assert!(!origins[0].is_empty() && origins[1].is_empty() && !origins[2].is_empty());
+    assert!(origins.iter().all(|o| !o.is_empty() && *o == origins[0]));
 }
 
 #[tokio::test]
@@ -316,4 +405,5 @@ async fn test_other_failures_are_not_retried() {
     h.turn("ordinary-thread", SUBSCRIPTION_MODEL, "two")
         .failure();
     assert_eq!(h.requests().len(), 2);
+    assert!(cutoffs(h.home.path(), "ordinary-thread").is_empty());
 }

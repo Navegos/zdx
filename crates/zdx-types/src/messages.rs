@@ -441,6 +441,30 @@ pub fn current_turn_start(messages: &[ChatMessage]) -> usize {
         .map_or(0, |index| index + 1)
 }
 
+/// Stops earlier turns' Anthropic thinking in `messages` from being sent back
+/// again, after the provider rejected it: clears the replay origin of every
+/// signed block before the current turn, so those blocks only ever go back
+/// for their own turn and end any later run of replayed thinking. Blocks of
+/// the current turn and every later block keep their origin. Signatures,
+/// redacted blocks, and other providers' tokens are unchanged.
+pub fn cut_earlier_thinking_replay(messages: &mut [ChatMessage]) {
+    let turn_start = current_turn_start(messages);
+    for message in &mut messages[..turn_start] {
+        let MessageContent::Blocks(blocks) = &mut message.content else {
+            continue;
+        };
+        for block in blocks {
+            if let ChatContentBlock::Reasoning(ReasoningBlock {
+                replay: Some(ReplayToken::Anthropic { origin, .. }),
+                ..
+            }) = block
+            {
+                origin.clear();
+            }
+        }
+    }
+}
+
 /// Which messages' reasoning a request may replay.
 ///
 /// By default only the in-flight turn's reasoning goes back on the wire. Every
@@ -571,6 +595,47 @@ pub fn strip_voice_transcript(text: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cut_earlier_thinking_replay_clears_only_earlier_anthropic_origins() {
+        let thinking = |replay: ReplayToken| {
+            ChatMessage::assistant_blocks(vec![ChatContentBlock::Reasoning(ReasoningBlock {
+                text: None,
+                replay: Some(replay),
+            })])
+        };
+        let anthropic = |sig: &str| ReplayToken::Anthropic {
+            signature: sig.to_string(),
+            origin: "o".to_string(),
+        };
+        let mut messages = vec![
+            ChatMessage::user("one"),
+            thinking(anthropic("s1")),
+            thinking(ReplayToken::AnthropicRedacted {
+                data: "blob".to_string(),
+            }),
+            ChatMessage::user("two"),
+            thinking(anthropic("s2")),
+        ];
+        let before = messages.clone();
+        cut_earlier_thinking_replay(&mut messages);
+        let token = |m: &ChatMessage| match &m.content {
+            MessageContent::Blocks(blocks) => match &blocks[0] {
+                ChatContentBlock::Reasoning(r) => r.replay.clone(),
+                _ => None,
+            },
+            MessageContent::Text(_) => None,
+        };
+        assert_eq!(
+            token(&messages[1]),
+            Some(ReplayToken::Anthropic {
+                signature: "s1".to_string(),
+                origin: String::new(),
+            })
+        );
+        assert_eq!(token(&messages[2]), token(&before[2]));
+        assert_eq!(token(&messages[4]), token(&before[4]));
+    }
 
     #[test]
     fn a_steer_does_not_start_a_turn() {

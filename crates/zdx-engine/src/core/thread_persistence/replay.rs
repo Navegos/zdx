@@ -299,6 +299,11 @@ impl MessageReplay {
             }
             // Posts by other runs are not turns of this conversation either.
             ThreadEvent::Posted { post, ts } => self.pending_posts.push((ts, post)),
+            // Written after the user message of the turn it belongs to, so
+            // the messages so far are the ones its request sent.
+            ThreadEvent::ThinkingReplayCutoff { .. } => {
+                zdx_types::cut_earlier_thinking_replay(&mut self.messages);
+            }
             ThreadEvent::Message {
                 role,
                 text,

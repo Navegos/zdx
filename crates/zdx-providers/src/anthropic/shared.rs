@@ -258,9 +258,9 @@ pub(crate) async fn send_streaming_request(
 /// unstamped or unsigned block (other routes, replay off, older threads), a
 /// redacted block (always sent, origin unknown), or another provider's.
 ///
-/// A block of the in-flight turn counts too: after a rejected replay the
-/// retried response is stamped with no origin ([`is_thinking_rejection`]), so
-/// the rejected blocks are not sent again by the turn's later requests.
+/// After a rejected replay ([`is_thinking_rejection`]) the caller clears the
+/// origin of the rejected blocks (`zdx_types::cut_earlier_thinking_replay`),
+/// so they end the run and newer blocks stay eligible.
 pub(crate) fn replay_start(messages: &[ChatMessage], origin: &str) -> Option<usize> {
     let turn_start = zdx_types::current_turn_start(messages);
     let from = messages
@@ -293,6 +293,15 @@ fn holds_thinking(
         crate::shared::ChatContentBlock::Reasoning(reasoning) => matches(reasoning.replay.as_ref()),
         _ => false,
     })
+}
+
+/// The stream of a request sent again without earlier turns' thinking after
+/// [`is_thinking_rejection`], led by `StreamEvent::ThinkingReplayRejected`.
+pub(crate) fn after_thinking_rejection(stream: ProviderStream) -> ProviderStream {
+    use futures_util::StreamExt;
+    futures_util::stream::once(async { Ok(crate::shared::StreamEvent::ThinkingReplayRejected) })
+        .chain(stream)
+        .boxed()
 }
 
 /// Whether `err` is the API rejecting thinking blocks sent back (HTTP 400

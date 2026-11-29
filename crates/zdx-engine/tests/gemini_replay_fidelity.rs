@@ -114,6 +114,7 @@ fn apply_stream_event(turn: &mut AssistantTurnBuilder, event: StreamEvent) {
         | StreamEvent::MessageDelta { .. }
         | StreamEvent::MessageCompleted
         | StreamEvent::Ping
+        | StreamEvent::ThinkingReplayRejected
         | StreamEvent::Ignored { .. }
         | StreamEvent::ReasoningCompleted { .. }
         | StreamEvent::InputTransformations(_)

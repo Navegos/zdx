@@ -382,6 +382,7 @@ pub fn spawn_exec_renderer_task_with_filter(
 fn event_type_name(event: &AgentEvent) -> &'static str {
     match event {
         AgentEvent::TurnStarted => "turn_started",
+        AgentEvent::ThinkingReplayCutoff => "thinking_replay_cutoff",
         AgentEvent::ReasoningCompleted { .. } => "reasoning_completed",
         AgentEvent::AssistantCompleted { .. } => "assistant_completed",
         AgentEvent::ToolRequested { .. } => "tool_requested",

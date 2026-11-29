@@ -438,7 +438,8 @@ pub(crate) fn latest_event_timestamp(events: &[ThreadEvent]) -> Option<DateTime<
                 | ThreadEvent::Usage { ts, .. }
                 | ThreadEvent::Notice { ts, .. }
                 | ThreadEvent::Delivery { ts, .. }
-                | ThreadEvent::Posted { ts, .. } => ts,
+                | ThreadEvent::Posted { ts, .. }
+                | ThreadEvent::ThinkingReplayCutoff { ts } => ts,
             };
             DateTime::parse_from_rfc3339(ts)
                 .ok()

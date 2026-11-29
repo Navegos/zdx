@@ -4,9 +4,9 @@ use anyhow::{Context, Result};
 use zdx_types::ToolDefinition;
 
 use super::shared::{
-    build_api_messages_with_cache_control, build_beta_header, build_system_blocks,
-    build_thinking_and_output_config, build_tool_defs, is_thinking_rejection, replay_start,
-    send_streaming_request, should_enable_interleaved_thinking_beta,
+    after_thinking_rejection, build_api_messages_with_cache_control, build_beta_header,
+    build_system_blocks, build_thinking_and_output_config, build_tool_defs, is_thinking_rejection,
+    replay_start, send_streaming_request, should_enable_interleaved_thinking_beta,
 };
 use super::types::{EffortLevel, StreamingMessagesRequest};
 use crate::cache::PromptCacheTtl;
@@ -159,7 +159,10 @@ impl ClaudeCliClient {
                     "Earlier turns' thinking rejected; sending again without it"
                 );
                 let request = self.build_streaming_request(messages, tools, system, None)?;
-                self.send(&request, &creds.access, None).await
+                let stream = self
+                    .send(&request, &creds.access, origin.as_deref())
+                    .await?;
+                Ok(after_thinking_rejection(stream))
             }
             result => result,
         }
