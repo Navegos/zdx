@@ -338,7 +338,7 @@ func TestServerReportsATurnThatDidNotStart(t *testing.T) {
 }
 
 // The server refuses to start on a home with an engine service, takes
-// run/engine.pid while it runs (so `zdx engine serve` refuses), and a
+// run/engine.pid while it runs (so an older build's engine refuses), and a
 // second server on the same home is refused.
 func TestServerDoesNotShareAHome(t *testing.T) {
 	f := newFixture(t)

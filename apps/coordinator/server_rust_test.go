@@ -185,7 +185,7 @@ func TestRealServerKeepsRustEngineOff(t *testing.T) {
 	cmd.Env = append(append([]string(nil), h.env...), "ZDX_HOME="+h.home)
 	out, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(out), "already running") {
-		t.Fatalf("zdx engine serve: %v %s", err, out)
+		t.Fatalf("the older zdx engine serve: %v %s", err, out)
 	}
 }
 

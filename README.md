@@ -31,8 +31,9 @@ The released Linux binary needs glibc 2.35 or newer and OpenSSL 3 (`libssl3`).
 The chat TUI, the Telegram bot, and the monitor live in one Go binary, `zdx-go` (`apps/`); `zdx` starts them. Build it with Go and `bun` installed (`bun` builds the Mini App it embeds). Chat turns run in the engine service, so start that first:
 
 ```bash
-just go-install                     # builds ~/.local/bin/zdx-go
-zdx service start engine      # or: zdx engine serve
+just install go-install             # builds ~/.local/bin/zdx and zdx-go
+just generation-install             # stages that pair as the engine's generation
+zdx service install engine          # starts the engine service (the Go coordinator)
 zdx                                 # chat in the current directory
 ```
 

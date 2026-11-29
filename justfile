@@ -41,9 +41,10 @@ git *ARGS: go-build-dev
 bot *ARGS: go-build
     ZDX_GO="{{go_bin}}" cargo run -p zdx -- bot {{ARGS}}
 
-# Run the engine service (orchestrator topics in the bot need it)
-engine:
-    cargo run -p zdx -- engine serve
+# Run the engine service from this checkout: the Go coordinator with this checkout's zdx as its runner (orchestrator topics in the bot need it)
+engine: go-build-dev
+    cargo build -p zdx --bin zdx
+    "{{go_bin}}" coordinator serve --runner "{{justfile_directory()}}/target/debug/zdx"
 
 # Run jobs commands from this checkout (`zdx jobs` execs zdx-go jobs; pass extra args: just jobs list)
 jobs *ARGS: go-build-dev
