@@ -231,7 +231,7 @@ async fn thread_input(op: CoordinatorOp) -> Result<Value> {
                 .canonicalize()
                 .with_context(|| format!("project root does not exist: {}", root.display()))?;
             let id = tokio::task::spawn_blocking(move || {
-                super::runtime::open_ordinary_thread(Some(&thread_id), &root, Some(&model))
+                super::turns::open_ordinary_thread(Some(&thread_id), &root, Some(&model))
             })
             .await
             .context("open the thread")??;
@@ -290,7 +290,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
                 .canonicalize()
                 .with_context(|| format!("project root does not exist: {}", root.display()))?;
             let id = tokio::task::spawn_blocking(move || {
-                super::runtime::open_profile_thread(
+                super::turns::open_profile_thread(
                     Some(&thread_id),
                     &root,
                     profile.as_deref(),
@@ -315,7 +315,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             mirrors,
             next_prompt_id,
         } => {
-            let scope = super::runtime::ThreadControlScope::load(&owner_thread_id, &config_root)?;
+            let scope = super::turns::ThreadControlScope::load(&owner_thread_id, &config_root)?;
             let planned = Arc::new(PlannedWorkers {
                 state: Mutex::new(Planned {
                     workers,

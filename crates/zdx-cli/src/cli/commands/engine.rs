@@ -278,10 +278,10 @@ pub async fn thread_op(
             Reply::ReplyParts(zdx_engine::core::chat_turn::reply_parts(&final_text))
         }
         Ok(Request::PrepareImage { path }) => {
-            zdx_engine::orchestration::server::prepare_image_reply(path).await
+            zdx_engine::orchestration::media::prepare_image_reply(path).await
         }
         Ok(Request::PreparePhoto { path }) => {
-            zdx_engine::orchestration::server::prepare_photo_reply(path).await
+            zdx_engine::orchestration::media::prepare_photo_reply(path).await
         }
         Ok(Request::TranscribeAudio {
             path,
@@ -289,7 +289,7 @@ pub async fn thread_op(
             mime_type,
             root,
         }) => {
-            zdx_engine::orchestration::server::transcribe_audio_reply(
+            zdx_engine::orchestration::media::transcribe_audio_reply(
                 &path,
                 &file_name,
                 mime_type.as_deref(),

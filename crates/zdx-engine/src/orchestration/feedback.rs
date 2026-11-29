@@ -206,8 +206,7 @@ async fn compose_turn(saved: &SavedFeedback, root: &Path) -> (String, Vec<InputI
             || "voice-note.webm".to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        match super::server::transcribe_audio(&audio.path, &file_name, Some(&audio.mime), root)
-            .await
+        match super::media::transcribe_audio(&audio.path, &file_name, Some(&audio.mime), root).await
         {
             Ok(transcript) => input.audios.push(AudioInput {
                 path: audio.path.clone(),

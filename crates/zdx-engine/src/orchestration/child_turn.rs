@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
 use super::protocol::Route;
-use super::runtime::{OrdinaryClient, OrdinaryTurn, ProfileTurn, run_ordinary, run_profile};
+use super::turns::{OrdinaryClient, OrdinaryTurn, ProfileTurn, run_ordinary, run_profile};
 use super::updates::InputImage;
 use crate::core::agent::{AgentEventTx, create_event_channel};
 use crate::core::events::{AgentEvent, ToolOutput};

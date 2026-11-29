@@ -14,18 +14,21 @@ pub mod client;
 pub mod coordinator_ops;
 pub mod feedback;
 pub mod helpers;
+pub mod media;
 pub mod prompt;
 pub mod protocol;
 pub mod runtime;
 pub mod server;
 pub mod thread_ops;
+pub mod turns;
 pub mod updates;
 pub mod view_bodies;
 pub mod views;
 
 use anyhow::{Result, bail};
 pub use client::EngineClient;
-pub use runtime::{ACTIVITY_KIND, CancelTarget, Engine};
+pub use runtime::{CancelTarget, Engine};
+pub use turns::ACTIVITY_KIND;
 
 /// Refuses a direct run (exec, chat, resume) on a persistent-profile thread:
 /// its turns run only in the engine service, the one writer of the
