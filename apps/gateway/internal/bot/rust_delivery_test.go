@@ -1,11 +1,8 @@
 package bot
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -13,14 +10,13 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
 )
 
 // Real-Rust checks of the ordinary Telegram delivery path and of what a
 // service restart does to it today (SPEC §18 Routes and delivery holds,
 // Completion delivery and restart semantics). Each test ends with
-// requireRunner, so a run with sandbox.RustChatTurnsEnv=child fails unless
-// the turns really ran in child processes.
+// requireRunner, so a Go coordinator run fails unless the turns really ran
+// through its runner.
 
 // inFlightGate holds the first sendMessage whose text starts with prefix:
 // reached closes when it arrives, and the send waits until open.
@@ -335,56 +331,4 @@ func TestRealRustRepeatedRecordsAndReleasesAreHarmless(t *testing.T) {
 		t.Fatalf("the latest record wins: %+v", d)
 	}
 	r.requireRunner(realThread, 1)
-}
-
-// The runner proof itself: in a run with chat_turns = "child", an unrouted
-// chat TUI turn (a kind the pilot does move) counts as one child turn. So a
-// requireRunner failure on a Telegram turn means that route is not enabled,
-// not that the proof cannot see child turns. The gateway client has no chat
-// submit, so this one is a raw request line.
-func TestRealRustRunnerProofSeesAChildChatTurn(t *testing.T) {
-	if sandbox.RustChatTurns(t) != "child" {
-		t.Skip("only for a run with " + sandbox.RustChatTurnsEnv + "=child")
-	}
-	r := startRealRust(t, answer("CHAT-ANSWER"))
-	if r.eng.Require(context.Background(), "chat_submit") != nil {
-		sandbox.RustFeatureMissing(t, "the binary lacks chat_submit")
-	}
-	const thread = "chat-probe"
-	req, _ := json.Marshal(map[string]any{
-		"op": "submit", "thread_id": thread, "ordinary": true, "chat": true, "root": r.root, "model": mockModel,
-		"text": "probe", "images": []any{}, "follow": "turn", "delivery": "queue",
-	})
-	conn, err := net.Dial("unix", engine.SocketPath(r.home))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
-	if _, err := conn.Write(append(req, '\n')); err != nil {
-		t.Fatal(err)
-	}
-	lines := bufio.NewScanner(conn)
-	lines.Buffer(make([]byte, 1<<20), 16<<20)
-	ended := false
-	for !ended && lines.Scan() {
-		line := lines.Text()
-		if strings.Contains(line, `"error"`) && !strings.Contains(line, `"event"`) {
-			t.Fatalf("chat submit refused: %s", line)
-		}
-		ended = strings.Contains(line, `"turn_ended"`)
-	}
-	if !ended {
-		t.Fatalf("the chat turn never ended: %v\n%s", lines.Err(), r.log())
-	}
-	r.requireRunner(thread, 1)
-	found := false
-	for _, ev := range r.events(thread, "message") {
-		if s, _ := ev["text"].(string); ev["role"] == "assistant" && strings.Contains(s, "CHAT-ANSWER") {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("the child turn saved no answer")
-	}
 }

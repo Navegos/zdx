@@ -131,6 +131,13 @@ func TestRealServerCancel(t *testing.T) {
 	for h.count() < 1 {
 		time.Sleep(20 * time.Millisecond)
 	}
+	// While the runner's turn runs, the thread's run lease is the
+	// coordinator's: a direct `zdx exec` on the thread is refused.
+	intruder := exec.Command(runner, "--root", h.root, "--thread", "thread-1", "exec", "-m", "anthropic:claude-sonnet-5", "-p", "intruder")
+	intruder.Env = append(append([]string(nil), h.env...), "ZDX_HOME="+h.home)
+	if out, err := intruder.CombinedOutput(); err == nil || !strings.Contains(string(out), "turn running elsewhere") {
+		t.Fatalf("zdx exec on a thread the coordinator runs: %v %s", err, out)
+	}
 	if err := c.Cancel(ctx, "thread-1", false); err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +160,13 @@ func TestRealServerCancel(t *testing.T) {
 	}
 	if !strings.Contains(h.threadBytes(), `"type":"interrupted"`) {
 		t.Fatal("the cancelled turn saved no interruption")
+	}
+	if h.count() != 2 {
+		t.Fatalf("%d model requests: the refused exec reached the model", h.count())
+	}
+	// The runners log the turns, never the user's messages.
+	if logs := h.logs(); logs == "" || strings.Contains(logs, "MSG-SLOW") || strings.Contains(logs, "MSG-NEXT") {
+		t.Fatalf("a message is logged, or there is no log (%d bytes)", len(logs))
 	}
 }
 

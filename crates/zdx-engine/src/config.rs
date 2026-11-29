@@ -643,25 +643,6 @@ pub struct SpeechConfig {
     pub format: Option<String>,
 }
 
-/// Engine service settings. Read once when the service starts.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct EngineConfig {
-    /// Where the service's turns run (pilot, SPEC §18 Chat turn runner).
-    pub chat_turns: ChatTurnRunner,
-}
-
-/// `[engine] chat_turns`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatTurnRunner {
-    /// In the engine service process (default).
-    #[default]
-    InProcess,
-    /// A child `zdx engine chat-turn` process per turn, for every turn.
-    Child,
-}
-
 /// Where the engine service runs worker turns. Read once when the
 /// service starts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1068,10 +1049,6 @@ pub struct Config {
     /// Orchestrator worker runner configuration.
     #[serde(default)]
     pub workers: WorkersConfig,
-
-    /// Engine service configuration.
-    #[serde(default)]
-    pub engine: EngineConfig,
 
     /// Telegram bot configuration
     #[serde(default)]
@@ -2213,7 +2190,6 @@ impl Default for Config {
             transcription: TranscriptionConfig::default(),
             speech: SpeechConfig::default(),
             workers: WorkersConfig::default(),
-            engine: EngineConfig::default(),
             telegram: TelegramConfig::default(),
         }
     }
@@ -3697,13 +3673,13 @@ language = "pt"
     }
 
     #[test]
-    fn test_retired_skill_and_notification_keys_are_ignored() {
+    fn test_retired_skill_notification_and_engine_keys_are_ignored() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
 
         fs::write(
             &config_path,
-            "model = \"claude-3-opus\"\n\n[skills]\nskill_repositories = [\"example/skills\"]\nignored_skills = [\"noisy\"]\n\n[skills.sources]\nzdx_user = true\ncodex_user = false\n\n[notifications]\nosc = false\n",
+            "model = \"claude-3-opus\"\n\n[skills]\nskill_repositories = [\"example/skills\"]\nignored_skills = [\"noisy\"]\n\n[skills.sources]\nzdx_user = true\ncodex_user = false\n\n[notifications]\nosc = false\n\n[engine]\nchat_turns = \"child\"\n",
         )
         .unwrap();
 

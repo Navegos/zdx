@@ -13,10 +13,6 @@ import (
 const (
 	RustBinaryEnv = "ZDX_GATEWAY_RUST_ZDX"
 	RustStrictEnv = "ZDX_GATEWAY_RUST_STRICT"
-	// RustChatTurnsEnv selects where the engine runs chat turns
-	// (`[engine] chat_turns`): unset keeps the binary's default, else
-	// "in_process" or "child".
-	RustChatTurnsEnv = "ZDX_GATEWAY_RUST_CHAT_TURNS"
 	// CoordinatorEnv names an absolute zdx-go: the engine socket is then
 	// served by its Go coordinator (`zdx-go coordinator serve`), which runs
 	// every turn through the zdx of RustBinaryEnv as its pinned runner.
@@ -71,23 +67,10 @@ func OldRunners(t testing.TB) []string {
 func Coordinator(t testing.TB) string {
 	t.Helper()
 	bin := os.Getenv(CoordinatorEnv)
-	if bin != "" && (bin[0] != '/' || os.Getenv(RustChatTurnsEnv) != "") {
-		t.Fatalf("%s=%q: want an absolute path, without %s", CoordinatorEnv, bin, RustChatTurnsEnv)
+	if bin != "" && bin[0] != '/' {
+		t.Fatalf("%s=%q: want an absolute path", CoordinatorEnv, bin)
 	}
 	return bin
-}
-
-// RustChatTurns is the chat turn runner the run asks for: "" (unset),
-// "in_process", or "child". Any other value fails the test.
-func RustChatTurns(t testing.TB) string {
-	t.Helper()
-	switch v := os.Getenv(RustChatTurnsEnv); v {
-	case "", "in_process", "child":
-		return v
-	default:
-		t.Fatalf("%s=%q: want in_process or child", RustChatTurnsEnv, v)
-		return ""
-	}
 }
 
 // RustBinary is the zdx binary of real-Rust tests; it skips (strict: fails)

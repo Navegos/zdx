@@ -378,30 +378,12 @@ impl Engine {
     ///
     /// # Errors
     /// Returns an error when the worker runner is not validly configured.
-    pub fn start(
-        workers: &crate::config::WorkersConfig,
-        chat_turns: crate::config::ChatTurnRunner,
-    ) -> anyhow::Result<Arc<Self>> {
+    pub fn start(workers: &crate::config::WorkersConfig) -> anyhow::Result<Arc<Self>> {
         let update_delivery = workers.update_delivery;
         let (workers, worker_events) = WorkerManager::from_config(workers)?;
-        super::child_turn::remove_stale_files();
-        let manager = Arc::clone(&workers);
         let runner: TurnRunner = Arc::new(move |request| {
-            let manager = Arc::clone(&manager);
             Box::pin(async move {
-                if chat_turns == crate::config::ChatTurnRunner::Child
-                    && super::child_turn::eligible(&request)
-                {
-                    // A child that refused before it ran anything gives the
-                    // turn back; it then runs here, as with `in_process`.
-                    if let Some(request) = super::child_turn::run_in_child(request, manager).await {
-                        if request.ordinary {
-                            run_ordinary_turn(request).await;
-                        } else {
-                            run_profile_turn(request).await;
-                        }
-                    }
-                } else if request.ordinary {
+                if request.ordinary {
                     run_ordinary_turn(request).await;
                 } else {
                     run_profile_turn(request).await;
@@ -2060,9 +2042,10 @@ async fn run_profile_turn(request: TurnRequest) {
     .await;
 }
 
-/// One persistent-profile turn, in whichever process runs it: the service
-/// itself, or a child `zdx engine chat-turn` ([`super::child_turn`]), whose
-/// `registry` passes thread-control calls to the service.
+/// One persistent-profile turn, in whichever process runs it: the engine
+/// service itself, or `zdx engine chat-turn` for a Go coordinator
+/// ([`super::child_turn`]), whose `registry` passes thread-control calls to
+/// the coordinator.
 pub struct ProfileTurn {
     pub thread_id: String,
     pub config_root: PathBuf,
@@ -2226,8 +2209,9 @@ async fn run_ordinary_turn(request: TurnRequest) {
     .await;
 }
 
-/// One ordinary turn, in whichever process runs it: the service itself, or
-/// a child `zdx engine chat-turn` ([`super::child_turn`]).
+/// One ordinary turn, in whichever process runs it: the engine service
+/// itself, or `zdx engine chat-turn` for a Go coordinator
+/// ([`super::child_turn`]).
 pub struct OrdinaryTurn {
     pub thread_id: String,
     pub client: OrdinaryClient,
@@ -2312,63 +2296,6 @@ fn ordinary_layer(routed: bool, client: OrdinaryClient) -> OrdinaryLayer {
         (false, OrdinaryClient::Chat) => OrdinaryLayer::Chat,
         (false, OrdinaryClient::Acp) => OrdinaryLayer::Acp,
         (false, OrdinaryClient::Service) => OrdinaryLayer::Exec,
-    }
-}
-
-/// Saves an ordinary turn whose runner stopped before it saved the
-/// turn's message: the message (unless `input` is `None`, a rerun or a
-/// message already saved) and `outcome`, as a turn in the service saves a
-/// turn that could not start (or was cancelled before it started). A rerun then answers this
-/// message.
-/// `profile_workers` is `Some` for a persistent-profile turn: the workers
-/// its message is recorded with.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn save_unfinished_turn(
-    thread_id: &str,
-    config_root: &Path,
-    client: OrdinaryClient,
-    route: Option<Route>,
-    profile_workers: Option<&[WorkerSnapshot]>,
-    input: Option<(String, &[InputImage])>,
-    run_lease: Arc<ThreadRunLease>,
-    outcome: Unfinished<'_>,
-) {
-    if input.is_none() {
-        match Thread::with_id(thread_id.to_string()) {
-            Ok(mut thread) => outcome.record(&mut thread),
-            Err(open_err) => {
-                tracing::warn!(thread = %thread_id, err = %format!("{open_err:#}"), "Failed to save the turn failure");
-            }
-        }
-        return;
-    }
-    if let Some(workers) = profile_workers {
-        let Some((text, images)) = input else {
-            return;
-        };
-        match prepare_profile_turn(
-            thread_id,
-            config_root,
-            route,
-            text,
-            images,
-            workers,
-            Some(run_lease),
-        ) {
-            Ok(mut prepared) => outcome.record(&mut prepared.thread),
-            Err(prep_err) => {
-                tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
-            }
-        }
-        return;
-    }
-    let layer = ordinary_layer(route.is_some(), client);
-    match prepare_ordinary_turn(thread_id, config_root, layer, input, Some(run_lease)) {
-        Ok(mut prepared) => outcome.record(&mut prepared.thread),
-        // Preparing saved the message and its own failure when it could.
-        Err(prep_err) => {
-            tracing::warn!(thread = %thread_id, err = %format!("{prep_err:#}"), "Failed to prepare the unfinished turn");
-        }
     }
 }
 
@@ -2457,31 +2384,6 @@ fn prepare_ordinary_turn(
 
 /// Saves why a turn that could not start failed, as the agent's own
 /// failures are saved (a `turn_failed` notice).
-/// How a turn that never ran to its end is saved.
-#[derive(Clone, Copy)]
-pub(super) enum Unfinished<'a> {
-    /// Its runner failed: a `turn_failed` notice.
-    Failed(&'a anyhow::Error),
-    /// It was cancelled before it started: an interruption, as an
-    /// in-service turn cancelled before its first request saves.
-    Interrupted,
-}
-
-impl Unfinished<'_> {
-    fn record(self, thread: &mut Thread) {
-        match self {
-            Self::Failed(err) => record_failure(thread, err),
-            Self::Interrupted => {
-                if let Err(write_err) =
-                    thread.append(&thread_persistence::ThreadEvent::interrupted())
-                {
-                    tracing::warn!(thread = %thread.id, err = %format!("{write_err:#}"), "Failed to save the interruption");
-                }
-            }
-        }
-    }
-}
-
 fn record_failure(thread: &mut Thread, err: &anyhow::Error) {
     let notice = thread_persistence::ThreadEvent::turn_failed(&format!("{err:#}"));
     if let Err(write_err) = thread.append(&notice) {
@@ -2593,35 +2495,6 @@ impl ThreadControlScope {
             );
         }
         crate::tools::orchestrator::run_with_control(control, tool, input, &self.ctx).await
-    }
-
-    /// Runs `tool` for this scope's thread with `manager`, or refuses it when
-    /// it is not a thread-control tool of the profile.
-    pub(super) async fn call(
-        &self,
-        manager: &Arc<WorkerManager>,
-        tool: &str,
-        input: &serde_json::Value,
-    ) -> ToolOutput {
-        let allowed = self
-            .allowed
-            .iter()
-            .any(|name| name.eq_ignore_ascii_case(tool));
-        let control = crate::tools::orchestrator::OrchestratorTool::bound_named(manager, tool);
-        match control {
-            Some(control) if allowed => {
-                use crate::tools::Tool as _;
-                control.execute(input, &self.ctx).await
-            }
-            _ => ToolOutput::failure(
-                "tool_not_allowed",
-                format!(
-                    "`{tool}` is not a thread-control tool of thread '{}'",
-                    self.thread_id
-                ),
-                None,
-            ),
-        }
     }
 }
 
@@ -2841,15 +2714,17 @@ mod tests {
         }
     }
 
-    /// A child turn's thread-control call runs as the scope's thread with
-    /// the service's manager, and only for the scope's profile tools: a
-    /// tool the profile lacks, or one that is not a thread control, is
-    /// refused and touches no worker.
+    /// A runner turn's thread-control call (a Go coordinator's
+    /// `coordinator_thread_control`) runs as the scope's thread, and only
+    /// for the scope's profile tools: a tool the profile lacks, or one that
+    /// is not a thread control, is refused and touches no worker.
     #[tokio::test]
     async fn thread_control_calls_run_as_the_scope_thread_and_only_its_tools() {
         let _home = crate::test_support::temp_zdx_home();
         let root = tempfile::tempdir().unwrap();
         let (workers, _events) = instant_workers();
+        let control: Arc<dyn crate::tools::orchestrator::WorkerControl> =
+            Arc::new(Arc::clone(&workers));
         let scope = ThreadControlScope {
             thread_id: "owner-1".to_string(),
             allowed: vec!["create_thread".to_string(), "get_thread_status".to_string()],
@@ -2858,7 +2733,9 @@ mod tests {
         };
         let create = serde_json::json!({"prompt": "do it", "root": root.path()});
         for tool in ["Bash", "Cancel_Thread", "Invoke_Subagent"] {
-            let out = scope.call(&workers, tool, &create).await;
+            let out = scope
+                .call_control(Arc::clone(&control), tool, &create)
+                .await;
             assert!(
                 serde_json::to_string(&out)
                     .unwrap()
@@ -2868,12 +2745,18 @@ mod tests {
         }
         assert!(workers.list_for_owner("owner-1").is_empty());
 
-        let out = scope.call(&workers, "create_THREAD", &create).await;
+        let out = scope
+            .call_control(Arc::clone(&control), "create_THREAD", &create)
+            .await;
         assert!(out.is_ok(), "{out:?}");
         let owned = workers.list_for_owner("owner-1");
         assert_eq!(owned.len(), 1, "created for the scope's thread");
         let status = scope
-            .call(&workers, "Get_Thread_Status", &serde_json::json!({}))
+            .call_control(
+                Arc::clone(&control),
+                "Get_Thread_Status",
+                &serde_json::json!({}),
+            )
             .await;
         assert!(status.is_ok(), "{status:?}");
         assert!(workers.list_for_owner("other").is_empty());

@@ -772,8 +772,7 @@ func (f turnFiles) remove() {
 }
 
 // writeTurnFiles writes the runner's input and an empty steer file, both
-// 0600 and new, under $ZDX_HOME/run/go-turns (not the Rust service's
-// run/chat-turns, which it clears when it starts).
+// 0600 and new, under $ZDX_HOME/run/go-turns.
 func writeTurnFiles(home string, input childInput) (turnFiles, error) {
 	dir := filepath.Join(home, "run", "go-turns")
 	if err := os.MkdirAll(dir, 0o700); err != nil {

@@ -490,8 +490,8 @@ enum EngineCommands {
     /// Run the service: it owns persistent-profile threads and their workers,
     /// and continues a thread when one of its workers finishes
     Serve,
-    /// Internal: run one chat turn for the engine service (`[engine]
-    /// chat_turns = "child"`), with the lease it passes as a descriptor
+    /// Internal: run one chat turn for a Go coordinator, with the lease it
+    /// passes as a descriptor (SPEC §18 Chat turn runner)
     #[command(hide = true)]
     ChatTurn {
         #[arg(long, value_name = "ID")]
@@ -500,17 +500,16 @@ enum EngineCommands {
         /// root, client, and route)
         #[arg(long, value_name = "FILE")]
         input: PathBuf,
-        /// Steers the service passes while the turn runs
+        /// Steers the coordinator passes while the turn runs
         #[arg(long, value_name = "FILE")]
         steer_file: PathBuf,
-        /// The thread's locked run-lease file, inherited from the service
+        /// The thread's locked run-lease file, inherited from the coordinator
         #[arg(long, value_name = "FD")]
         run_lease_fd: i32,
-        /// The child protocol the service speaks; the turn starts only once
-        /// the service writes the go on stdin (absent: a pilot service from
-        /// before the check)
+        /// The child protocol the coordinator speaks; the turn starts only
+        /// once the coordinator writes the go on stdin
         #[arg(long, value_name = "N")]
-        protocol: Option<u32>,
+        protocol: u32,
     },
     /// Answers one `catalog`, `update_thread`, thread view,
     /// `resolve_thread`, `compose_user_text`, `reply_parts`, or
@@ -2368,7 +2367,16 @@ async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>)
             steer_file,
             run_lease_fd,
             protocol,
-        } => commands::engine::chat_turn(thread, input, steer_file, run_lease_fd, protocol).await,
+        } => {
+            Box::pin(commands::engine::chat_turn(
+                thread,
+                input,
+                steer_file,
+                run_lease_fd,
+                protocol,
+            ))
+            .await
+        }
         EngineCommands::ThreadOp {
             protocol,
             run_lease_fd,

@@ -34,8 +34,7 @@ pub async fn serve(root: &Path) -> Result<()> {
         &zdx_engine::config::paths::config_layer_paths_for(root),
     )
     .context("load config")?;
-    let engine =
-        Engine::start(&config.workers, config.engine.chat_turns).context("start worker runner")?;
+    let engine = Engine::start(&config.workers).context("start worker runner")?;
     engine.install_views(Arc::new(
         zdx_engine::orchestration::views::EngineViews::in_service(
             root.to_path_buf(),
@@ -45,7 +44,6 @@ pub async fn serve(root: &Path) -> Result<()> {
     tracing::info!(
         root = %root.display(),
         runner = ?config.workers.runner,
-        chat_turns = ?config.engine.chat_turns,
         "Engine service started"
     );
     let result = tokio::select! {
@@ -59,7 +57,7 @@ pub async fn serve(root: &Path) -> Result<()> {
     result
 }
 
-/// `zdx engine chat-turn` (internal): one chat turn for the engine service,
+/// `zdx engine chat-turn` (internal): one chat turn for a Go coordinator,
 /// then its background commands (moved and `background: true`). Contract:
 /// `zdx_engine::orchestration::child_turn`.
 ///
@@ -71,11 +69,11 @@ pub async fn chat_turn(
     input: PathBuf,
     steer_file: PathBuf,
     run_lease_fd: i32,
-    protocol: Option<u32>,
+    protocol: u32,
 ) -> Result<()> {
     #[cfg(unix)]
     {
-        let result = zdx_engine::orchestration::child_turn::serve_child_turn(
+        let result = Box::pin(zdx_engine::orchestration::child_turn::serve_child_turn(
             zdx_engine::orchestration::child_turn::ChildTurnArgs {
                 thread_id,
                 input,
@@ -83,20 +81,20 @@ pub async fn chat_turn(
                 run_lease_fd,
                 protocol,
             },
-        )
+        ))
         .await;
         // Same rule as `zdx exec`: a command moved to the background belongs
         // to this process, which waits for it, on every exit path.
         zdx_engine::tools::background::drain_adopted_jobs().await;
         // Unlike `zdx exec`, also wait for `background: true` commands, so
-        // their exits are recorded as when the service runs the turn.
+        // their exits are recorded as when the engine service runs a turn.
         zdx_engine::tools::background::wait_detached_exits().await;
         result
     }
     #[cfg(not(unix))]
     {
         let _ = (thread_id, input, steer_file, run_lease_fd, protocol);
-        bail!("child chat turns need Unix")
+        bail!("chat turns for a coordinator need Unix")
     }
 }
 
