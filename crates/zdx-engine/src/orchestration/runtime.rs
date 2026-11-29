@@ -372,15 +372,13 @@ impl Drop for Subscription {
 }
 
 impl Engine {
-    /// Starts a runtime whose workers run through the configured runner
-    /// (`[workers]`: `zdx --thread <id> exec` by default) and whose turns run
-    /// the thread's persistent profile. Must run inside a Tokio runtime.
-    ///
-    /// # Errors
-    /// Returns an error when the worker runner is not validly configured.
-    pub fn start(workers: &crate::config::WorkersConfig) -> anyhow::Result<Arc<Self>> {
+    /// Starts a runtime whose workers run as `zdx --thread <id> exec` and
+    /// whose turns run the thread's persistent profile. Must run inside a
+    /// Tokio runtime.
+    #[must_use]
+    pub fn start(workers: &crate::config::WorkersConfig) -> Arc<Self> {
         let update_delivery = workers.update_delivery;
-        let (workers, worker_events) = WorkerManager::from_config(workers)?;
+        let (workers, worker_events) = WorkerManager::new();
         let runner: TurnRunner = Arc::new(move |request| {
             Box::pin(async move {
                 if request.ordinary {
@@ -393,7 +391,7 @@ impl Engine {
         let orchestrator =
             Self::start_with_delivery(workers, worker_events, runner, update_delivery);
         orchestrator.recover_mirrors();
-        Ok(orchestrator)
+        orchestrator
     }
 
     /// Starts a runtime over an existing worker manager and turn runner

@@ -310,15 +310,7 @@ enabled = true
 # base_url = "https://api.mistral.ai/v1"
 models = ["voxtral-mini-latest"]
 
-# Where the engine service runs worker turns (read when it starts).
-# "local": a child `zdx exec` in the worker's root (default).
-# "external": the launcher in [workers.external] runs each turn elsewhere
-# (container, VM, sandbox). Contract: docs/SPEC.md §18, External worker runner.
+# Worker settings (read when the engine starts). Workers run as a child
+# `zdx exec` in the worker's root.
 [workers]
-runner = "local"
 update_delivery = "steer"
-
-# [workers.external]
-# command = ["/abs/path/to/launcher", "--profile", "sandbox"]  # argv, no shell
-# timeout_secs = 0         # deadline for one worker turn (0: none)
-# cancel_grace_secs = 60   # time the launcher gets after SIGTERM to clean up

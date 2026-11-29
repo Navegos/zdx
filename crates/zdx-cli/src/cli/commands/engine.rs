@@ -34,7 +34,7 @@ pub async fn serve(root: &Path) -> Result<()> {
         &zdx_engine::config::paths::config_layer_paths_for(root),
     )
     .context("load config")?;
-    let engine = Engine::start(&config.workers).context("start worker runner")?;
+    let engine = Engine::start(&config.workers);
     engine.install_views(Arc::new(
         zdx_engine::orchestration::views::EngineViews::in_service(
             root.to_path_buf(),
@@ -43,7 +43,6 @@ pub async fn serve(root: &Path) -> Result<()> {
     ));
     tracing::info!(
         root = %root.display(),
-        runner = ?config.workers.runner,
         "Engine service started"
     );
     let result = tokio::select! {
