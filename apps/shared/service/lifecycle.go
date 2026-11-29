@@ -250,10 +250,11 @@ func CheckProgram(s Service, program string) error {
 }
 
 // Install writes the plist of s and bootstraps it into the GUI domain. For
-// the engine it is InstallEngine on the Rust engine service, without force.
+// the engine it is InstallEngine on the default install root of
+// generations, without force.
 func (h *Host) Install(s Service, program, root string) (string, error) {
 	if s == Engine {
-		return h.InstallEngine(program, root, "", false)
+		return h.InstallEngine(program, root, h.DefaultGenerations(), false)
 	}
 	if err := CheckProgram(s, program); err != nil {
 		return "", err
@@ -281,25 +282,15 @@ func (h *Host) Install(s Service, program, root string) (string, error) {
 	return fmt.Sprintf("Installed and started %s (%s)", s, h.PlistPath(s)), nil
 }
 
-// InstallCoordinator is InstallEngine on the Go coordinator of the install
-// root generations.
-func (h *Host) InstallCoordinator(program, root, generations string, force bool) (string, error) {
-	if generations == "" {
-		return "", errors.New("the Go coordinator needs an install root of generations")
-	}
-	return h.InstallEngine(program, root, generations, force)
-}
-
-// InstallEngine installs the engine service: the Rust `zdx engine serve`
-// when generations is "", else the Go coordinator through `zdx engine
-// launch --generations GENERATIONS` (program stays the launchd job; see
-// Generation). Everything is checked before anything changes: the
-// program, and for the coordinator the program's launcher and the
+// InstallEngine installs the engine service: the Go coordinator of the
+// install root generations, through `zdx engine launch --generations
+// GENERATIONS` (program stays the launchd job; see Generation). Everything
+// is checked before anything changes: the program, its launcher, and the
 // generation `current` names (CheckGeneration). A reinstall over an
-// installed engine (a switch between the two, or the same mode with another
-// root) has the guard of a restart unless force: the running service's
-// queues, workers, and holds live in its memory only. It then waits until
-// the new engine answers on its socket.
+// installed engine (a plist of the removed Rust engine service, or another
+// root or install root) has the guard of a restart unless force: the
+// running engine's queues, workers, and holds live in its memory only. It
+// then waits until the new engine answers on its socket.
 func (h *Host) InstallEngine(program, root, generations string, force bool) (string, error) {
 	if err := CheckProgram(Engine, program); err != nil {
 		return "", err
@@ -308,47 +299,31 @@ func (h *Host) InstallEngine(program, root, generations string, force bool) (str
 	if err != nil {
 		return "", err
 	}
-	var gen *Generation
-	if generations != "" {
-		if !filepath.IsAbs(generations) {
-			return "", fmt.Errorf("the install root %s is not an absolute path", generations)
-		}
-		if err := h.checkLauncher(program); err != nil {
-			return "", err
-		}
-		if gen, err = h.CheckGeneration(generations); err != nil {
-			return "", fmt.Errorf("%w; the engine service was not changed", err)
-		}
+	if !filepath.IsAbs(generations) {
+		return "", fmt.Errorf("the install root %q is not an absolute path", generations)
+	}
+	if err := h.checkLauncher(program); err != nil {
+		return "", err
+	}
+	gen, err := h.CheckGeneration(generations)
+	if err != nil {
+		return "", fmt.Errorf("%w; stage one first (`just generation-install`, or `zdx service generations stage` and `use`); the engine service was not changed", err)
 	}
 	installed, err := h.InstalledLaunch(Engine)
 	if err != nil {
 		return "", err
 	}
-	// Any reinstall over an installed engine replaces its process: a mode
-	// switch, or the same mode with another root or program. Both have the
-	// guard and wait for the new engine.
 	replacing := installed != nil
 	if replacing {
-		action := "reinstall engine"
-		if installed.Generations != generations {
-			action = "switch engine"
-		}
-		if err := h.guard(action, []Service{Engine}, force); err != nil {
+		if err := h.guard("reinstall engine", []Service{Engine}, force); err != nil {
 			return "", err
 		}
 	}
 	oldPID, hadOld := h.runningPID(Engine)
-	plist := h.RenderPlist(Engine, program, root)
-	if gen != nil {
-		plist = h.RenderCoordinatorPlist(program, root, generations)
-	}
-	if err := h.writeAndBootstrap(Engine, plist); err != nil {
+	if err := h.writeAndBootstrap(Engine, h.RenderPlist(Engine, program, root)); err != nil {
 		return "", err
 	}
-	msg := fmt.Sprintf("Installed and started %s (%s)", Engine, h.PlistPath(Engine))
-	if gen != nil {
-		msg = fmt.Sprintf("Installed and started %s on the Go coordinator, generation %s (%s)", Engine, gen.ID, h.PlistPath(Engine))
-	}
+	msg := fmt.Sprintf("Installed and started %s on the Go coordinator, generation %s (%s)", Engine, gen.ID, h.PlistPath(Engine))
 	if replacing && !h.waitForEngine(oldPID, hadOld, h.Timing.EngineReady) {
 		return "", fmt.Errorf("%s; it did not answer on its socket within %ds: see `zdx service logs engine --err`", msg, int(h.Timing.EngineReady/time.Second))
 	}
@@ -633,13 +608,16 @@ func (h *Host) reinstall(s Service, root string) (string, error) {
 		!samePath(*l.ZdxHome, h.ZdxHome) {
 		return "", fmt.Errorf("%s runs with ZDX_HOME %s, not %s; restart it from that home", s, *l.ZdxHome, h.ZdxHome)
 	}
-	if l, err := h.InstalledLaunch(s); err == nil && l != nil && s == Engine && l.Generations != "" {
-		if _, err := h.InstallCoordinator(h.DefaultProgram(), root, l.Generations, true); err != nil {
-			return "", err
+	install := func() (string, error) { return h.Install(s, h.DefaultProgramFor(s), root) }
+	if s == Engine {
+		// The caller has checked that nothing would be lost. A plist of the
+		// removed Rust engine service becomes the Go coordinator of the
+		// default install root here.
+		install = func() (string, error) {
+			return h.InstallEngine(h.DefaultProgram(), root, h.DefaultGenerations(), true)
 		}
-		return fmt.Sprintf("Restarted %s with its updated service definition", s), nil
 	}
-	if _, err := h.Install(s, h.DefaultProgramFor(s), root); err != nil {
+	if _, err := install(); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("Restarted %s with its updated service definition", s), nil

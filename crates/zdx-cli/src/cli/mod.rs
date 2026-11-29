@@ -776,18 +776,13 @@ enum ServiceCommands {
         #[arg(long, value_name = "PATH")]
         program: Option<std::path::PathBuf>,
 
-        /// With `engine`: run the Rust engine service (`rust`) or the Go
-        /// coordinator of an install root (`coordinator`, through `zdx
-        /// engine launch`); default: keep the installed one
-        #[arg(long, value_name = "MODE", value_parser = ["rust", "coordinator"])]
-        engine: Option<String>,
-
-        /// With `--engine coordinator`: the install root of generations
-        /// (default: ~/.local/lib/zdx; see `zdx service generations`)
-        #[arg(long, value_name = "DIR", requires = "engine")]
+        /// With `engine`: the install root of generations the Go coordinator
+        /// runs from (default: the installed engine's, else ~/.local/lib/zdx;
+        /// see `zdx service generations`)
+        #[arg(long, value_name = "DIR")]
         generations: Option<std::path::PathBuf>,
 
-        /// With `engine`: switch even when the running engine service has
+        /// With `engine`: reinstall even when the running engine has
         /// work in flight (that work is lost)
         #[arg(long)]
         force: bool,
@@ -2190,12 +2185,10 @@ fn dispatch_service(
         ServiceCommands::Install {
             target,
             program,
-            engine,
             generations,
             force,
         } => {
             let flags = value("--program", program.clone().map(OsString::from))
-                .chain(value("--engine", engine.clone().map(OsString::from)))
                 .chain(value(
                     "--generations",
                     generations.clone().map(OsString::from),
