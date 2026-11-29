@@ -156,6 +156,9 @@ pub struct ProviderBuildContext<'a> {
     /// Explicit prompt-cache TTL, from `cache::requested_cache_ttl`
     /// (`None`: the route default). Only `ClaudeCli` can receive one.
     pub cache_ttl: Option<cache::PromptCacheTtl>,
+    /// Send earlier turns' signed thinking back on Anthropic's first-party
+    /// routes (`anthropic`, `claude-cli`); from `claude_thinking_replay`.
+    pub replay_thinking: bool,
 }
 
 /// Provider selection based on model naming.

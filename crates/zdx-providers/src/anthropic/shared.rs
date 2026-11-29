@@ -28,18 +28,25 @@ pub(crate) fn build_beta_header(base_headers: &[&str], include_interleaved: bool
 }
 
 /// `cache_ttl`: explicit TTL for the breakpoint (`None`: the 5-minute default).
+/// `thinking_origin`: this request's `super::thinking_origin`, on routes that
+/// replay earlier turns' thinking (see [`replay_start`]); `None` replays the
+/// in-flight turn's thinking only.
 pub(crate) fn build_api_messages_with_cache_control(
     messages: &[ChatMessage],
     cache_ttl: Option<PromptCacheTtl>,
+    thinking_origin: Option<&str>,
 ) -> Vec<ApiMessage> {
-    // Only the in-flight turn's reasoning is replayed. See `ReasoningReplay`
-    // for why, and for the one exception (redacted thinking).
+    // By default only the in-flight turn's reasoning is replayed. See
+    // `ReasoningReplay` for why, and for the one exception (redacted thinking).
     let replay = zdx_types::ReasoningReplay::for_messages(messages);
+    let replay_from = thinking_origin.and_then(|origin| replay_start(messages, origin));
     let anchor = turn_start_anchor(messages);
     let mut api_messages = Vec::with_capacity(messages.len());
     let mut anchor_index = None;
     for (index, message) in messages.iter().enumerate() {
-        let api = ApiMessage::from_chat_message(message, false, replay.allows(index, message));
+        let replay_reasoning =
+            replay.allows(index, message) || replay_from.is_some_and(|from| index >= from);
+        let api = ApiMessage::from_chat_message(message, false, replay_reasoning);
         if api.has_empty_blocks() {
             continue;
         }
@@ -206,6 +213,7 @@ pub(crate) async fn send_streaming_request(
     client: &reqwest::Client,
     url: &str,
     request: &StreamingMessagesRequest<'_>,
+    thinking_origin: Option<&str>,
     header_fn: impl FnOnce(reqwest::RequestBuilder) -> reqwest::RequestBuilder,
 ) -> Result<ProviderStream> {
     use crate::shared::USER_AGENT;
@@ -235,8 +243,71 @@ pub(crate) async fn send_streaming_request(
     let response = crate::shared::check_response_status(provider, response).await?;
 
     let byte_stream = wrap_stream(trace, response.bytes_stream());
-    let event_stream = SseParser::new(byte_stream);
+    let event_stream = SseParser::new(byte_stream).with_thinking_origin(thinking_origin);
     Ok(maybe_wrap_with_metrics(event_stream))
+}
+
+/// First message from which earlier turns' thinking goes back on a request
+/// with `origin`, or `None` when no earlier turn's thinking does.
+///
+/// Thinking is sent back in the newest unbroken run of blocks this origin
+/// produced: Anthropic accepts leaving out the oldest blocks, never one in
+/// between, and checks each block against the system prompt, tools, and
+/// earlier messages it was produced after. The run starts after the last
+/// earlier message holding thinking it must not send: another origin's, an
+/// unstamped or unsigned block (other routes, replay off, older threads), a
+/// redacted block (always sent, origin unknown), or another provider's.
+///
+/// A block of the in-flight turn counts too: after a rejected replay the
+/// retried response is stamped with no origin ([`is_thinking_rejection`]), so
+/// the rejected blocks are not sent again by the turn's later requests.
+pub(crate) fn replay_start(messages: &[ChatMessage], origin: &str) -> Option<usize> {
+    let turn_start = zdx_types::current_turn_start(messages);
+    let from = messages
+        .iter()
+        .rposition(|message| holds_thinking(message, |token| !is_origin(token, origin)))
+        .map_or(0, |index| index + 1);
+    messages
+        .get(from..turn_start)?
+        .iter()
+        .any(|message| holds_thinking(message, |token| is_origin(token, origin)))
+        .then_some(from)
+}
+
+fn is_origin(token: Option<&zdx_types::ReplayToken>, origin: &str) -> bool {
+    matches!(
+        token,
+        Some(zdx_types::ReplayToken::Anthropic { signature, origin: stamped })
+            if !signature.is_empty() && stamped == origin
+    )
+}
+
+fn holds_thinking(
+    message: &ChatMessage,
+    matches: impl Fn(Option<&zdx_types::ReplayToken>) -> bool,
+) -> bool {
+    let crate::shared::MessageContent::Blocks(blocks) = &message.content else {
+        return false;
+    };
+    blocks.iter().any(|block| match block {
+        crate::shared::ChatContentBlock::Reasoning(reasoning) => matches(reasoning.replay.as_ref()),
+        _ => false,
+    })
+}
+
+/// Whether `err` is the API rejecting thinking blocks sent back (HTTP 400
+/// naming thinking, e.g. a block "bound to a different conversation"). The
+/// request failed before any output, so it can be sent again without the
+/// earlier turns' thinking.
+pub(crate) fn is_thinking_rejection(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<crate::shared::ProviderError>()
+        .is_some_and(|err| {
+            err.status == Some(400)
+                && [Some(err.message.as_str()), err.details.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|text| text.to_ascii_lowercase().contains("thinking"))
+        })
 }
 
 /// The latest turn-start user message before the last user message: the
@@ -732,7 +803,7 @@ mod tests {
     #[test]
     fn plain_text_last_user_message_gets_cache_control() {
         let api_messages =
-            build_api_messages_with_cache_control(&[ChatMessage::user("hello")], None);
+            build_api_messages_with_cache_control(&[ChatMessage::user("hello")], None, None);
 
         assert_eq!(api_messages.len(), 1);
         match &api_messages[0].content {
@@ -763,7 +834,7 @@ mod tests {
             }]),
         };
 
-        let api_messages = build_api_messages_with_cache_control(&[message], None);
+        let api_messages = build_api_messages_with_cache_control(&[message], None, None);
 
         match &api_messages[0].content {
             ApiMessageContent::Blocks(blocks) => match &blocks[0] {
@@ -781,6 +852,7 @@ mod tests {
             text: Some(text.to_string()),
             replay: Some(ReplayToken::Anthropic {
                 signature: signature.to_string(),
+                origin: String::new(),
             }),
         })])
     }
@@ -796,7 +868,7 @@ mod tests {
             ChatMessage::user("second question"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages, None);
+        let api_messages = build_api_messages_with_cache_control(&messages, None, None);
 
         assert_eq!(
             api_messages.len(),
@@ -822,7 +894,7 @@ mod tests {
             assistant_reasoning_message("current thinking", "sig_new"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages, None);
+        let api_messages = build_api_messages_with_cache_control(&messages, None, None);
 
         assert!(
             serde_json::to_string(&api_messages)
@@ -851,7 +923,7 @@ mod tests {
             ChatMessage::user("second question"),
         ];
 
-        let api_messages = build_api_messages_with_cache_control(&messages, None);
+        let api_messages = build_api_messages_with_cache_control(&messages, None, None);
 
         assert!(
             serde_json::to_string(&api_messages)
@@ -885,7 +957,7 @@ mod turn_start_anchor_tests {
     use crate::shared::{ChatContentBlock, ChatMessage, MessageContent};
 
     fn marked(messages: &[ChatMessage]) -> Vec<usize> {
-        build_api_messages_with_cache_control(messages, None)
+        build_api_messages_with_cache_control(messages, None, None)
             .iter()
             .enumerate()
             .filter(|(_, m)| match &m.content {
@@ -960,5 +1032,179 @@ mod turn_start_anchor_tests {
             ChatMessage::steer("also this"),
         ];
         assert_eq!(marked(&messages), vec![0, 3]);
+    }
+}
+
+#[cfg(test)]
+mod thinking_replay_tests {
+    use super::*;
+    use crate::shared::{
+        ChatContentBlock, ChatMessage, ProviderError, ReasoningBlock, ReplayToken,
+    };
+
+    const ORIGIN: &str = "0000000000000001";
+
+    fn reasoning(replay: Option<ReplayToken>) -> ChatMessage {
+        ChatMessage::assistant_blocks(vec![
+            ChatContentBlock::Reasoning(ReasoningBlock {
+                text: Some("t".to_string()),
+                replay,
+            }),
+            ChatContentBlock::Text {
+                text: "a".to_string(),
+                replay: None,
+            },
+        ])
+    }
+
+    fn signed(sig: &str, origin: &str) -> ChatMessage {
+        reasoning(Some(ReplayToken::Anthropic {
+            signature: sig.to_string(),
+            origin: origin.to_string(),
+        }))
+    }
+
+    /// Signatures (or `redacted`) of the thinking blocks a request sends.
+    fn sent(messages: &[ChatMessage], origin: Option<&str>) -> Vec<String> {
+        build_api_messages_with_cache_control(messages, None, origin)
+            .iter()
+            .flat_map(|m| match &m.content {
+                ApiMessageContent::Blocks(blocks) => blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ApiContentBlock::Thinking { signature, .. } => Some(signature.clone()),
+                        ApiContentBlock::RedactedThinking { .. } => Some("redacted".to_string()),
+                        _ => None,
+                    })
+                    .collect(),
+                ApiMessageContent::Text(_) => Vec::new(),
+            })
+            .collect()
+    }
+
+    fn turns(first: ChatMessage, second: ChatMessage) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::user("one"),
+            first,
+            ChatMessage::user("two"),
+            second,
+            ChatMessage::user("three"),
+        ]
+    }
+
+    #[test]
+    fn matching_origin_replays_earlier_turns_in_order() {
+        let m = turns(signed("s1", ORIGIN), signed("s2", ORIGIN));
+        assert_eq!(sent(&m, Some(ORIGIN)), vec!["s1", "s2"]);
+        assert_eq!(replay_start(&m, ORIGIN), Some(0));
+    }
+
+    #[test]
+    fn replay_off_sends_the_current_turn_only() {
+        let m = turns(signed("s1", ORIGIN), signed("s2", ORIGIN));
+        assert!(sent(&m, None).is_empty());
+    }
+
+    #[test]
+    fn another_origin_ends_the_run_without_a_gap() {
+        let m = turns(signed("s1", "other"), signed("s2", ORIGIN));
+        assert_eq!(sent(&m, Some(ORIGIN)), vec!["s2"]);
+        let m = turns(signed("s1", ORIGIN), signed("s2", "other"));
+        assert!(sent(&m, Some(ORIGIN)).is_empty());
+        assert_eq!(replay_start(&m, ORIGIN), None);
+    }
+
+    #[test]
+    fn unstamped_unsigned_and_foreign_blocks_are_never_sent_back() {
+        for foreign in [
+            signed("s1", ""),
+            signed("", ORIGIN),
+            reasoning(None),
+            reasoning(Some(ReplayToken::Gemini {
+                signature: "g".to_string(),
+                model: "m".to_string(),
+            })),
+        ] {
+            let m = turns(signed("s0", ORIGIN), foreign);
+            assert!(sent(&m, Some(ORIGIN)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_redacted_block_is_sent_and_starts_a_new_run() {
+        let redacted = reasoning(Some(ReplayToken::AnthropicRedacted {
+            data: "blob".to_string(),
+        }));
+        let m = vec![
+            ChatMessage::user("one"),
+            signed("s1", ORIGIN),
+            ChatMessage::user("two"),
+            redacted,
+            ChatMessage::user("three"),
+            signed("s3", ORIGIN),
+            ChatMessage::user("four"),
+        ];
+        assert_eq!(sent(&m, Some(ORIGIN)), vec!["redacted", "s3"]);
+    }
+
+    #[test]
+    fn an_unstamped_block_in_the_current_turn_stops_earlier_replay() {
+        // After a rejected replay the retried response carries no origin.
+        let mut m = turns(signed("s1", ORIGIN), signed("s2", ORIGIN));
+        m.push(signed("retried", ""));
+        assert_eq!(replay_start(&m, ORIGIN), None);
+        assert_eq!(sent(&m, Some(ORIGIN)), vec!["retried"]);
+    }
+
+    #[test]
+    fn the_first_turn_has_nothing_to_replay() {
+        let m = [ChatMessage::user("one"), signed("s1", ORIGIN)];
+        assert_eq!(replay_start(&m, ORIGIN), None);
+    }
+
+    #[test]
+    fn origin_follows_route_model_system_and_tools() {
+        use super::super::thinking_origin as origin;
+        let tool = ToolDefinition {
+            name: "bash".to_string(),
+            description: "d".to_string(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let base = origin("claude-cli\0", "claude-opus-5-5", Some("s"), &[]);
+        assert_eq!(
+            base,
+            origin("claude-cli\0", "claude-cli:claude-opus-5-5", Some("s"), &[])
+        );
+        for other in [
+            origin("claude-cli\0work", "claude-opus-5-5", Some("s"), &[]),
+            origin("anthropic\0u\0k", "claude-opus-5-5", Some("s"), &[]),
+            origin("claude-cli\0", "claude-sonnet-5-5", Some("s"), &[]),
+            origin("claude-cli\0", "claude-opus-5-5", Some("s2"), &[]),
+            origin("claude-cli\0", "claude-opus-5-5", Some("s"), &[tool]),
+        ] {
+            assert_ne!(base, other);
+        }
+    }
+
+    #[test]
+    fn only_a_400_about_thinking_is_a_thinking_rejection() {
+        let error = |status, message: &str| -> anyhow::Error {
+            ProviderError::http_status(
+                status,
+                &serde_json::json!({
+                    "type": "error",
+                    "error": {"type": "invalid_request_error", "message": message},
+                })
+                .to_string(),
+            )
+            .into()
+        };
+        assert!(is_thinking_rejection(&error(
+            400,
+            "messages.1.content.0: thinking block is bound to a different conversation"
+        )));
+        assert!(!is_thinking_rejection(&error(400, "max_tokens: too large")));
+        assert!(!is_thinking_rejection(&error(500, "thinking failed")));
+        assert!(!is_thinking_rejection(&anyhow::anyhow!("thinking")));
     }
 }

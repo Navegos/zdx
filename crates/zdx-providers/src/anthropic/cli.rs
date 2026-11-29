@@ -5,8 +5,8 @@ use zdx_types::ToolDefinition;
 
 use super::shared::{
     build_api_messages_with_cache_control, build_beta_header, build_system_blocks,
-    build_thinking_and_output_config, build_tool_defs, send_streaming_request,
-    should_enable_interleaved_thinking_beta,
+    build_thinking_and_output_config, build_tool_defs, is_thinking_rejection, replay_start,
+    send_streaming_request, should_enable_interleaved_thinking_beta,
 };
 use super::types::{EffortLevel, StreamingMessagesRequest};
 use crate::cache::PromptCacheTtl;
@@ -34,6 +34,8 @@ pub struct ClaudeCliConfig {
     /// Explicit TTL for every cache breakpoint (`None`: the 5-minute
     /// default), from `cache::requested_cache_ttl`.
     pub cache_ttl: Option<PromptCacheTtl>,
+    /// Send earlier turns' thinking back (`claude_thinking_replay`).
+    pub replay_thinking: bool,
 }
 
 impl ClaudeCliConfig {
@@ -58,6 +60,7 @@ impl ClaudeCliConfig {
             thinking_effort,
             account,
             cache_ttl: None,
+            replay_thinking: false,
         }
     }
 
@@ -65,6 +68,21 @@ impl ClaudeCliConfig {
     pub fn with_cache_ttl(mut self, cache_ttl: Option<PromptCacheTtl>) -> Self {
         self.cache_ttl = cache_ttl;
         self
+    }
+
+    #[must_use]
+    pub fn with_thinking_replay(mut self, replay_thinking: bool) -> Self {
+        self.replay_thinking = replay_thinking;
+        self
+    }
+
+    /// Replay origin of a request, or `None` with replay off. The route
+    /// identity includes the account: signed thinking is bound to it.
+    fn thinking_origin(&self, system: Option<&str>, tools: &[ToolDefinition]) -> Option<String> {
+        self.replay_thinking.then(|| {
+            let identity = format!("claude-cli\0{}", self.account.as_deref().unwrap_or(""));
+            super::thinking_origin(&identity, &self.model, system, tools)
+        })
     }
 }
 
@@ -128,8 +146,31 @@ impl ClaudeCliClient {
         system: Option<&str>,
     ) -> Result<ProviderStream> {
         let creds = resolve_credentials(self.config.account.as_deref()).await?;
+        let origin = self.config.thinking_origin(system, tools);
+        let replays = origin
+            .as_deref()
+            .is_some_and(|origin| replay_start(messages, origin).is_some());
 
-        let request = self.build_streaming_request(messages, tools, system)?;
+        let request = self.build_streaming_request(messages, tools, system, origin.as_deref())?;
+        match self.send(&request, &creds.access, origin.as_deref()).await {
+            Err(err) if replays && is_thinking_rejection(&err) => {
+                tracing::warn!(
+                    client = "claude-cli",
+                    "Earlier turns' thinking rejected; sending again without it"
+                );
+                let request = self.build_streaming_request(messages, tools, system, None)?;
+                self.send(&request, &creds.access, None).await
+            }
+            result => result,
+        }
+    }
+
+    async fn send(
+        &self,
+        request: &StreamingMessagesRequest<'_>,
+        access: &str,
+        thinking_origin: Option<&str>,
+    ) -> Result<ProviderStream> {
         let include_interleaved_beta = should_enable_interleaved_thinking_beta(
             &self.config.model,
             self.config.thinking_enabled,
@@ -138,15 +179,22 @@ impl ClaudeCliClient {
 
         let url = format!("{}/v1/messages?beta=true", self.config.base_url);
 
-        send_streaming_request("claude-cli", &self.http, &url, &request, |builder| {
-            builder
-                .header("anthropic-version", API_VERSION)
-                .header("Authorization", format!("Bearer {}", creds.access))
-                .header("anthropic-beta", beta_header)
-                .header("user-agent", "claude-cli/2.1.2 (external, cli)")
-                .header("anthropic-dangerous-direct-browser-access", "true")
-                .header("x-app", "cli")
-        })
+        send_streaming_request(
+            "claude-cli",
+            &self.http,
+            &url,
+            request,
+            thinking_origin,
+            |builder| {
+                builder
+                    .header("anthropic-version", API_VERSION)
+                    .header("Authorization", format!("Bearer {access}"))
+                    .header("anthropic-beta", beta_header)
+                    .header("user-agent", "claude-cli/2.1.2 (external, cli)")
+                    .header("anthropic-dangerous-direct-browser-access", "true")
+                    .header("x-app", "cli")
+            },
+        )
         .await
     }
 
@@ -155,10 +203,10 @@ impl ClaudeCliClient {
         messages: &[ChatMessage],
         tools: &'a [ToolDefinition],
         system: Option<&str>,
+        thinking_origin: Option<&str>,
     ) -> Result<StreamingMessagesRequest<'a>> {
-        // Convert messages to API format.
-        // Only the last content block of the last user message gets cache_control.
-        let api_messages = build_api_messages_with_cache_control(messages, self.config.cache_ttl);
+        let api_messages =
+            build_api_messages_with_cache_control(messages, self.config.cache_ttl, thinking_origin);
 
         let tool_defs = build_tool_defs(tools);
 
@@ -211,7 +259,8 @@ pub fn build(
             EffortLevel::from_thinking_level(ctx.thinking_level, ctx.model),
             ctx.account.map(ToString::to_string),
         )
-        .with_cache_ttl(ctx.cache_ttl),
+        .with_cache_ttl(ctx.cache_ttl)
+        .with_thinking_replay(ctx.replay_thinking),
     )))
 }
 
@@ -239,7 +288,7 @@ mod tests {
             ChatMessage::user("second"),
         ];
         let request = client
-            .build_streaming_request(&messages, &[], Some("system prompt"))
+            .build_streaming_request(&messages, &[], Some("system prompt"), None)
             .unwrap();
         let payload = serde_json::to_value(&request).unwrap();
         let mut controls = Vec::new();
@@ -290,7 +339,7 @@ mod tests {
         let client = ClaudeCliClient::new(config);
 
         let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None)
+            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
             .unwrap();
 
         let payload = serde_json::to_value(&request).unwrap();
@@ -315,7 +364,7 @@ mod tests {
         let client = ClaudeCliClient::new(config);
 
         let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None)
+            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
             .unwrap();
 
         let payload = serde_json::to_value(&request).unwrap();

@@ -13,7 +13,17 @@ use crate::tools::{ToolResult, ToolResultBlock, ToolResultContent};
 pub enum ReplayToken {
     /// Anthropic extended thinking - requires signature for replay
     #[serde(rename = "anthropic")]
-    Anthropic { signature: String },
+    Anthropic {
+        signature: String,
+        /// Route, credential, model, system prompt, and tools the block was
+        /// produced under, stamped by routes that replay earlier turns'
+        /// thinking (`anthropic::thinking_origin`). Such a route sends an
+        /// earlier turn's block back only when this equals its own origin.
+        /// Empty (other routes, replay off, threads saved before the field):
+        /// the block is replayed for its own turn only.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        origin: String,
+    },
     /// Anthropic `redacted_thinking`: opaque encrypted payload that must be
     /// replayed back to Anthropic unchanged. No plain-text summary; no
     /// signature; the `data` blob IS the block.
@@ -448,7 +458,10 @@ pub fn current_turn_start(messages: &[ChatMessage]) -> usize {
 ///   required; we don't validate on previous turns**", where a turn begins at
 ///   "the most recent user message that is not a `functionResponse`".
 /// - Anthropic's extended-thinking guide: "you can omit `thinking` blocks from
-///   prior `assistant` role turns".
+///   prior `assistant` role turns". Anthropic's first-party routes opt in to
+///   replaying them anyway: models that keep earlier turns' thinking in
+///   context lose the prompt cache from the first dropped block on
+///   (`anthropic::shared::replay_start`).
 ///
 /// A turn therefore begins at the last genuine user message. Tool results also
 /// use the `user` role and do not start one, so a tool loop inside a turn

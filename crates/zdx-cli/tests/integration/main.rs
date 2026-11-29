@@ -13,6 +13,7 @@ mod blocked_config;
 mod blocked_config_views;
 mod bot_gateway;
 mod claude_cli_cache_ttl;
+mod claude_thinking_replay;
 mod cli_help;
 mod config_path;
 mod custom_provider_api;

@@ -6,8 +6,8 @@ use zdx_types::ToolDefinition;
 
 use super::shared::{
     build_api_messages_with_cache_control, build_beta_header, build_system_blocks,
-    build_thinking_and_output_config, build_tool_defs, send_streaming_request,
-    should_enable_interleaved_thinking_beta,
+    build_thinking_and_output_config, build_tool_defs, is_thinking_rejection, replay_start,
+    send_streaming_request, should_enable_interleaved_thinking_beta,
 };
 use super::types::{
     CountTokensRequest, CountTokensResponse, EffortLevel, StreamingMessagesRequest, ThinkingConfig,
@@ -39,6 +39,11 @@ pub struct AnthropicConfig {
     pub explicit_thinking_off: bool,
     /// Extra headers sent with every request (e.g. proxy routing headers).
     pub extra_headers: HeaderMap,
+    /// Route identity for sending earlier turns' thinking back (see
+    /// `super::thinking_origin`). Set only on the first-party `anthropic`
+    /// route with `claude_thinking_replay` on; `None` (proxies, custom
+    /// providers) sends the in-flight turn's thinking only.
+    pub thinking_replay_identity: Option<String>,
 }
 
 impl AnthropicConfig {
@@ -81,6 +86,7 @@ impl AnthropicConfig {
             thinking_effort,
             explicit_thinking_off: false,
             extra_headers: HeaderMap::new(),
+            thinking_replay_identity: None,
         })
     }
 }
@@ -195,7 +201,47 @@ impl AnthropicClient {
         tools: &[ToolDefinition],
         system: Option<&str>,
     ) -> Result<ProviderStream> {
-        let request = self.build_streaming_request(messages, tools, system)?;
+        let origin = self
+            .config
+            .thinking_replay_identity
+            .as_deref()
+            .map(|identity| super::thinking_origin(identity, &self.config.model, system, tools));
+        let replays = origin
+            .as_deref()
+            .is_some_and(|origin| replay_start(messages, origin).is_some());
+
+        let request = self.build_streaming_request(messages, tools, system, origin.as_deref())?;
+        let send = |request| {
+            self.send(
+                client_label,
+                credential,
+                request_headers,
+                request,
+                origin.as_deref(),
+            )
+        };
+        match send(&request).await {
+            Err(err) if replays && is_thinking_rejection(&err) => {
+                tracing::warn!(
+                    client = client_label,
+                    "Earlier turns' thinking rejected; sending again without it"
+                );
+                let request = self.build_streaming_request(messages, tools, system, None)?;
+                self.send(client_label, credential, request_headers, &request, None)
+                    .await
+            }
+            result => result,
+        }
+    }
+
+    async fn send(
+        &self,
+        client_label: &str,
+        credential: Credential<'_>,
+        request_headers: &HeaderMap,
+        request: &StreamingMessagesRequest<'_>,
+        thinking_origin: Option<&str>,
+    ) -> Result<ProviderStream> {
         let include_interleaved_beta = should_enable_interleaved_thinking_beta(
             &self.config.model,
             self.config.thinking_enabled,
@@ -204,27 +250,34 @@ impl AnthropicClient {
 
         let url = format!("{}/v1/messages", self.config.base_url);
 
-        send_streaming_request(client_label, &self.http, &url, &request, |builder| {
-            let mut builder = builder.header("anthropic-version", API_VERSION);
-            builder = match credential {
-                Credential::ApiKey(key) => builder.header("x-api-key", key),
-                Credential::Bearer(token) => builder.bearer_auth(token),
-            };
+        send_streaming_request(
+            client_label,
+            &self.http,
+            &url,
+            request,
+            thinking_origin,
+            |builder| {
+                let mut builder = builder.header("anthropic-version", API_VERSION);
+                builder = match credential {
+                    Credential::ApiKey(key) => builder.header("x-api-key", key),
+                    Credential::Bearer(token) => builder.bearer_auth(token),
+                };
 
-            for (name, value) in &self.config.extra_headers {
-                builder = builder.header(name, value);
-            }
+                for (name, value) in &self.config.extra_headers {
+                    builder = builder.header(name, value);
+                }
 
-            if !beta_header.is_empty() {
-                builder = builder.header("anthropic-beta", beta_header);
-            }
+                if !beta_header.is_empty() {
+                    builder = builder.header("anthropic-beta", beta_header);
+                }
 
-            if request_headers.is_empty() {
-                builder
-            } else {
-                builder.headers(request_headers.clone())
-            }
-        })
+                if request_headers.is_empty() {
+                    builder
+                } else {
+                    builder.headers(request_headers.clone())
+                }
+            },
+        )
         .await
     }
 
@@ -248,7 +301,7 @@ impl AnthropicClient {
         tools: &[ToolDefinition],
         system: Option<&str>,
     ) -> Result<u64> {
-        let api_messages = build_api_messages_with_cache_control(messages, None);
+        let api_messages = build_api_messages_with_cache_control(messages, None, None);
         let tool_defs = build_tool_defs(tools);
         let system_blocks = build_system_blocks(system, None, None);
 
@@ -287,11 +340,9 @@ impl AnthropicClient {
         messages: &[ChatMessage],
         tools: &'a [ToolDefinition],
         system: Option<&str>,
+        thinking_origin: Option<&str>,
     ) -> Result<StreamingMessagesRequest<'a>> {
-        // Convert messages to API format.
-        // Only the last content block of the last user message gets cache_control
-        // to respect Anthropic's limit of 4 cache_control blocks total.
-        let api_messages = build_api_messages_with_cache_control(messages, None);
+        let api_messages = build_api_messages_with_cache_control(messages, None, thinking_origin);
 
         let tool_defs = build_tool_defs(tools);
 
@@ -333,7 +384,7 @@ pub fn build(
         .thinking_level
         .compute_reasoning_budget(ctx.max_tokens)
         .unwrap_or(0);
-    Ok(Box::new(AnthropicClient::new(AnthropicConfig::from_env(
+    let mut config = AnthropicConfig::from_env(
         ctx.model.to_string(),
         ctx.max_tokens,
         ctx.base_url,
@@ -341,7 +392,12 @@ pub fn build(
         ctx.thinking_level.is_enabled(),
         thinking_budget_tokens,
         EffortLevel::from_thinking_level(ctx.thinking_level, ctx.model),
-    )?)))
+    )?;
+    // Signed thinking is bound to the account the key belongs to.
+    config.thinking_replay_identity = ctx
+        .replay_thinking
+        .then(|| format!("anthropic\0{}\0{}", config.base_url, config.api_key));
+    Ok(Box::new(AnthropicClient::new(config)))
 }
 
 /// Builds an Anthropic Messages client for a user-defined custom provider
@@ -371,6 +427,7 @@ pub fn build_custom(
         thinking_effort,
         explicit_thinking_off: true,
         extra_headers: HeaderMap::new(),
+        thinking_replay_identity: None,
     }))
 }
 
@@ -392,11 +449,12 @@ mod tests {
             thinking_effort: Some(EffortLevel::High),
             explicit_thinking_off: false,
             extra_headers: HeaderMap::new(),
+            thinking_replay_identity: None,
         };
         let client = AnthropicClient::new(config);
 
         let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None)
+            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
             .unwrap();
 
         let payload = serde_json::to_value(&request).unwrap();
@@ -419,11 +477,12 @@ mod tests {
             thinking_effort: Some(EffortLevel::Medium),
             explicit_thinking_off: false,
             extra_headers: HeaderMap::new(),
+            thinking_replay_identity: None,
         };
         let client = AnthropicClient::new(config);
 
         let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None)
+            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
             .unwrap();
 
         let payload = serde_json::to_value(&request).unwrap();
@@ -449,9 +508,10 @@ mod tests {
                 thinking_effort: None,
                 explicit_thinking_off,
                 extra_headers: HeaderMap::new(),
+                thinking_replay_identity: None,
             });
             let request = client
-                .build_streaming_request(&[ChatMessage::user("hi")], &[], None)
+                .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
                 .unwrap();
             serde_json::to_value(&request).unwrap()
         };

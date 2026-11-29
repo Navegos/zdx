@@ -979,19 +979,21 @@ fn run_exec_turn_with_model(
         .success();
 }
 
-/// A previous turn's thinking must not be replayed on the next request.
-///
-/// Replaying it is dead weight: the API does not need prior-turn thinking,
-/// and a proxy backend that does not filter it server-side counts every
-/// earlier turn's reasoning as input tokens, which is what drove a real
-/// thread past its context limit after a degenerate reasoning turn.
+/// With `claude_thinking_replay = false`, a previous turn's thinking is not
+/// replayed on the next request. (Replay on is covered by
+/// `claude_thinking_replay`.)
 #[tokio::test]
-async fn prior_turn_thinking_is_not_replayed() {
+async fn prior_turn_thinking_is_not_replayed_with_replay_off() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
     }
     let zdx_home = temp_zdx_home();
+    std::fs::write(
+        zdx_home.path().join("config.toml"),
+        "claude_thinking_replay = false\n",
+    )
+    .unwrap();
     let temp_dir = TempDir::new().unwrap();
     let thread_id = "thinking-replay";
     let reasoning = "Prior-turn reasoning that must not come back.";

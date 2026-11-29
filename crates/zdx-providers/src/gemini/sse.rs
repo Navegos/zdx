@@ -520,6 +520,7 @@ impl<S> GeminiSseParser<S> {
                             index: open.block_index,
                             signature: sig,
                             provider: SignatureProvider::Gemini,
+                            origin: String::new(),
                         });
                 }
                 self.pending.push_back(StreamEvent::ContentBlockCompleted {

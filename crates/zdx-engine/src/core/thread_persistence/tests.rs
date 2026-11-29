@@ -818,6 +818,7 @@ fn test_events_to_messages_with_reasoning() {
             Some("Let me think about this...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig123".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::tool_use("t1", "bash", json!({"command": "echo test"})),
@@ -839,7 +840,7 @@ fn test_events_to_messages_with_reasoning() {
             &blocks[0],
             ChatContentBlock::Reasoning(ReasoningBlock {
                 text: Some(thinking),
-                replay: Some(ReplayToken::Anthropic { signature }),
+                replay: Some(ReplayToken::Anthropic { signature, .. }),
             }) if thinking == "Let me think about this..." && signature == "sig123"
         ));
         assert!(matches!(&blocks[1], ChatContentBlock::ToolUse { .. }));
@@ -862,6 +863,7 @@ fn test_events_to_messages_reasoning_then_text() {
             Some("Let me analyze...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig456".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::assistant_message("Here's my explanation."),
@@ -882,7 +884,7 @@ fn test_events_to_messages_reasoning_then_text() {
                 &blocks[0],
                 ChatContentBlock::Reasoning(ReasoningBlock {
                     text: Some(thinking),
-                    replay: Some(ReplayToken::Anthropic { signature }),
+                    replay: Some(ReplayToken::Anthropic { signature, .. }),
                 }) if thinking == "Let me analyze..." && signature == "sig456"
             ),
             "First block should be reasoning"
@@ -916,6 +918,7 @@ fn test_events_to_messages_tool_use_then_reasoning() {
             Some("Let me run this...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig1".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::tool_use("t1", "bash", json!({"command": "echo hello"})),
@@ -924,6 +927,7 @@ fn test_events_to_messages_tool_use_then_reasoning() {
             Some("Now let me explain...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig2".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::assistant_message("The command output was 'hello'."),
@@ -946,7 +950,7 @@ fn test_events_to_messages_tool_use_then_reasoning() {
                 &blocks[0],
                 ChatContentBlock::Reasoning(ReasoningBlock {
                     text: Some(thinking),
-                    replay: Some(ReplayToken::Anthropic { signature }),
+                    replay: Some(ReplayToken::Anthropic { signature, .. }),
                 }) if thinking == "Let me run this..." && signature == "sig1"
             ),
             "First block should be reasoning1"
@@ -975,7 +979,7 @@ fn test_events_to_messages_tool_use_then_reasoning() {
                 &blocks[0],
                 ChatContentBlock::Reasoning(ReasoningBlock {
                     text: Some(thinking),
-                    replay: Some(ReplayToken::Anthropic { signature }),
+                    replay: Some(ReplayToken::Anthropic { signature, .. }),
                 }) if thinking == "Now let me explain..." && signature == "sig2"
             ),
             "First block should be reasoning2 (not attached to tool_use message!)"
@@ -1018,6 +1022,7 @@ fn test_events_to_messages_consecutive_tool_calls() {
             Some("First, let me run the first command...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig1".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::tool_use("t1", "bash", json!({"command": "echo one"})),
@@ -1026,6 +1031,7 @@ fn test_events_to_messages_consecutive_tool_calls() {
             Some("Now let me run the second command...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig2".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::tool_use("t2", "bash", json!({"command": "echo two"})),
@@ -1104,6 +1110,7 @@ fn test_events_to_messages_parallel_tool_results_do_not_cancel_pending_tools() {
             Some("Checking tools".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig1".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::tool_use("t1", "read", json!({"file_path": "a.md"})),
@@ -1149,6 +1156,7 @@ fn test_thread_reasoning_roundtrip() {
             Some("Deep analysis here...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "signature456".to_string(),
+                origin: String::new(),
             }),
         ))
         .unwrap();
@@ -1164,7 +1172,10 @@ fn test_thread_reasoning_roundtrip() {
     assert!(
         matches!(events[2], ThreadEvent::Reasoning { ref text, ref replay, .. }
             if text == &Some("Deep analysis here...".to_string())
-                && replay == &Some(ReplayToken::Anthropic { signature: "signature456".to_string() })
+                && replay == &Some(ReplayToken::Anthropic {
+                    signature: "signature456".to_string(),
+                    origin: String::new(),
+                })
         )
     );
     assert!(matches!(events[3], ThreadEvent::Message { ref role, .. } if role == "assistant"));
@@ -1179,6 +1190,7 @@ fn test_format_transcript_with_reasoning() {
             Some("Analyzing the request...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig".to_string(),
+                origin: String::new(),
             }),
         ),
         ThreadEvent::assistant_message("Here's my explanation."),
@@ -3129,6 +3141,7 @@ fn test_interrupted_turn_preserves_reasoning_tools_and_partial_text() {
             Some("Let me look at the project structure first...".to_string()),
             Some(ReplayToken::Anthropic {
                 signature: "sig_abc".to_string(),
+                origin: String::new(),
             }),
         ),
         // Tool was requested but not completed

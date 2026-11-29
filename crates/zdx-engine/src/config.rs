@@ -996,6 +996,11 @@ pub struct Config {
     /// count as progress, so a stream that only pings still trips it.
     pub stream_idle_timeout_secs: u32,
 
+    /// Send earlier turns' signed thinking back on Anthropic's first-party
+    /// routes (`anthropic`, `claude-cli`), so the prompt cache stays valid
+    /// across turns. `false` sends only the in-flight turn's thinking.
+    pub claude_thinking_replay: bool,
+
     /// Provider configuration (base URLs, etc.).
     #[serde(default)]
     pub providers: ProvidersConfig,
@@ -2191,6 +2196,7 @@ impl Default for Config {
             system_prompt_file: None,
             bash_foreground_bound_secs: Self::DEFAULT_BASH_FOREGROUND_BOUND_SECS,
             stream_idle_timeout_secs: Self::DEFAULT_STREAM_IDLE_TIMEOUT_SECS,
+            claude_thinking_replay: true,
             providers: ProvidersConfig::default(),
             handoff_model: Self::DEFAULT_HANDOFF_MODEL.to_string(),
             title_model: Self::DEFAULT_TITLE_MODEL.to_string(),

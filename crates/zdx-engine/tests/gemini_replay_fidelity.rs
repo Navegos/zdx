@@ -99,6 +99,7 @@ fn apply_stream_event(turn: &mut AssistantTurnBuilder, event: StreamEvent) {
             index,
             signature,
             provider,
+            origin: _,
         } => {
             if let Some(tb) = turn.find_thinking_mut(index) {
                 tb.signature.push_str(&signature);
@@ -150,6 +151,7 @@ fn apply_content_block_start(
                 text: String::new(),
                 signature: String::new(),
                 signature_provider: None,
+                signature_origin: String::new(),
                 replay: None,
                 had_delta: false,
             });
@@ -161,6 +163,7 @@ fn apply_content_block_start(
                 text: String::new(),
                 signature: String::new(),
                 signature_provider: None,
+                signature_origin: String::new(),
                 replay: Some(ReplayToken::AnthropicRedacted { data }),
                 had_delta: false,
             });
@@ -187,6 +190,7 @@ fn apply_content_block_completed(
             },
             Some(SignatureProvider::Anthropic) | None => ReplayToken::Anthropic {
                 signature: std::mem::take(&mut tb.signature),
+                origin: String::new(),
             },
         };
         tb.replay = Some(token);
@@ -199,7 +203,10 @@ fn apply_content_block_completed(
                 signature: sig,
                 model,
             },
-            SignatureProvider::Anthropic => ReplayToken::Anthropic { signature: sig },
+            SignatureProvider::Anthropic => ReplayToken::Anthropic {
+                signature: sig,
+                origin: String::new(),
+            },
         };
         if let Some(text_part) = turn.find_text_mut(index) {
             text_part.replay = Some(token);

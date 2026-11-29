@@ -404,7 +404,7 @@ fn api_reasoning_block(
             Some(ApiContentBlock::RedactedThinking { data: data.clone() })
         }
         _ if !replay_reasoning => None,
-        Some(ReplayToken::Anthropic { signature }) => {
+        Some(ReplayToken::Anthropic { signature, .. }) => {
             let thinking = reasoning.text.as_deref().unwrap_or_default();
             if signature.is_empty() {
                 plain_reasoning_text(thinking)
@@ -599,6 +599,7 @@ mod tests {
                 text: Some("I was thinking".to_string()),
                 replay: Some(ReplayToken::Anthropic {
                     signature: String::new(),
+                    origin: String::new(),
                 }),
             },
             true,
@@ -633,6 +634,7 @@ mod tests {
                 text: Some(String::new()),
                 replay: Some(ReplayToken::Anthropic {
                     signature: String::new(),
+                    origin: String::new(),
                 }),
             },
             true,
@@ -648,6 +650,7 @@ mod tests {
                 text: Some(String::new()),
                 replay: Some(ReplayToken::Anthropic {
                     signature: "sig_123".to_string(),
+                    origin: String::new(),
                 }),
             },
             true,

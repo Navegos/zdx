@@ -226,6 +226,7 @@ impl GithubCopilotClient {
                     thinking_effort: config.thinking_effort,
                     explicit_thinking_off: false,
                     extra_headers: HeaderMap::new(),
+                    thinking_replay_identity: None,
                 })))
             }
             CopilotApi::OpenAIResponses => Route::Responses {

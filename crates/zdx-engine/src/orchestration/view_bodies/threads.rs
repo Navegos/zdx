@@ -1150,6 +1150,7 @@ mod tests {
                 id_origin: crate::providers::IdOrigin::Real,
                 replay: Some(ReplayToken::Anthropic {
                     signature: "private-tool-signature".to_string(),
+                    origin: String::new(),
                 }),
                 ts: "2026-08-24T10:00:02Z".to_string(),
             },

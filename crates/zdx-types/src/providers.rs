@@ -441,6 +441,9 @@ pub enum StreamEvent {
         index: usize,
         signature: String,
         provider: SignatureProvider,
+        /// Replay origin to stamp on the block's token (Anthropic routes
+        /// that replay earlier turns' thinking); empty otherwise.
+        origin: String,
     },
     /// `OpenAI` reasoning item with encrypted content (for caching/replay)
     ReasoningCompleted {

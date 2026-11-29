@@ -24,3 +24,38 @@ pub(crate) mod types;
 pub use api::{AnthropicClient, AnthropicConfig};
 pub use cli::{ClaudeCliClient, ClaudeCliConfig};
 pub use types::EffortLevel;
+
+/// Replay origin of a request on a route that sends earlier turns' thinking
+/// back: a fingerprint of the route identity (route plus account or
+/// credential, see the callers), the model, the system prompt, and the tool
+/// definitions. A thinking block is readable only where it was produced and
+/// is checked against what came before it, so a block goes back on a later
+/// turn only when its stamped origin equals the request's
+/// (`shared::replay_start`).
+#[must_use]
+pub(crate) fn thinking_origin(
+    route_identity: &str,
+    model: &str,
+    system: Option<&str>,
+    tools: &[zdx_types::ToolDefinition],
+) -> String {
+    use std::fmt::Write as _;
+
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    for part in [
+        route_identity.as_bytes(),
+        shared::normalize_model_id(model).as_bytes(),
+        system.unwrap_or("").as_bytes(),
+    ] {
+        hasher.update(part);
+        hasher.update(b"\0");
+    }
+    hasher.update(serde_json::to_vec(tools).unwrap_or_default());
+    let mut origin = String::with_capacity(16);
+    for byte in &hasher.finalize()[..8] {
+        let _ = write!(origin, "{byte:02x}");
+    }
+    origin
+}

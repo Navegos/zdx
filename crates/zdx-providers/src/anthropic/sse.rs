@@ -13,6 +13,9 @@ use crate::shared::{
 /// SSE parser that converts a byte stream into `StreamEvents`.
 pub struct SseParser<S> {
     inner: EventStream<S>,
+    /// Replay origin stamped on thinking signatures (see
+    /// `super::thinking_origin`); empty when the route does not replay.
+    thinking_origin: String,
 }
 
 impl<S> SseParser<S> {
@@ -22,7 +25,15 @@ impl<S> SseParser<S> {
     {
         Self {
             inner: stream.eventsource(),
+            thinking_origin: String::new(),
         }
+    }
+
+    /// Stamps every thinking signature with this replay origin.
+    #[must_use]
+    pub fn with_thinking_origin(mut self, origin: Option<&str>) -> Self {
+        self.thinking_origin = origin.unwrap_or_default().to_string();
+        self
     }
 }
 
@@ -41,7 +52,11 @@ where
 
         match Pin::new(&mut self.inner).poll_next(cx) {
             Poll::Ready(Some(Ok(event))) => {
-                Poll::Ready(Some(parse_sse_event_fields(&event.event, &event.data)))
+                let mut parsed = parse_sse_event_fields(&event.event, &event.data);
+                if let Ok(StreamEvent::ReasoningSignatureDelta { origin, .. }) = &mut parsed {
+                    origin.clone_from(&self.thinking_origin);
+                }
+                Poll::Ready(Some(parsed))
             }
             Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(map_event_stream_error(e)))),
             Poll::Ready(None) => Poll::Ready(None),
@@ -146,6 +161,7 @@ fn parse_content_block_delta(data: &str) -> ProviderResult<StreamEvent> {
             index: parsed.index,
             signature: parsed.delta.signature.unwrap_or_default(),
             provider: SignatureProvider::Anthropic,
+            origin: String::new(),
         }),
         other => Ok(StreamEvent::Ignored {
             kind: format!("anthropic_content_block_delta:{other}"),
@@ -844,6 +860,7 @@ data: {"type":"message_stop"}
                 index: 0,
                 signature: "abc123sig".to_string(),
                 provider: SignatureProvider::Anthropic,
+                origin: String::new(),
             }
         );
 
@@ -1064,6 +1081,7 @@ data: {"type":"message_stop"}
                 index: 0,
                 signature: "sig_mixed".to_string(),
                 provider: SignatureProvider::Anthropic,
+                origin: String::new(),
             }
         );
         assert_eq!(

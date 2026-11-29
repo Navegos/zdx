@@ -259,6 +259,8 @@ pub struct ThinkingBuilder {
     pub text: String,
     pub signature: String,
     pub signature_provider: Option<crate::providers::SignatureProvider>,
+    /// Replay origin the provider stamped on the signature (Anthropic).
+    pub signature_origin: String,
     pub replay: Option<ReplayToken>,
     pub had_delta: bool,
 }
@@ -446,6 +448,7 @@ impl AssistantTurnBuilder {
                         tb.replay = None;
                         tb.signature.clear();
                         tb.signature_provider = None;
+                        tb.signature_origin.clear();
                     }
                     let text = (!tb.text.is_empty()).then_some(tb.text);
                     blocks.push(ChatContentBlock::Reasoning(ReasoningBlock {
@@ -2056,9 +2059,7 @@ fn build_run_turn_setup(
         thinking_override.unwrap_or(config.thinking_level),
     );
     let provider_config = config.providers.get(provider);
-    let cache_ttl = crate::providers::cache::requested_cache_ttl(provider, || {
-        thread_id.is_some_and(thread_is_orchestration_role)
-    });
+    let cache_ttl = request_cache_ttl(provider, thread_id);
     let provider_ctx = ProviderBuildContext {
         model: &selection.model,
         provider,
@@ -2097,6 +2098,7 @@ fn build_run_turn_setup(
         },
         account: selection.account.as_deref(),
         cache_ttl,
+        replay_thinking: config.claude_thinking_replay,
     };
     let client = provider.build_client(&provider_ctx)?;
     let tool_ctx = turn_tool_context(
@@ -2126,6 +2128,17 @@ fn build_run_turn_setup(
         enabled_tools,
         tool_ctx,
         tool_registry,
+    })
+}
+
+/// The explicit prompt-cache TTL a request on `provider` asks for (see
+/// `cache::requested_cache_ttl`), from the run's own thread role.
+fn request_cache_ttl(
+    provider: ProviderKind,
+    thread_id: Option<&str>,
+) -> Option<crate::providers::cache::PromptCacheTtl> {
+    crate::providers::cache::requested_cache_ttl(provider, || {
+        thread_id.is_some_and(thread_is_orchestration_role)
     })
 }
 
@@ -2604,6 +2617,7 @@ impl StreamState {
                     reasoning.replay = None;
                     reasoning.signature.clear();
                     reasoning.signature_provider = None;
+                    reasoning.signature_origin.clear();
                 }
                 AssistantPart::Text(text) => {
                     if text.text.len() > RUNAWAY_TEXT_KEEP_CHARS {
@@ -3019,10 +3033,12 @@ fn handle_stream_event(
             index,
             signature,
             provider,
+            origin,
         } => {
             if let Some(tb) = state.turn.find_thinking_mut(index) {
                 tb.signature.push_str(&signature);
                 tb.signature_provider = Some(provider);
+                tb.signature_origin = origin;
             }
         }
         StreamEvent::ContentBlockCompleted { index, signature } => {
@@ -3135,7 +3151,10 @@ fn attach_part_signature(
     let model = turn.model.clone();
     let token = match provider {
         crate::providers::SignatureProvider::Gemini => ReplayToken::Gemini { signature, model },
-        crate::providers::SignatureProvider::Anthropic => ReplayToken::Anthropic { signature },
+        crate::providers::SignatureProvider::Anthropic => ReplayToken::Anthropic {
+            signature,
+            origin: String::new(),
+        },
     };
     if let Some(text_part) = turn.find_text_mut(index) {
         text_part.replay = Some(token);
@@ -3161,6 +3180,7 @@ fn start_reasoning_block(
         text: String::new(),
         signature: String::new(),
         signature_provider: None,
+        signature_origin: String::new(),
         replay,
         had_delta: false,
     });
@@ -3262,6 +3282,7 @@ fn build_reasoning_completion(turn: &mut AssistantTurnBuilder, index: usize) -> 
             },
             crate::providers::SignatureProvider::Anthropic => ReplayToken::Anthropic {
                 signature: tb.signature.clone(),
+                origin: tb.signature_origin.clone(),
             },
         });
     }
@@ -4202,6 +4223,7 @@ mod tests {
             text: text.to_string(),
             signature: String::new(),
             signature_provider: None,
+            signature_origin: String::new(),
             replay: None,
             had_delta: true,
         });
@@ -4494,8 +4516,10 @@ mod tests {
             text: body.clone(),
             signature: "sig".to_string(),
             signature_provider: Some(crate::providers::SignatureProvider::Anthropic),
+            signature_origin: String::new(),
             replay: Some(ReplayToken::Anthropic {
                 signature: "sig".to_string(),
+                origin: String::new(),
             }),
             had_delta: true,
         });
@@ -4525,6 +4549,7 @@ mod tests {
             text: "y".repeat(MAX_PERSISTED_REASONING_CHARS + 1),
             signature: String::new(),
             signature_provider: None,
+            signature_origin: String::new(),
             replay: None,
             had_delta: true,
         });
@@ -5373,8 +5398,10 @@ mod tests {
             text: "Let me inspect the project first.".to_string(),
             signature: String::new(),
             signature_provider: None,
+            signature_origin: String::new(),
             replay: Some(ReplayToken::Anthropic {
                 signature: "sig123".to_string(),
+                origin: String::new(),
             }),
             had_delta: true,
         });
@@ -5410,7 +5437,7 @@ mod tests {
                     block,
                     ChatContentBlock::Reasoning(ReasoningBlock {
                         text: Some(text),
-                        replay: Some(ReplayToken::Anthropic { signature }),
+                        replay: Some(ReplayToken::Anthropic { signature, .. }),
                     }) if text == "Let me inspect the project first." && signature == "sig123"
                 ))
                 && blocks.iter().any(|block| matches!(
@@ -5466,8 +5493,10 @@ mod tests {
             text: "Inspecting the project first.".to_string(),
             signature: String::new(),
             signature_provider: None,
+            signature_origin: String::new(),
             replay: Some(ReplayToken::Anthropic {
                 signature: "sig-r".to_string(),
+                origin: String::new(),
             }),
             had_delta: true,
         });
@@ -5510,7 +5539,7 @@ mod tests {
             b,
             ChatContentBlock::Reasoning(ReasoningBlock {
                 text: Some(text),
-                replay: Some(ReplayToken::Anthropic { signature }),
+                replay: Some(ReplayToken::Anthropic { signature, .. }),
             }) if text == "Inspecting the project first." && signature == "sig-r"
         )));
         assert!(blocks.iter().any(|b| matches!(
@@ -7520,6 +7549,7 @@ mod tests {
                 index: 0,
                 signature: "sig_reason".to_string(),
                 provider: crate::providers::SignatureProvider::Gemini,
+                origin: String::new(),
             },
             &sender,
             &mut state,
@@ -7808,6 +7838,7 @@ mod tests {
             text: "thinking".to_string(),
             signature: String::new(),
             signature_provider: None,
+            signature_origin: String::new(),
             replay: None,
             had_delta: true,
         });

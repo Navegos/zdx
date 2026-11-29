@@ -178,6 +178,7 @@ impl OpencodeGoClient {
                     thinking_effort: config.thinking_effort,
                     explicit_thinking_off: false,
                     extra_headers: session_headers,
+                    thinking_replay_identity: None,
                 }))
             }
             GoRoute::OpenAIResponses => {
