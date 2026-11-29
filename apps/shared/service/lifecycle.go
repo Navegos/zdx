@@ -295,10 +295,11 @@ func (h *Host) InstallCoordinator(program, root, generations string, force bool)
 // launch --generations GENERATIONS` (program stays the launchd job; see
 // Generation). Everything is checked before anything changes: the
 // program, and for the coordinator the program's launcher and the
-// generation `current` names (CheckGeneration). A switch between the two
-// while the engine runs has the guard of a restart unless force: the
-// running service's queues, workers, and holds live in its memory only.
-// After a switch it waits until the new engine answers on its socket.
+// generation `current` names (CheckGeneration). A reinstall over an
+// installed engine (a switch between the two, or the same mode with another
+// root) has the guard of a restart unless force: the running service's
+// queues, workers, and holds live in its memory only. It then waits until
+// the new engine answers on its socket.
 func (h *Host) InstallEngine(program, root, generations string, force bool) (string, error) {
 	if err := CheckProgram(Engine, program); err != nil {
 		return "", err
@@ -323,9 +324,16 @@ func (h *Host) InstallEngine(program, root, generations string, force bool) (str
 	if err != nil {
 		return "", err
 	}
-	switching := installed != nil && installed.Generations != generations
-	if switching {
-		if err := h.guard("switch engine", []Service{Engine}, force); err != nil {
+	// Any reinstall over an installed engine replaces its process: a mode
+	// switch, or the same mode with another root or program. Both have the
+	// guard and wait for the new engine.
+	replacing := installed != nil
+	if replacing {
+		action := "reinstall engine"
+		if installed.Generations != generations {
+			action = "switch engine"
+		}
+		if err := h.guard(action, []Service{Engine}, force); err != nil {
 			return "", err
 		}
 	}
@@ -341,7 +349,7 @@ func (h *Host) InstallEngine(program, root, generations string, force bool) (str
 	if gen != nil {
 		msg = fmt.Sprintf("Installed and started %s on the Go coordinator, generation %s (%s)", Engine, gen.ID, h.PlistPath(Engine))
 	}
-	if switching && !h.waitForEngine(oldPID, hadOld, h.Timing.EngineReady) {
+	if replacing && !h.waitForEngine(oldPID, hadOld, h.Timing.EngineReady) {
 		return "", fmt.Errorf("%s; it did not answer on its socket within %ds: see `zdx service logs engine --err`", msg, int(h.Timing.EngineReady/time.Second))
 	}
 	return msg, nil

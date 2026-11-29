@@ -169,3 +169,33 @@ func TestTheEngineSwitchIsCheckedAndGuarded(t *testing.T) {
 		t.Fatalf("%+v", c)
 	}
 }
+
+// A reinstall in the same mode with another root (the engine's process is
+// replaced) has the guard too, and an engine that never answers is
+// reported, not taken as installed and ready.
+func TestASameModeEngineReinstallIsGuardedAndWaited(t *testing.T) {
+	h, _ := testHost(t)
+	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
+	program := h.DefaultProgram()
+	exe(t, program, `case "$*" in "engine launch --help") echo launch;; *) exit 2;; esac`)
+	root := h.DefaultGenerations()
+	if _, err := h.Stage(StageOptions{Generations: root, ID: "A", Zdx: zdx, ZdxGo: zdxGo, Sign: stageSign()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Use(root, "A"); err != nil {
+		t.Fatal(err)
+	}
+	write(t, h.PlistPath(Engine), h.RenderCoordinatorPlist(program, "/elsewhere", root))
+	activeRun(t, h)
+	_, err := h.InstallCoordinator(program, h.Home, root, false)
+	var blocked *Blocked
+	if !errors.As(err, &blocked) || blocked.Action != "reinstall engine" {
+		t.Fatalf("a same-mode reinstall during a run: %v", err)
+	}
+	if l, _ := h.InstalledLaunch(Engine); l.Root != "/elsewhere" {
+		t.Fatal("a guarded reinstall rewrote the plist")
+	}
+	if _, err := h.InstallCoordinator(program, h.Home, root, true); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Fatalf("an engine that never answers: %v", err)
+	}
+}
