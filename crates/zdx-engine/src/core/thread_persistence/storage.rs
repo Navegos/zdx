@@ -891,7 +891,7 @@ impl ThreadSummary {
 }
 
 /// The canonical worker rule: a top-level thread (no `origin_kind`) that
-/// records a parent. Only `WorkerManager::create_worker` writes that shape;
+/// records a parent. Only `core::workers::write_worker_thread` writes that shape;
 /// subagent and helper runs set `origin_kind` alongside their parent.
 #[must_use]
 pub fn is_worker_lineage(origin_kind: Option<&str>, parent_thread_id: Option<&str>) -> bool {

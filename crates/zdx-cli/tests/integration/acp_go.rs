@@ -284,29 +284,11 @@ impl Harness {
             .mount(&server)
             .await;
 
-        let env = |cmd: &mut tokio::process::Command| {
-            harness_env(cmd, &home, &zdx_home, &server.uri(), bin, &root);
-        };
-        let log = zdx_home.join("engine.log");
-        let mut engine = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"));
-        env(&mut engine);
-        let engine = engine
-            .args(["--root", root.to_str().unwrap(), "engine", "serve"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        let socket = zdx_home.join("run").join("engine.sock");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !socket.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "engine never listened: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let engine =
+            crate::fixtures::start_engine_service(Path::new(bin), &zdx_home, &root, |cmd| {
+                harness_env(cmd, &home, &zdx_home, &server.uri(), bin, &root);
+            })
+            .await;
 
         let agent_log = zdx_home.join("acp.log");
         let (child, mut editor) =

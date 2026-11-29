@@ -555,8 +555,8 @@ impl ToolRegistry {
         self.register_tool(Grep);
         self.register_tool(Glob);
         // Orchestrator thread controls: unbound stubs so schemas and tool-name
-        // validation exist everywhere; the engine service rebinds them
-        // to its live WorkerManager via `register_boxed`.
+        // validation exist everywhere; a coordinator turn replaces them with
+        // remote ones (`OrchestratorTool::remote`).
         for tool in orchestrator::OrchestratorTool::stubs() {
             self.register_tool(tool);
         }

@@ -72,11 +72,10 @@ impl From<&ExecOptions> for AgentOptions {
             activity_parent_thread_id: opts.activity_parent_thread_id.clone(),
             activity_subagent_name: opts.activity_subagent_name.clone(),
             tool_timeout: opts.tool_timeout,
-            steer: opts.steer_file.clone().map(|path| {
-                zdx_engine::core::steer::SteerSource::File(std::sync::Arc::new(
-                    zdx_engine::core::steer::SteerFile::new(path),
-                ))
-            }),
+            steer: opts
+                .steer_file
+                .clone()
+                .map(|path| std::sync::Arc::new(zdx_engine::core::steer::SteerFile::new(path))),
             run_lease: None,
         }
     }

@@ -1,14 +1,12 @@
 //! The command operations of `zdx engine thread-op` that a Go coordinator
 //! relays (`reset_thread`, `set_chat_model`, `topic_start`, `btw_seed`,
-//! `thread_root`): each reply is the one the engine service gives for the
-//! same request on the same files.
+//! `thread_root`, refusals of `generate`, the artifact and monitor views):
+//! their replies and writes on synthetic files.
 
 use std::fs;
-use std::io::{BufRead as _, BufReader, Write as _};
-use std::os::unix::net::UnixStream;
+use std::io::Write as _;
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -41,52 +39,6 @@ fn thread_op(home: &Path, root: &Path, line: &Value) -> Value {
     serde_json::from_slice(&out.stdout).unwrap()
 }
 
-struct Service(Child);
-
-impl Drop for Service {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn start_service(home: &Path, root: &Path) -> Service {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_zdx"));
-    isolated(&mut command, home);
-    let child = command
-        .current_dir(root)
-        .args(["--root", root.to_str().unwrap()])
-        .args(["engine", "serve"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(home.join("service.log")).unwrap())
-        .spawn()
-        .unwrap();
-    let service = Service(child);
-    let started = Instant::now();
-    while UnixStream::connect(socket(home)).is_err() {
-        assert!(
-            started.elapsed() < Duration::from_secs(30),
-            "service never listened: {}",
-            fs::read_to_string(home.join("service.log")).unwrap_or_default()
-        );
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    service
-}
-
-fn socket(home: &Path) -> std::path::PathBuf {
-    home.join("run").join("engine.sock")
-}
-
-fn service_call(home: &Path, line: &Value) -> Value {
-    let mut stream = UnixStream::connect(socket(home)).unwrap();
-    writeln!(stream, "{line}").unwrap();
-    let mut reply = String::new();
-    BufReader::new(stream).read_line(&mut reply).unwrap();
-    serde_json::from_str(&reply).unwrap()
-}
-
 fn write_thread(home: &Path, id: &str, meta: &Value) {
     let dir = home.join("threads");
     fs::create_dir_all(&dir).unwrap();
@@ -102,12 +54,11 @@ fn write_thread(home: &Path, id: &str, meta: &Value) {
     .unwrap();
 }
 
-/// The same request lines to the engine service and to `thread-op`, on the
-/// same home: identical replies for the read-only operations and refusals,
-/// the same writes for `set_chat_model` and `reset_thread`.
-#[allow(clippy::too_many_lines)] // one parity table checked end to end
+/// `thread-op` answers the read-only operations and refusals with their
+/// codes, and writes `set_chat_model` and `reset_thread`.
+#[allow(clippy::too_many_lines)] // one table checked end to end
 #[test]
-fn test_thread_op_answers_the_command_ops_as_the_service() {
+fn test_thread_op_answers_the_command_ops() {
     let home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let home = home.path();
@@ -125,14 +76,7 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
         &json!({"root_path": root, "model_override": "mode:swift"}),
     );
     write_thread(home, "gone-mode", &json!({"model_override": "mode:gone"}));
-    let _service = start_service(home, root);
-
-    let same = |line: Value| {
-        let from_service = service_call(home, &line);
-        let from_runner = thread_op(home, root, &line);
-        assert_eq!(from_runner, from_service, "{line}");
-        from_service
-    };
+    let same = |line: Value| thread_op(home, root, &line);
 
     let seed = same(json!({"op":"btw_seed","thread_id":source,"question":"why?"}));
     assert_eq!(seed["reply"], "text", "{seed}");
@@ -193,7 +137,7 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
         assert_eq!(same(refused.clone())["code"], code, "{refused}");
     }
 
-    // The artifact and monitor views, as the service builds them.
+    // The artifact and monitor views.
     let artifacts = same(json!({"op":"artifacts_list","thread_id":source}));
     assert_eq!(artifacts["reply"], "view", "{artifacts}");
     for refused in [
@@ -212,56 +156,27 @@ fn test_thread_op_answers_the_command_ops_as_the_service() {
     );
     same(json!({"op":"workspaces"}));
     same(json!({"op":"active_agents"}));
-    let snapshot = |reply: Value| {
-        let mut keys: Vec<String> = reply["body"].as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        (
-            reply["reply"].clone(),
-            keys,
-            reply["body"]["config"].clone(),
-        )
-    };
-    let line = json!({"op":"monitor_snapshot"});
-    assert_eq!(
-        snapshot(thread_op(home, root, &line)),
-        snapshot(service_call(home, &line))
-    );
+    let snapshot = same(json!({"op":"monitor_snapshot"}));
+    assert_eq!(snapshot["reply"], "view", "{snapshot}");
 
     let undefined = same(json!({"op":"set_chat_model","root":root,"model":"mode:gone"}));
     assert_eq!(undefined["code"], "invalid", "{undefined}");
     assert!(!root.join(".zdx").exists());
 
-    // Writes: each side on its own copy, then the results compared. The
-    // `.zdx` directory makes the root a project, so the default goes to its
-    // workspace config.
+    // Writes. The `.zdx` directory makes the root a project, so the default
+    // goes to its workspace config.
     fs::create_dir_all(root.join(".zdx")).unwrap();
     let config = root.join(".zdx").join("config.toml");
-    let set = json!({"op":"set_chat_model","root":root,"model":"anthropic:claude-opus-5-5@high"});
-    let from_runner = thread_op(home, root, &set);
+    let set =
+        same(json!({"op":"set_chat_model","root":root,"model":"anthropic:claude-opus-5-5@high"}));
+    assert_eq!(set["reply"], "chat_model", "{set}");
     let written = fs::read_to_string(&config).unwrap();
-    fs::remove_file(&config).unwrap();
-    let from_service = service_call(home, &set);
-    assert_eq!(from_runner, from_service);
-    assert_eq!(from_runner["reply"], "chat_model", "{from_runner}");
-    assert_eq!(fs::read_to_string(&config).unwrap(), written);
     assert!(written.contains("claude-opus-5-5"), "{written}");
 
     write_thread(home, "telegram-7", &json!({}));
-    write_thread(home, "telegram-8", &json!({}));
-    let from_runner = thread_op(
-        home,
-        root,
-        &json!({"op":"reset_thread","thread_id":"telegram-7"}),
-    );
-    let from_service = service_call(home, &json!({"op":"reset_thread","thread_id":"telegram-8"}));
-    assert_eq!(from_runner, from_service);
-    assert_eq!(from_runner["reply"], "ok", "{from_runner}");
-    for id in ["telegram-7", "telegram-8"] {
-        assert!(
-            !home.join("threads").join(format!("{id}.jsonl")).exists(),
-            "{id}"
-        );
-    }
+    let reset = same(json!({"op":"reset_thread","thread_id":"telegram-7"}));
+    assert_eq!(reset["reply"], "ok", "{reset}");
+    assert!(!home.join("threads").join("telegram-7.jsonl").exists());
     assert!(
         home.join("threads")
             .join(format!("{source}.jsonl"))

@@ -1,13 +1,9 @@
 //! Read-only views of saved state for chat surfaces (the Mini App): the
 //! exact JSON bodies of its API routes, built in Rust so no surface
 //! re-derives them. The bodies are plain engine functions
-//! ([`super::view_bodies::EngineViews`]). The service serves them through a
-//! [`ViewProvider`] that the `zdx` binary installs (`zdx engine
-//! serve`); the gateway's Mini App routes read them over the socket, and
-//! `zdx views` is their CLI twin.
-
-use std::future::Future;
-use std::pin::Pin;
+//! ([`super::view_bodies::EngineViews`]). The Go coordinator answers them
+//! over the socket through `zdx engine thread-op`; the gateway's Mini App
+//! routes read them there, and `zdx views` is their CLI twin.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -93,45 +89,13 @@ pub struct ViewError {
     pub message: String,
 }
 
-pub type ViewFuture = Pin<Box<dyn Future<Output = Result<ViewOutput, ViewError>> + Send>>;
-
-/// Builds views. [`EngineViews`] is the implementation; the trait keeps the
-/// service independent of how bodies are built.
-pub trait ViewProvider: Send + Sync {
-    fn view(&self, request: ViewRequest) -> ViewFuture;
-    /// The root the views read config, usage, and the Git fallback from.
-    fn root(&self) -> &std::path::Path;
-}
-
-/// The capability each view needs (`StatusReport::capabilities`).
-#[must_use]
-pub fn capability(request: &ViewRequest) -> &'static str {
-    match request {
-        ViewRequest::ThreadsList { .. }
-        | ViewRequest::ThreadView { .. }
-        | ViewRequest::ThreadTrajectory { .. }
-        | ViewRequest::ThreadWorkers { .. } => super::protocol::CAPABILITY_THREAD_VIEWS,
-        ViewRequest::ArtifactsList { .. }
-        | ViewRequest::ArtifactResolve { .. }
-        | ViewRequest::ArtifactVersion { .. }
-        | ViewRequest::ArtifactCanonical { .. } => super::protocol::CAPABILITY_ARTIFACT_VIEWS,
-        ViewRequest::MonitorSnapshot
-        | ViewRequest::ActiveAgents
-        | ViewRequest::Workspaces
-        | ViewRequest::UsageReport { .. } => super::protocol::CAPABILITY_MONITOR_VIEWS,
-        ViewRequest::ThreadRoot { .. } => super::protocol::CAPABILITY_THREAD_ROOT,
-        ViewRequest::ThreadContext { .. } => super::protocol::CAPABILITY_THREAD_CONTEXT,
-    }
-}
-
-impl ViewProvider for EngineViews {
-    fn root(&self) -> &std::path::Path {
-        EngineViews::root(self)
-    }
-
-    fn view(&self, request: ViewRequest) -> ViewFuture {
-        let views = self.clone();
-        Box::pin(async move { build(&views, request).await })
+impl EngineViews {
+    /// Answers one view request.
+    ///
+    /// # Errors
+    /// A coded refusal, as the matching HTTP route answers it.
+    pub async fn view(&self, request: ViewRequest) -> Result<ViewOutput, ViewError> {
+        build(self, request).await
     }
 }
 

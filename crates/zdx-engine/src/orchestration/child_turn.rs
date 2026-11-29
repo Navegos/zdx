@@ -46,7 +46,7 @@ use super::turns::{OrdinaryClient, OrdinaryTurn, ProfileTurn, run_ordinary, run_
 use super::updates::InputImage;
 use crate::core::agent::{AgentEventTx, create_event_channel};
 use crate::core::events::{AgentEvent, ToolOutput};
-use crate::core::steer::{SteerFile, SteerSource};
+use crate::core::steer::SteerFile;
 use crate::core::thread_lease::ThreadRunLease;
 use crate::core::thread_persistence::ThreadEvent;
 use crate::core::workers::WorkerSnapshot;
@@ -550,7 +550,7 @@ async fn run_child(
     cancel: CancellationToken,
     lease: Arc<ThreadRunLease>,
 ) {
-    let steer = SteerSource::File(Arc::new(SteerFile::new(args.steer_file.clone())));
+    let steer = Arc::new(SteerFile::new(args.steer_file.clone()));
     if let Some(workers) = input.profile {
         let controls: Arc<dyn RemoteThreadControls> = ServiceControls::start();
         let mut registry = crate::tools::ToolRegistry::builtins();

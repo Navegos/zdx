@@ -58,110 +58,6 @@ pub enum Delivery {
     Steer,
 }
 
-/// Protocol revision this service speaks; [`StatusReport::protocol`].
-pub const PROTOCOL_VERSION: u32 = 2;
-
-/// Features a client may rely on, named in [`StatusReport::capabilities`].
-/// A name is listed only once its feature ships: an older service ignores
-/// unknown fields of a known op, so clients check the name, not the version.
-pub const CAPABILITIES: &[&str] = &[
-    CAPABILITY_ORDINARY_SUBMIT,
-    CAPABILITY_UPDATE_THREAD,
-    CAPABILITY_RECORD_DELIVERY,
-    CAPABILITY_RESET_THREAD,
-    CAPABILITY_RESOLVE_THREAD,
-    CAPABILITY_COMPOSE_USER_TEXT,
-    CAPABILITY_REPLY_PARTS,
-    CAPABILITY_RERUN,
-    CAPABILITY_PREPARE_IMAGE,
-    CAPABILITY_TRANSCRIBE_AUDIO,
-    CAPABILITY_HOLD_TOKENS,
-    CAPABILITY_FEEDBACK_SUBMIT,
-    CAPABILITY_PREPARE_PHOTO,
-    CAPABILITY_TOUCHED_WORKERS,
-    CAPABILITY_WORKER_MIRROR_ROUTE,
-    CAPABILITY_GENERATE,
-    CAPABILITY_BTW_SEED,
-    CAPABILITY_TOPIC_START,
-    CAPABILITY_CATALOG,
-    CAPABILITY_SET_CHAT_MODEL,
-    CAPABILITY_CHAT_SUBMIT,
-    CAPABILITY_ACP_SUBMIT,
-    CAPABILITY_REOPEN_THREAD,
-    CAPABILITY_SUBSCRIBE_THREAD,
-];
-
-/// `Submit::ordinary`: ordinary agent threads run in the service.
-pub const CAPABILITY_ORDINARY_SUBMIT: &str = "ordinary_submit";
-/// `Submit::chat`: an ordinary turn of an interactive terminal chat.
-pub const CAPABILITY_CHAT_SUBMIT: &str = "chat_submit";
-/// [`Submit::acp`].
-pub const CAPABILITY_ACP_SUBMIT: &str = "acp_submit";
-/// `catalog` `{kind:"reopen"}`: whether an interactive client may reopen a
-/// thread ([`super::catalog::reopen`]).
-pub const CAPABILITY_REOPEN_THREAD: &str = "reopen_thread";
-/// `Request::Subscribe::thread_id`: one thread's events only.
-pub const CAPABILITY_SUBSCRIBE_THREAD: &str = "subscribe_thread";
-/// [`Request::UpdateThread`].
-pub const CAPABILITY_UPDATE_THREAD: &str = "update_thread";
-/// [`Request::RecordDelivery`].
-pub const CAPABILITY_RECORD_DELIVERY: &str = "record_delivery";
-/// [`Request::ResetThread`].
-pub const CAPABILITY_RESET_THREAD: &str = "reset_thread";
-/// [`Request::ResolveThread`].
-pub const CAPABILITY_RESOLVE_THREAD: &str = "resolve_thread";
-/// [`Request::ComposeUserText`].
-pub const CAPABILITY_COMPOSE_USER_TEXT: &str = "compose_user_text";
-/// [`Request::ReplyParts`].
-pub const CAPABILITY_REPLY_PARTS: &str = "reply_parts";
-/// `Submit::rerun`.
-pub const CAPABILITY_RERUN: &str = "rerun";
-/// [`Request::PrepareImage`].
-pub const CAPABILITY_PREPARE_IMAGE: &str = "prepare_image";
-/// [`Request::TranscribeAudio`].
-pub const CAPABILITY_TRANSCRIBE_AUDIO: &str = "transcribe_audio";
-/// Holds bound to their owner: one renderer at a time, holder tokens on
-/// `release` and `record_delivery`, and replay of an undelivered reply.
-pub const CAPABILITY_HOLD_TOKENS: &str = "hold_tokens";
-/// [`Request::PreparePhoto`].
-pub const CAPABILITY_PREPARE_PHOTO: &str = "prepare_photo";
-/// `turn_ended.touched_workers`.
-pub const CAPABILITY_TOUCHED_WORKERS: &str = "touched_workers";
-/// `WorkerSnapshot.mirror`: a worker's legacy mirror topic as
-/// `{chat, topic, thread_id}`.
-pub const CAPABILITY_WORKER_MIRROR_ROUTE: &str = "worker_mirror_route";
-/// [`Request::Generate`].
-pub const CAPABILITY_GENERATE: &str = "generate";
-/// [`Request::BtwSeed`].
-pub const CAPABILITY_BTW_SEED: &str = "btw_seed";
-/// [`Request::TopicStart`].
-pub const CAPABILITY_TOPIC_START: &str = "topic_start";
-/// [`Request::Catalog`].
-pub const CAPABILITY_CATALOG: &str = "catalog";
-/// [`Request::SetChatModel`].
-pub const CAPABILITY_SET_CHAT_MODEL: &str = "set_chat_model";
-/// [`Request::FeedbackSubmit`].
-pub const CAPABILITY_FEEDBACK_SUBMIT: &str = "feedback_submit";
-/// Thread views ([`super::views::ViewRequest`]): list, thread, trajectory,
-/// workers. Listed only when the service has a view provider.
-pub const CAPABILITY_THREAD_VIEWS: &str = "thread_views";
-/// Artifact views: list, resolve, version, canonical image.
-pub const CAPABILITY_ARTIFACT_VIEWS: &str = "artifact_views";
-/// Monitor views: snapshot, active agents, workspaces, usage.
-pub const CAPABILITY_MONITOR_VIEWS: &str = "monitor_views";
-/// The `thread_root` view: a thread's stored root and the views root.
-pub const CAPABILITY_THREAD_ROOT: &str = "thread_root";
-/// The `thread_context` view: a thread's last recorded context use.
-pub const CAPABILITY_THREAD_CONTEXT: &str = "thread_context";
-/// Every view capability, listed together when a provider is installed.
-pub const VIEW_CAPABILITIES: &[&str] = &[
-    CAPABILITY_THREAD_VIEWS,
-    CAPABILITY_ARTIFACT_VIEWS,
-    CAPABILITY_MONITOR_VIEWS,
-    CAPABILITY_THREAD_ROOT,
-    CAPABILITY_THREAD_CONTEXT,
-];
-
 /// One message for a thread the service runs: a persistent-profile thread,
 /// or with `ordinary` an ordinary agent thread.
 // Independent wire flags; clients send each one on its own.
@@ -473,10 +369,11 @@ pub enum ErrorCode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StatusReport {
-    /// [`PROTOCOL_VERSION`] of the service; 1 when it predates the field.
+    /// The protocol revision of the service; 1 when it predates the field.
     #[serde(default = "protocol_v1")]
     pub protocol: u32,
-    /// [`CAPABILITIES`] of the service; empty when it predates the field.
+    /// The features the service ships, by name; empty when it predates the
+    /// field.
     #[serde(default)]
     pub capabilities: Vec<String>,
     /// No thread has a turn queued, running, or held, no worker is running

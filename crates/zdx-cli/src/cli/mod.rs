@@ -487,9 +487,6 @@ enum Commands {
 
 #[derive(clap::Subcommand)]
 enum EngineCommands {
-    /// Run the service: it owns persistent-profile threads and their workers,
-    /// and continues a thread when one of its workers finishes
-    Serve,
     /// Internal: run one chat turn for a Go coordinator, with the lease it
     /// passes as a descriptor (SPEC §18 Chat turn runner)
     #[command(hide = true)]
@@ -2350,7 +2347,6 @@ async fn dispatch_memory(command: MemoryCommands, context: &DispatchContext<'_>)
 async fn dispatch_engine(command: EngineCommands, context: &DispatchContext<'_>) -> Result<()> {
     let root_path = resolve_root(context.root, context.worktree_id)?;
     match command {
-        EngineCommands::Serve => commands::engine::serve(&root_path).await,
         EngineCommands::Launch { generations } => {
             commands::engine::launch(&root_path, &generations)
         }

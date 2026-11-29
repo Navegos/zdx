@@ -6,7 +6,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -215,37 +214,16 @@ async fn test_subscription_cache_ttl_follows_the_thread_role() {
 /// An orchestrator turn runs in the engine service and asks for one hour.
 #[tokio::test]
 async fn test_subscription_orchestrator_turn_asks_for_one_hour() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let (mock_server, captured) = capturing_provider().await;
     let zdx_home = subscription_home(&mock_server.uri());
     let root = TempDir::new().unwrap();
 
     let log = zdx_home.path().join("service.log");
-    let mut service = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"))
-        .env("ZDX_HOME", zdx_home.path())
-        .current_dir(root.path())
-        .args(["--root", root.path().to_str().unwrap()])
-        .args(["engine", "serve"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&log).unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn zdx engine serve");
-    let socket = zdx_home.path().join("run").join("engine.sock");
-    let mut waited = Duration::ZERO;
-    while !socket.exists() {
-        assert!(
-            waited < Duration::from_secs(30),
-            "service never listened: {}",
-            fs::read_to_string(&log).unwrap_or_default()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        waited += Duration::from_millis(100);
-    }
+    let mut service =
+        crate::fixtures::start_engine_service(&go, zdx_home.path(), root.path(), |_| {}).await;
 
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())

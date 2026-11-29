@@ -1,60 +1,18 @@
-//! `zdx engine`: the engine service (`serve`) and its command-line
-//! client (`send`, `status`, `cancel`). Thin wrappers over
+//! `zdx engine`: the command-line client of the engine service (`send`,
+//! `status`, `cancel`), its launcher (`launch`), and the internal commands
+//! the Go coordinator runs (`chat-turn`, `thread-op`). Thin wrappers over
 //! `zdx_engine::orchestration`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use zdx_engine::core::interrupt;
 use zdx_engine::orchestration::client::{EngineClient, ok};
 use zdx_engine::orchestration::protocol::{
-    Event, Follow, Reply, Request, Route, StatusReport, Submit, socket_path,
+    Event, Follow, Reply, Request, Route, StatusReport, Submit,
 };
 use zdx_engine::orchestration::updates::InputImage;
-use zdx_engine::orchestration::{Engine, server};
-
-const SERVICE_NAME: &str = "engine";
-
-/// Runs the service until interrupted. Workers it started stop with it.
-///
-/// # Errors
-/// Returns an error when another instance runs or the socket cannot be bound.
-pub async fn serve(root: &Path) -> Result<()> {
-    zdx_engine::pidfile::ensure_unique(SERVICE_NAME)?;
-    let _pid_guard = zdx_engine::pidfile::write(SERVICE_NAME).context("write engine PID file")?;
-    if std::env::var(zdx_engine::service::SUPERVISOR_ENV).as_deref() == Ok("launchd")
-        && let Err(err) = zdx_engine::pidfile::mark_supervised(SERVICE_NAME)
-    {
-        tracing::warn!(err = %format!("{err:#}"), "Failed to mark engine as launchd-supervised");
-    }
-    let socket = socket_path();
-    let config = zdx_engine::config::Config::load_layered(
-        &zdx_engine::config::paths::config_layer_paths_for(root),
-    )
-    .context("load config")?;
-    let engine = Engine::start(&config.workers);
-    engine.install_views(Arc::new(
-        zdx_engine::orchestration::views::EngineViews::in_service(
-            root.to_path_buf(),
-            Arc::clone(engine.workers()),
-        ),
-    ));
-    tracing::info!(
-        root = %root.display(),
-        "Engine service started"
-    );
-    let result = tokio::select! {
-        result = server::serve(engine, socket.clone()) => result,
-        () = interrupt::wait_for_interrupt() => {
-            tracing::info!("Engine service stopping");
-            Ok(())
-        }
-    };
-    let _ = std::fs::remove_file(&socket);
-    result
-}
 
 /// `zdx engine chat-turn` (internal): one chat turn for a Go coordinator,
 /// then its background commands (moved and `background: true`). Contract:
@@ -135,7 +93,7 @@ pub async fn thread_op(
 ) -> Result<()> {
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
-    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _, ViewRequest};
+    use zdx_engine::orchestration::views::{EngineViews, ViewRequest};
     use zdx_engine::orchestration::{catalog, helpers, thread_ops};
 
     anyhow::ensure!(
@@ -714,7 +672,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 /// # Errors
 /// Returns an error when the request is not a view or is refused.
 pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
-    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _};
+    use zdx_engine::orchestration::views::EngineViews;
 
     let text = if file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin()).context("read stdin")?
@@ -750,7 +708,7 @@ pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
 ///
 /// The coordinator is a child, not an exec: this process stays the launchd
 /// job, so macOS privacy (TCC) grants keep naming this binary's stable path
-/// for every turn the coordinator runs, as for `zdx engine serve`. A new
+/// for every turn the coordinator runs. A new
 /// generation's path never becomes the responsible process. SIGTERM,
 /// SIGINT, and SIGHUP are passed on to the coordinator; its exit status is
 /// this process's.

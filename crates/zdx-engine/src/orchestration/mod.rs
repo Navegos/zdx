@@ -1,11 +1,12 @@
 //! Shared orchestration: persistent-profile threads that delegate to worker
 //! threads and continue when a worker finishes.
 //!
-//! One long-lived process (`zdx engine serve`, the `engine`
-//! service) hosts the [`runtime::Engine`]: it owns the worker
-//! processes, the per-thread queues, and every turn of a persistent-profile
-//! thread. The CLI and the Telegram bot are clients over the Unix socket in
-//! [`protocol`]. Overview: `docs/ARCHITECTURE.md`, Engine Service.
+//! The engine service is the Go coordinator (`zdx-go coordinator`): it owns
+//! the workers, the per-thread queues, and every turn. It runs each turn in a
+//! Rust child (`zdx engine chat-turn`, [`child_turn`]) and asks Rust for
+//! thread operations (`zdx engine thread-op`, [`coordinator_ops`]). The CLI
+//! and the Telegram bot are clients over the Unix socket in [`protocol`].
+//! Overview: `docs/ARCHITECTURE.md`, Engine Service.
 
 pub(crate) mod bounded;
 pub mod catalog;
@@ -17,8 +18,6 @@ pub mod helpers;
 pub mod media;
 pub mod prompt;
 pub mod protocol;
-pub mod runtime;
-pub mod server;
 pub mod thread_ops;
 pub mod turns;
 pub mod updates;
@@ -27,7 +26,6 @@ pub mod views;
 
 use anyhow::{Result, bail};
 pub use client::EngineClient;
-pub use runtime::{CancelTarget, Engine};
 pub use turns::ACTIVITY_KIND;
 
 /// Refuses a direct run (exec, chat, resume) on a persistent-profile thread:

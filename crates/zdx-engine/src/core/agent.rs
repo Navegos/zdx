@@ -62,7 +62,7 @@ pub struct AgentOptions {
     pub tool_timeout: Option<Duration>,
     /// Steers for this run, taken at safe points (after a tool round, before
     /// the next model request). `None`: the run takes no steers.
-    pub steer: Option<crate::core::steer::SteerSource>,
+    pub steer: Option<std::sync::Arc<crate::core::steer::SteerFile>>,
     /// The thread's run lease, taken by the caller before it recorded the
     /// user message. A turn on a thread without its lease takes one itself,
     /// and is refused when another run holds it.
@@ -1596,7 +1596,7 @@ async fn run_turn_inner(
 ) -> RunTurnResult {
     // Every exit closes the steer source; the explicit closes below run before
     // the terminal event, so an owner reacting to it sees the source closed.
-    let _steer_close = crate::core::steer::CloseOnDrop(options.steer.as_ref());
+    let _steer_close = crate::core::steer::CloseOnDrop(options.steer.as_deref());
     // A persistent-profile thread has one writer: the engine service.
     // Any other run on it would interleave with the service's turns.
     if let Some(thread_id) = thread_id
@@ -1918,7 +1918,7 @@ async fn run_turn_inner(
                 cancel,
                 initial_message_count,
                 run_guard.as_deref(),
-                options.steer.as_ref(),
+                options.steer.as_deref(),
             )
             .await
             .map_err(|e| (e, messages.clone()))?;
@@ -3358,7 +3358,7 @@ fn close_steer(options: &AgentOptions) {
 /// of the running turn (reasoning replay, trajectories, replay notes).
 fn inject_steers(
     messages: &mut Vec<ChatMessage>,
-    steer: Option<&crate::core::steer::SteerSource>,
+    steer: Option<&crate::core::steer::SteerFile>,
     sender: &EventSender,
 ) -> usize {
     let Some(source) = steer else {
@@ -3389,7 +3389,7 @@ async fn process_tool_turn(
     cancel: Option<&CancellationToken>,
     prior_message_count: usize,
     run_guard: Option<&crate::agent_activity::RunGuard>,
-    steer: Option<&crate::core::steer::SteerSource>,
+    steer: Option<&crate::core::steer::SteerFile>,
 ) -> TurnResult<ToolTurnStats> {
     let finalized = std::mem::take(turn).finalize();
     let executable_count = finalized.executable.len();
@@ -7683,7 +7683,7 @@ mod tests {
     async fn pending_steers_join_the_turn_after_the_tool_round() {
         use std::collections::HashSet;
 
-        use crate::core::steer::{SOURCE_USER, SteerInbox, SteerItem, SteerSource};
+        use crate::core::steer::SteerFile;
         use crate::tools::{ToolContext, ToolRegistry};
 
         let (tx, mut rx) = create_event_channel();
@@ -7720,15 +7720,10 @@ mod tests {
             tool_ctx: ToolContext::new(std::path::PathBuf::from("."), None),
             tool_registry: ToolRegistry::builtins(),
         };
-        let inbox = SteerInbox::new();
-        inbox
-            .try_push(SteerItem {
-                id: "s1".to_string(),
-                source: SOURCE_USER.to_string(),
-                text: "use the other file".to_string(),
-            })
-            .unwrap();
-        let source = SteerSource::Inbox(inbox.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("steer.jsonl");
+        crate::core::steer::append_steer_line(&path, 1, "use the other file").unwrap();
+        let source = SteerFile::new(path.clone());
 
         let mut messages = vec![ChatMessage::user("first turn")];
         let stats = process_tool_turn(
@@ -7754,7 +7749,7 @@ mod tests {
         while let Ok(event) = rx.try_recv() {
             match &*event {
                 AgentEvent::UserMessageInjected { id, text, .. } => {
-                    injected = id == "s1" && text == "use the other file";
+                    injected = id == "1" && text == "use the other file";
                 }
                 AgentEvent::TurnCheckpoint { messages, .. } => {
                     checkpoint_has_steer = messages.last().is_some_and(ChatMessage::is_steer);
@@ -7764,13 +7759,7 @@ mod tests {
         }
         assert!(injected && checkpoint_has_steer);
 
-        inbox
-            .try_push(SteerItem {
-                id: "s2".to_string(),
-                source: SOURCE_USER.to_string(),
-                text: "late".to_string(),
-            })
-            .unwrap();
+        crate::core::steer::append_steer_line(&path, 2, "late").unwrap();
         source.close();
         let stats = process_tool_turn(
             &mut messages,
@@ -7785,7 +7774,6 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(stats.steered, 0, "a closed source adds nothing");
-        assert_eq!(inbox.drain_unread().len(), 1, "left for the owner");
     }
 
     /// Provider errors after a partial run carry the run-entry

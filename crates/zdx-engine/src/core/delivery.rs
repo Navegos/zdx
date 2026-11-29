@@ -215,14 +215,6 @@ impl DeliveryRecord {
         self.items.iter().any(DeliveryItem::is_problem)
     }
 
-    /// Whether any item is still pending.
-    #[must_use]
-    pub fn has_pending(&self) -> bool {
-        self.items
-            .iter()
-            .any(|item| item.status == DeliveryStatus::Pending)
-    }
-
     /// This record (same id) with every pending item `unknown`: the
     /// delivering client went away mid-delivery, so nothing is resent.
     #[must_use]

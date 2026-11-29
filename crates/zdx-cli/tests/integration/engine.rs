@@ -2,7 +2,6 @@
 //! that only the service runs turns on a persistent-profile thread.
 
 use std::fs;
-use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,20 +11,15 @@ use wiremock::{Mock, MockServer, Request};
 
 use crate::fixtures::{MOCK_MODEL, sse_response, text_sse};
 
-fn can_bind_localhost() -> bool {
-    std::net::TcpListener::bind("127.0.0.1:0").is_ok()
-}
-
 /// A message sent with `--wait` runs one turn of the built-in orchestrator in
 /// the service and prints its events until the thread settles. The thread
 /// then belongs to the service: `exec` refuses it, and `status` reports it.
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn test_orchestrator_send_wait_runs_the_turn_in_the_service() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -41,31 +35,12 @@ async fn test_orchestrator_send_wait_runs_the_turn_in_the_service() {
         .mount(&mock_server)
         .await;
 
-    let log = zdx_home.path().join("service.log");
-    let mut service = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"))
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .current_dir(root.path())
-        .args(["--root", root.path().to_str().unwrap()])
-        .args(["engine", "serve"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&log).unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn zdx engine serve");
-    let socket = zdx_home.path().join("run").join("engine.sock");
-    let mut waited = Duration::ZERO;
-    while !socket.exists() {
-        assert!(
-            waited < Duration::from_secs(30),
-            "service never listened: {}",
-            fs::read_to_string(&log).unwrap_or_default()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        waited += Duration::from_millis(100);
-    }
+    let mut service =
+        crate::fixtures::start_engine_service(&go, zdx_home.path(), root.path(), |cmd| {
+            cmd.env("ANTHROPIC_API_KEY", "test-api-key")
+                .env("ANTHROPIC_BASE_URL", mock_server.uri());
+        })
+        .await;
 
     let output = crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())
@@ -153,7 +128,6 @@ async fn test_orchestrator_send_wait_runs_the_turn_in_the_service() {
     let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
     assert_eq!(status["settled"], true);
     assert_eq!(status["threads"][0]["thread_id"], "issue-1");
-    assert_eq!(status["threads"][0]["profile"], "orchestrator");
     assert_eq!(status["threads"][0]["state"], "idle");
 
     service.kill().await.unwrap();
@@ -418,40 +392,20 @@ fn test_thread_context_view_reports_the_last_reading_and_unknowns() {
     }
 }
 
-/// Starts `zdx engine serve` against a mock Anthropic endpoint and waits
+/// Starts the engine service against a mock Anthropic endpoint and waits
 /// until its socket listens.
 async fn start_service(
+    go: &std::path::Path,
     zdx_home: &TempDir,
     root: &TempDir,
     mock_server: &MockServer,
 ) -> tokio::process::Child {
-    let log = zdx_home.path().join("service.log");
-    let service = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"))
-        .env("ZDX_HOME", zdx_home.path())
-        .env("HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .current_dir(root.path())
-        .args(["--root", root.path().to_str().unwrap()])
-        .args(["engine", "serve"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(fs::File::create(&log).unwrap())
-        .kill_on_drop(true)
-        .spawn()
-        .expect("spawn zdx engine serve");
-    let socket = zdx_home.path().join("run").join("engine.sock");
-    let mut waited = Duration::ZERO;
-    while !socket.exists() {
-        assert!(
-            waited < Duration::from_secs(30),
-            "service never listened: {}",
-            fs::read_to_string(&log).unwrap_or_default()
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        waited += Duration::from_millis(100);
-    }
-    service
+    crate::fixtures::start_engine_service(go, zdx_home.path(), root.path(), |cmd| {
+        cmd.env("HOME", zdx_home.path())
+            .env("ANTHROPIC_API_KEY", "test-api-key")
+            .env("ANTHROPIC_BASE_URL", mock_server.uri());
+    })
+    .await
 }
 
 /// `--ordinary` runs a Telegram topic's agent turn in the service: every
@@ -461,10 +415,9 @@ async fn start_service(
 #[allow(clippy::too_many_lines)] // one flow checked end to end
 #[tokio::test]
 async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -480,7 +433,7 @@ async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
         .expect(1)
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
 
     let status = crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())
@@ -596,7 +549,7 @@ async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
         .args(["engine", "send", "--thread", thread, "-p", "as profile"])
         .assert()
         .failure()
-        .stderr(predicates::str::contains("ordinary"));
+        .stderr(predicates::str::contains("not a persistent-profile"));
 
     // Views come from the service (its status lists them) with the Mini App
     // route bodies.
@@ -718,10 +671,9 @@ async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
 /// CLI applies the same operation itself.
 #[tokio::test]
 async fn test_thread_writes_go_through_the_running_service() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -730,7 +682,7 @@ async fn test_thread_writes_go_through_the_running_service() {
         .respond_with(sse_response(&text_sse("SLOW")).set_delay(Duration::from_secs(4)))
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
     let thread = "telegram--100-topic-9";
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())
@@ -808,6 +760,60 @@ fn hold_run_lease(zdx_home: &TempDir, thread: &str) -> fs::File {
     file
 }
 
+/// `zdx exec` on a thread whose run lease another holder has is refused
+/// before it writes anything or calls a model.
+#[test]
+fn test_exec_refuses_a_thread_another_run_holds() {
+    let zdx_home = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let thread = "telegram--100-topic-9";
+    let thread_file = zdx_home
+        .path()
+        .join("threads")
+        .join(format!("{thread}.jsonl"));
+    fs::create_dir_all(thread_file.parent().unwrap()).unwrap();
+    let meta = serde_json::json!({
+        "type": "meta", "schema_version": 1, "ts": "2026-01-01T00:00:00Z",
+        "root_path": root.path(), "model_override": MOCK_MODEL,
+    });
+    fs::write(&thread_file, format!("{meta}\n")).unwrap();
+    let before = fs::read_to_string(&thread_file).unwrap();
+    let _lease = hold_run_lease(&zdx_home, thread);
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", zdx_home.path())
+        .env("ANTHROPIC_API_KEY", "test-api-key")
+        .env("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+        .args(["--root", root.path().to_str().unwrap()])
+        .args(["--thread", thread, "exec", "-m", MOCK_MODEL, "-p", "direct"])
+        .timeout(Duration::from_mins(1))
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("turn running elsewhere"));
+    assert_eq!(fs::read_to_string(&thread_file).unwrap(), before);
+}
+
+/// With no engine service running, `zdx threads reset` resets the thread
+/// itself.
+#[test]
+fn test_threads_reset_without_a_service_resets_directly() {
+    let zdx_home = TempDir::new().unwrap();
+    let thread = "telegram--100-topic-9";
+    let thread_file = zdx_home
+        .path()
+        .join("threads")
+        .join(format!("{thread}.jsonl"));
+    fs::create_dir_all(thread_file.parent().unwrap()).unwrap();
+    let meta =
+        serde_json::json!({"type": "meta", "schema_version": 1, "ts": "2026-01-01T00:00:00Z"});
+    fs::write(&thread_file, format!("{meta}\n")).unwrap();
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", zdx_home.path())
+        .args(["threads", "reset", thread])
+        .assert()
+        .success();
+    assert!(!thread_file.exists());
+}
+
 /// One writer per thread across surfaces: while another holder has the
 /// thread's run lease, a service turn and a `zdx exec` turn are both refused
 /// before they write anything, and no model request is made. Once the lease
@@ -815,10 +821,9 @@ fn hold_run_lease(zdx_home: &TempDir, thread: &str) -> fs::File {
 #[allow(clippy::too_many_lines)] // one flow checked end to end
 #[tokio::test]
 async fn test_run_lease_refuses_a_second_writer_on_every_path() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -828,7 +833,7 @@ async fn test_run_lease_refuses_a_second_writer_on_every_path() {
         .expect(1)
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
     let thread = "telegram--100-topic-9";
     let thread_file = zdx_home
         .path()
@@ -952,10 +957,9 @@ async fn test_run_lease_refuses_a_second_writer_on_every_path() {
 async fn test_run_lease_covers_the_delivery_hold() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     let mock_server = MockServer::start().await;
@@ -965,7 +969,7 @@ async fn test_run_lease_covers_the_delivery_hold() {
         .expect(2)
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
     let thread = "telegram--100-topic-11";
 
     let socket = zdx_home.path().join("run").join("engine.sock");
@@ -1100,10 +1104,9 @@ async fn test_feedback_submit_queues_a_turn_once() {
     // A valid 1×1 PNG.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     fs::write(
@@ -1124,7 +1127,7 @@ async fn test_feedback_submit_queues_a_turn_once() {
         .expect(2)
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
     let thread = "telegram--100-topic-21";
 
     crate::fixtures::zdx_cmd()
@@ -1336,10 +1339,9 @@ async fn test_feedback_submit_queues_a_turn_once() {
 #[allow(clippy::too_many_lines)] // one flow checked end to end
 #[tokio::test]
 async fn test_helper_ops_generate_seed_and_topic_start() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
+    let Some(go) = crate::fixtures::engine_service_bin() else {
         return;
-    }
+    };
     let zdx_home = TempDir::new().unwrap();
     let root = TempDir::new().unwrap();
     fs::write(
@@ -1353,7 +1355,7 @@ async fn test_helper_ops_generate_seed_and_topic_start() {
         .respond_with(sse_response(&text_sse("Helper Output")))
         .mount(&mock_server)
         .await;
-    let mut service = start_service(&zdx_home, &root, &mock_server).await;
+    let mut service = start_service(&go, &zdx_home, &root, &mock_server).await;
     let thread = "telegram--100-topic-31";
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())

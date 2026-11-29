@@ -1,7 +1,6 @@
-//! One turn of an ordinary or persistent-profile thread, in whichever
-//! process runs it: the engine service ([`super::runtime`]) or
-//! `zdx engine chat-turn` for a Go coordinator ([`super::child_turn`]). Also
-//! what both open a thread with, and a persistent-profile turn's thread
+//! One turn of an ordinary or persistent-profile thread, run by
+//! `zdx engine chat-turn` for the Go coordinator ([`super::child_turn`]).
+//! Also what a thread is opened with, and a persistent-profile turn's thread
 //! controls ([`ThreadControlScope`]).
 
 use std::path::{Path, PathBuf};
@@ -11,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use tokio_util::sync::CancellationToken;
 
 use super::prompt::{OrdinaryLayer, prepare_turn, turn_config};
-use super::protocol::{ErrorCode, Route, Submit};
+use super::protocol::{ErrorCode, Route};
 use super::thread_ops::{coded, validate_thread_id};
 use super::updates::{InputImage, record_user_input};
 use crate::config::{Config, TextVerbosity, paths};
@@ -19,7 +18,7 @@ use crate::core::agent::{
     self, AgentEventRx, AgentEventTx, AgentOptions, ToolConfig, ToolSelection, create_event_channel,
 };
 use crate::core::events::{AgentEvent, ErrorKind, ToolOutput, TurnStatus};
-use crate::core::steer::SteerSource;
+use crate::core::steer::SteerFile;
 use crate::core::thread_lease::ThreadRunLease;
 use crate::core::thread_persistence::{self, Thread};
 use crate::core::workers::WorkerSnapshot;
@@ -31,15 +30,16 @@ use crate::tools::ToolRegistry;
 /// writer of those threads.
 pub const ACTIVITY_KIND: &str = "orchestrator";
 /// Surface and activity kind of an interactive terminal chat's turns
-/// ([`Submit::chat`]).
+/// ([`Submit::chat`](super::protocol::Submit::chat)).
 pub const CHAT_ACTIVITY_KIND: &str = "chat";
 /// Surface and activity kind of an editor agent panel's turns
-/// ([`Submit::acp`]).
+/// ([`Submit::acp`](super::protocol::Submit::acp)).
 pub const ACP_ACTIVITY_KIND: &str = "acp";
 
 /// The client an unrouted ordinary turn is for, from its submit
-/// ([`Submit::chat`], [`Submit::acp`]); it picks the instruction layer and
-/// the surface. A routed turn is the bot's whatever this says.
+/// ([`Submit::chat`](super::protocol::Submit::chat),
+/// [`Submit::acp`](super::protocol::Submit::acp)); it picks the instruction
+/// layer and the surface. A routed turn is the bot's whatever this says.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OrdinaryClient {
@@ -50,18 +50,6 @@ pub enum OrdinaryClient {
     Chat,
     /// An editor's agent panel.
     Acp,
-}
-
-impl OrdinaryClient {
-    pub(super) fn of(submit: &Submit) -> Self {
-        if submit.acp {
-            Self::Acp
-        } else if submit.chat {
-            Self::Chat
-        } else {
-            Self::Service
-        }
-    }
 }
 
 /// Opens (or creates) an ordinary agent thread and returns its id. A new
@@ -232,7 +220,7 @@ pub struct ProfileTurn {
     /// The thread controls the model is offered, when not every one of the
     /// profile's (a Go coordinator's).
     pub thread_controls: Option<Vec<String>>,
-    pub steer: SteerSource,
+    pub steer: Arc<SteerFile>,
     pub run_lease: Option<Arc<ThreadRunLease>>,
 }
 
@@ -375,7 +363,7 @@ pub struct OrdinaryTurn {
     /// on disk once this returns.
     pub events: AgentEventTx,
     pub cancel: CancellationToken,
-    pub steer: SteerSource,
+    pub steer: Arc<SteerFile>,
     pub run_lease: Option<Arc<ThreadRunLease>>,
 }
 
@@ -726,4 +714,191 @@ pub(super) fn prepare_profile_turn(
         thread,
         messages,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::super::prompt::OrdinaryLayer;
+    use super::*;
+    use crate::core::thread_persistence::{self, Thread};
+    use crate::core::workers::WorkerSnapshot;
+    use crate::subagents::ORCHESTRATOR_SUBAGENT_NAME;
+
+    /// An orchestrator turn sees its workers' live status with its input. The
+    /// thread file keeps the list next to the pure user text, and replay
+    /// rebuilds the exact message the turn sent, so a later turn's prefix
+    /// matches this one for the provider's prompt cache.
+    #[test]
+    fn an_orchestrator_turn_saves_the_live_worker_list_it_sent() {
+        let home = crate::test_support::temp_zdx_home();
+        let root = home.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut thread = Thread::with_id("orch".to_string()).unwrap();
+        thread
+            .set_persistent_profile(ORCHESTRATOR_SUBAGENT_NAME)
+            .unwrap();
+        let live = vec![WorkerSnapshot {
+            thread_id: "w-live".to_string(),
+            owner_thread_id: "orch".to_string(),
+            root: root.clone(),
+            status: crate::core::workers::WorkerStatus::Running,
+            queue_depth: 0,
+            queue: Vec::new(),
+            latest_final_text: None,
+            last_error: None,
+            mirror_url: None,
+            mirror: None,
+            current_tool: Some("bash".to_string()),
+            current_tool_input: None,
+            seconds_since_last_activity: Some(3),
+            turn_elapsed_seconds: Some(70),
+            steers: Vec::new(),
+        }];
+
+        let ready = prepare_profile_turn(
+            "orch",
+            &root,
+            None,
+            "is it running?".into(),
+            &[],
+            &live,
+            None,
+        )
+        .unwrap_or_else(|err| panic!("prepare: {err:#}"));
+
+        let crate::providers::MessageContent::Blocks(blocks) =
+            &ready.messages.last().expect("input").content
+        else {
+            panic!("the input carries the note as a second block");
+        };
+        let texts: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                crate::providers::ChatContentBlock::Text { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts[0], "is it running?");
+        assert!(texts[1].starts_with("<live_workers>"), "{}", texts[1]);
+        assert!(
+            texts[1].contains("- `w-live`: running for 1m, running tool `bash`"),
+            "{}",
+            texts[1]
+        );
+
+        let recorded: Vec<(String, Option<String>)> = Thread::with_id("orch".to_string())
+            .unwrap()
+            .read_events()
+            .unwrap()
+            .into_iter()
+            .filter_map(|event| match event {
+                thread_persistence::ThreadEvent::Message {
+                    role,
+                    text,
+                    input_note,
+                    ..
+                } if role == "user" => Some((text, input_note)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            recorded,
+            [("is it running?".to_string(), Some(texts[1].to_string()))]
+        );
+
+        let replayed = thread_persistence::load_thread_replay("orch").expect("replay");
+        let sent = ready.messages.last().expect("sent input");
+        let saved = replayed.messages.last().expect("replayed input");
+        assert_eq!(
+            format!("{:?}", saved.with_runtime_context_projected()),
+            format!("{:?}", sent.with_runtime_context_projected()),
+        );
+    }
+
+    /// A turn that cannot start keeps the message and saves why, after it.
+    #[test]
+    fn a_turn_that_cannot_start_saves_a_turn_failed_notice() {
+        let home = crate::test_support::temp_zdx_home();
+        let root = home.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut thread = Thread::with_id("broken".to_string()).unwrap();
+        thread
+            .set_model_override(Some("mode:gone".to_string()))
+            .unwrap();
+        let err = prepare_ordinary_turn(
+            "broken",
+            &root,
+            OrdinaryLayer::Exec,
+            Some(("hello".to_string(), &[])),
+            None,
+        )
+        .err()
+        .expect("a mode that does not exist cannot run");
+        let events = thread_persistence::Thread::with_id("broken".to_string())
+            .unwrap()
+            .read_events()
+            .unwrap();
+        let user = events
+            .iter()
+            .position(|event| matches!(event, thread_persistence::ThreadEvent::Message { role, .. } if role == "user"))
+            .expect("the message is recorded");
+        match &events[user + 1..] {
+            [thread_persistence::ThreadEvent::Notice { kind, message, .. }] => {
+                assert_eq!(*kind, zdx_types::NoticeKind::TurnFailed);
+                assert_eq!(*message, format!("{err:#}"));
+            }
+            other => panic!("expected one notice after the message: {other:?}"),
+        }
+    }
+
+    /// A runner turn's thread-control call (a Go coordinator's
+    /// `coordinator_thread_control`) runs as the scope's thread, and only
+    /// for the scope's profile tools: a tool the profile lacks, or one that
+    /// is not a thread control, is refused and touches no worker.
+    #[tokio::test]
+    async fn thread_control_calls_run_as_the_scope_thread_and_only_its_tools() {
+        let _home = crate::test_support::temp_zdx_home();
+        let root = tempfile::tempdir().unwrap();
+        let control = super::super::coordinator_ops::PlannedWorkers::for_test(
+            Vec::new(),
+            std::collections::HashMap::new(),
+        );
+        let scope = ThreadControlScope {
+            thread_id: "owner-1".to_string(),
+            allowed: vec!["create_thread".to_string(), "get_thread_status".to_string()],
+            ctx: crate::tools::ToolContext::new(root.path().to_path_buf(), None)
+                .with_current_thread_id(Some("owner-1")),
+        };
+        let create = serde_json::json!({"prompt": "do it", "root": root.path()});
+        for tool in ["Bash", "Cancel_Thread", "Invoke_Subagent"] {
+            let out = scope
+                .call_control(Arc::clone(&control), tool, &create)
+                .await;
+            assert!(
+                serde_json::to_string(&out)
+                    .unwrap()
+                    .contains("tool_not_allowed"),
+                "{tool}: {out:?}"
+            );
+        }
+        assert!(control.list_for_owner("owner-1").is_empty());
+
+        let out = scope
+            .call_control(Arc::clone(&control), "create_THREAD", &create)
+            .await;
+        assert!(out.is_ok(), "{out:?}");
+        let owned = control.list_for_owner("owner-1");
+        assert_eq!(owned.len(), 1, "created for the scope's thread");
+        let status = scope
+            .call_control(
+                Arc::clone(&control),
+                "Get_Thread_Status",
+                &serde_json::json!({}),
+            )
+            .await;
+        assert!(status.is_ok(), "{status:?}");
+        assert!(control.list_for_owner("other").is_empty());
+    }
 }
