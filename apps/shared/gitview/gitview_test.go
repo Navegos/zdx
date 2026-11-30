@@ -241,14 +241,51 @@ func TestCaptureBoundsAndCleanup(t *testing.T) {
 	}
 	gone(t, pidFile)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-	defer cancel()
-	start = time.Now()
-	_, _, err = capture(ctx, root, 10, nil, "-c", "alias.nap=!echo $$ > '"+pidFile+"'; exec sleep 30", "nap")
-	if err == nil || time.Since(start) > 5*time.Second {
-		t.Fatalf("deadline: %v after %s", err, time.Since(start))
+	// The deadline comes only once git's child has recorded its pid: under
+	// load a fixed short deadline can kill git before it starts the child,
+	// and then nothing is left to check.
+	ctx := deadlineWhen(func() bool { _, err := os.Stat(pidFile); return err == nil })
+	_, _, err = capture(ctx, root, 10, nil, "-c", "alias.nap=!echo $$ > '"+pidFile+".tmp'; mv '"+pidFile+".tmp' '"+pidFile+"'; exec sleep 30", "nap")
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("deadline: %v", err)
+	}
+	if took := time.Since(ctx.at); took > 5*time.Second {
+		t.Fatalf("capture took %s after the deadline", took)
 	}
 	gone(t, pidFile)
+}
+
+// deadlineWhen is a context whose deadline passes once ready reports true
+// (polled; at most 10s).
+func deadlineWhen(ready func() bool) *deadlineCtx {
+	ctx := &deadlineCtx{Context: context.Background(), done: make(chan struct{})}
+	go func() {
+		for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline) && !ready(); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		ctx.at = time.Now()
+		close(ctx.done)
+	}()
+	return ctx
+}
+
+// deadlineCtx: at is when the deadline passed; read it only once done is
+// closed.
+type deadlineCtx struct {
+	context.Context
+	done chan struct{}
+	at   time.Time
+}
+
+func (c *deadlineCtx) Done() <-chan struct{} { return c.done }
+
+func (c *deadlineCtx) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
 }
 
 // A helper that leaves git's process group and keeps stdout open does not
