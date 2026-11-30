@@ -288,10 +288,9 @@ fn test_telegram_command_requires_bot_token() {
 }
 
 /// `zdx telegram` sends through `zdx-go telegram`: without it nothing is
-/// sent, and the real sender's refusal of a request reaches the user before
-/// any network call.
+/// sent. The sender's own checks are tested in `apps/shared/telegram`.
 #[test]
-fn test_telegram_send_runs_the_go_sender() {
+fn test_telegram_send_needs_the_go_sender() {
     let zdx_home = tempdir().unwrap();
     let send = |go: &std::path::Path| {
         let mut cmd = crate::fixtures::zdx_cmd();
@@ -312,14 +311,6 @@ fn test_telegram_send_runs_the_go_sender() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("sending to Telegram needs it"));
-
-    let Some(go) = crate::fixtures::go_test_bin() else {
-        return;
-    };
-    send(&go)
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("text must not be empty"));
 }
 
 /// `set-setting` checks the change against every layer before it writes, a

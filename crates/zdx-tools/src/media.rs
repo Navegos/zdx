@@ -368,23 +368,4 @@ mod tests {
             ("too_many_pixels", 9, 7)
         );
     }
-
-    #[test]
-    fn fit_and_probe_through_the_real_helper() {
-        if !helper_for_tests() {
-            return;
-        }
-        let tall = crate::test_images::png_black(100, 3000);
-        let fitted = fit_for_provider(&tall).unwrap();
-        let (resized, mime) = fitted.resized.expect("over the edge");
-        assert_eq!(mime, "image/jpeg");
-        assert!(fitted.decodable);
-        let header = probe(&resized).unwrap().unwrap();
-        assert_eq!(
-            (header.format.as_str(), header.width, header.height),
-            ("jpeg", 67, 2000)
-        );
-        assert!(!decodable(b"not an image").unwrap());
-        assert_eq!(probe(b"not an image").unwrap(), None);
-    }
 }

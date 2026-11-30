@@ -122,12 +122,13 @@ fn json(output: &std::process::Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
-/// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, `zdx git`
-/// answers the Mini App bodies for the repository at `--root`, and for a
-/// thread it asks this binary for the `thread_root` view (the service is
-/// not running in the sandbox) and falls back to `--root`.
+/// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, `zdx git` for a
+/// thread asks this binary for the `thread_root` view (the service is not
+/// running in the sandbox) and falls back to `--root`. The Git views
+/// themselves are checked against the recorded Rust replies in
+/// `apps/shared/gitview`.
 #[test]
-fn test_real_zdx_go_answers_git_views() {
+fn test_real_zdx_go_asks_this_binary_for_the_thread_root() {
     let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
@@ -136,36 +137,13 @@ fn test_real_zdx_go_answers_git_views() {
     std::fs::write(sb.root.join("a.txt"), "one\n").unwrap();
     git(&sb.root, &["add", "a.txt"]);
     git(&sb.root, &["commit", "-q", "-m", "first"]);
-    std::fs::write(sb.root.join("a.txt"), "two\n").unwrap();
-    std::fs::write(sb.root.join("new.txt"), "new\n").unwrap();
-    let program = bin;
 
-    let status = json(&zdx_git(&sb, &program, &["status"]).output().unwrap());
-    assert_eq!(status["repository"]["root"], sb.root.to_str().unwrap());
-    assert_eq!(status["repository"]["branch"], "main");
-    assert_eq!(status["files"]["unstaged"][0]["path"], "a.txt");
-    assert_eq!(status["files"]["untracked"][0]["path"], "new.txt");
-    assert_eq!(status["commits"][0]["subject"], "first");
-
-    let diff = json(
-        &zdx_git(&sb, &program, &["diff", "--kind", "unstaged", "a.txt"])
-            .output()
-            .unwrap(),
-    );
-    assert!(diff["content"].as_str().unwrap().contains("+two"), "{diff}");
-
-    let scope = json(&zdx_git(&sb, &program, &["scope"]).output().unwrap());
-    assert_eq!(scope["scope"], "all");
-
-    let thread = zdx_git(&sb, &program, &["status", "--thread", "no-such-thread"])
+    let thread = zdx_git(&sb, &bin, &["status", "--thread", "no-such-thread"])
         .output()
         .unwrap();
     let thread = json(&thread);
     assert_eq!(thread["repository"]["source"], "bot_root");
     assert_eq!(thread["repository"]["thread_id"], "no-such-thread");
-
-    let refused = zdx_git(&sb, &program, &["diff", "--kind", "bogus", "a.txt"])
-        .output()
-        .unwrap();
-    assert!(!refused.status.success());
+    assert_eq!(thread["repository"]["root"], sb.root.to_str().unwrap());
+    assert_eq!(thread["commits"][0]["subject"], "first");
 }

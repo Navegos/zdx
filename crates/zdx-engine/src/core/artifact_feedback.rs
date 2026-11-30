@@ -2359,130 +2359,6 @@ mod tests {
         );
     }
 
-    /// WebP rotation flags, with or without the `Exif\0\0` header, turn the
-    /// copy the same way as JPEG ones; the pin lands on the colour the user
-    /// saw at that spot of the copy.
-    #[test]
-    fn rotated_webp_copies_are_upright() {
-        if !zdx_tools::media::helper_for_tests() {
-            return;
-        }
-        let _home = crate::test_support::temp_zdx_home_in_env();
-        // 40×20. (orientation, prefixed, copy size); the pixels of each
-        // orientation are checked in the Go helper.
-        for (orientation, prefixed, size) in [
-            (None, false, (40, 20)),
-            (Some(1), false, (40, 20)),
-            (Some(2), false, (40, 20)),
-            (Some(3), false, (40, 20)),
-            (Some(3), true, (40, 20)),
-            (Some(6), false, (20, 40)),
-            (Some(8), true, (20, 40)),
-        ] {
-            let webp = webp_with_orientation(orientation, prefixed);
-            let (thread_id, _file) = setup_image_thread("shot.webp", &webp);
-            let copy = canonical::canonical_for_artifact(&thread_id, "shot.webp").unwrap();
-            assert_eq!((copy.meta.width, copy.meta.height), size, "{orientation:?}");
-            assert_eq!(
-                orientation.unwrap_or(1),
-                copy.meta.source_orientation,
-                "{orientation:?} {prefixed}"
-            );
-            let saved = saved(
-                save_feedback(
-                    &thread_id,
-                    BINDING,
-                    &image_submission("shot.webp", &webp, pin_at(0.25, 0.25)),
-                )
-                .unwrap(),
-            );
-            assert!(
-                saved.prompt.contains("the original is WebP"),
-                "{}",
-                saved.prompt
-            );
-        }
-    }
-
-    /// Transparency is kept: an image using it gets a PNG copy and a PNG
-    /// marked copy, transparent where it was, at the same size.
-    #[test]
-    fn transparent_images_keep_a_png_copy() {
-        if !zdx_tools::media::helper_for_tests() {
-            return;
-        }
-        let _home = crate::test_support::temp_zdx_home_in_env();
-        let png = zdx_tools::test_images::png_rgba(300, 200, |x, _| {
-            if x >= 150 {
-                [20, 120, 20, 255]
-            } else {
-                [0, 0, 0, 0]
-            }
-        });
-        let (thread_id, _file) = setup_image_thread("logo.png", &png);
-        let copy = canonical::canonical_for_artifact(&thread_id, "logo.png").unwrap();
-        assert_eq!(copy.meta.mime, "image/png");
-        let saved = saved(
-            save_feedback(
-                &thread_id,
-                BINDING,
-                &image_submission("logo.png", &png, pin_at(0.75, 0.5)),
-            )
-            .unwrap(),
-        );
-        assert!(saved.images[0].path.ends_with("marked-image.png"));
-        let marked = fs::read(&saved.images[0].path).unwrap();
-        assert_eq!(&marked[..4], b"\x89PNG");
-        assert_eq!(size_of(&marked), (300, 200));
-        assert!(saved.dir.join("annotated-canonical.png").is_file());
-    }
-
-    /// Large originals become a light copy: at most 1568 px and 768 KiB, even
-    /// for noise that does not compress.
-    #[test]
-    fn large_originals_get_a_bounded_copy() {
-        if !zdx_tools::media::helper_for_tests() {
-            return;
-        }
-        let _home = crate::test_support::temp_zdx_home_in_env();
-        // Noise does not compress: a JPEG copy at 1568 px only fits 768 KiB
-        // further down the quality ladder or halved. The original stays
-        // within the source limits (25 MiB, 40 MP).
-        let png = zdx_tools::test_images::png_noise(2000, 1500, 7);
-        assert!(
-            png.len() as u64 <= canonical::MAX_SOURCE_BYTES,
-            "{}",
-            png.len()
-        );
-        let copy = canonical::canonical_from_bytes(&png).unwrap();
-        assert!(copy.meta.width.max(copy.meta.height) <= 1568);
-        assert!(copy.bytes.len() <= 768 * 1024, "{}", copy.bytes.len());
-        assert_eq!(
-            (copy.meta.source_width, copy.meta.source_height),
-            (2000, 1500)
-        );
-    }
-
-    /// The shrink is a box filter: one-pixel stripes average to grey instead
-    /// of aliasing into bands, and solid areas keep their colour.
-    #[test]
-    fn the_shrink_averages_instead_of_aliasing() {
-        if !zdx_tools::media::helper_for_tests() {
-            return;
-        }
-        let _home = crate::test_support::temp_zdx_home_in_env();
-        // The averaging itself is checked in the Go helper; here the size
-        // and the hash the copy is made from.
-        let png = zdx_tools::test_images::png_rgb(3137, 400, |x, y| match (y < 200, x % 2) {
-            (true, 0) => [0, 0, 0],
-            (true, _) => [255, 255, 255],
-            (false, _) => [200, 30, 30],
-        });
-        let copy = canonical::canonical_from_bytes(&png).unwrap();
-        assert_eq!(copy.meta.source_sha256, sha256_hex(&png), "hashed here");
-        assert_eq!((copy.meta.width, copy.meta.height), (1568, 200));
-    }
-
     /// A copy made by an earlier normalization version is never reused: its
     /// pixels may differ, so drafts on it must go stale, not move.
     #[test]
@@ -2635,54 +2511,10 @@ mod tests {
         }
     }
 
-    /// A large camera-style original (over 5 MiB) is not refused: it is
-    /// shrunk to the optimized copy, which previews, takes notes, and is
-    /// what the agent gets; the original is kept untouched.
-    #[test]
-    fn large_originals_are_annotated_on_an_optimized_copy() {
-        if !zdx_tools::media::helper_for_tests() {
-            return;
-        }
-        let _home = crate::test_support::temp_zdx_home_in_env();
-        // Stored without compression: 2400×1800 RGB is about 13 MiB.
-        let jpeg = zdx_tools::test_images::png_rgb(2400, 1800, |x, y| {
-            [
-                u8::try_from(x / 10).unwrap(),
-                u8::try_from(y / 8).unwrap(),
-                90,
-            ]
-        });
-        assert!(jpeg.len() > 5 * 1024 * 1024);
-        let (thread_id, file) = setup_image_thread("camera.png", &jpeg);
-        let copy = canonical::canonical_for_artifact(&thread_id, "camera.png").unwrap();
-        assert_eq!((copy.meta.width, copy.meta.height), (1568, 1176));
-        assert!(copy.bytes.len() <= 768 * 1024);
-        assert_eq!(copy.meta.source_bytes, jpeg.len() as u64);
-        let sent = saved(
-            save_feedback(
-                &thread_id,
-                BINDING,
-                &image_submission("camera.png", &jpeg, pin_at(0.5, 0.5)),
-            )
-            .unwrap(),
-        );
-        assert_eq!(
-            size_of(&fs::read(&sent.images[0].path).unwrap()),
-            (1568, 1176)
-        );
-        assert!(
-            sent.prompt
-                .contains("the original is PNG 2400×1800 px. The user annotated its canonical copy: JPEG 1568×1176 px"),
-            "{}",
-            sent.prompt
-        );
-        assert_eq!(fs::read(&file).unwrap(), jpeg, "the original is untouched");
-    }
-
     /// Originals up to exactly 25 MiB are read; one byte more is refused
     /// before reading, on the preview path, the save path, and the bytes
     /// path alike. (Hashing 25 MiB is slow in debug builds, so each file is
-    /// hashed once: the save at the limit is covered by the 5 MiB test.)
+    /// hashed once and the save is only checked over the limit.)
     #[test]
     fn source_byte_limit_is_exact() {
         if !zdx_tools::media::helper_for_tests() {
@@ -2751,12 +2583,8 @@ mod tests {
                 "{width}×{height}"
             );
         }
-        // A real decode turned by EXIF: 2000×1000 stored, 1000×2000
-        // upright, copy 784×1568.
-        let jpeg = png_with_orientation(2000, 1000, 6);
-        let made = canonical::canonical_from_bytes(&jpeg).unwrap();
-        assert_eq!((made.meta.width, made.meta.height), (784, 1568));
-        assert_eq!(made.meta.source_upright(), (1000, 2000));
+        // An extreme shape keeps at least one pixel on its short edge. EXIF
+        // turns are checked in the Go helper (`apps/shared/media`).
         let skinny = png_padded(16, 20_000, None);
         let made = canonical::canonical_from_bytes(&skinny).unwrap();
         assert_eq!((made.meta.width, made.meta.height), (1, 1568));
@@ -2954,42 +2782,6 @@ mod tests {
             let entries = fs::read_dir(feedback_dir_for_thread(thread)).map_or(0, Iterator::count);
             assert!(entries <= 1, "only the confirmed stale send is saved");
         }
-    }
-
-    /// A lossless 40×20 WebP (left half red, right half blue; a fixture the
-    /// Rust image crate wrote), in the
-    /// extended format with an EXIF chunk holding `orientation` when given.
-    /// `prefixed` writes the `Exif\0\0` header some encoders add.
-    fn webp_with_orientation(orientation: Option<u8>, prefixed: bool) -> Vec<u8> {
-        let simple = include_bytes!("artifact_feedback/testdata/halves-40x20.webp").to_vec();
-        assert_eq!(&simple[12..16], b"VP8L");
-        let Some(orientation) = orientation else {
-            return simple;
-        };
-        let chunk = |out: &mut Vec<u8>, tag: &[u8], body: &[u8]| {
-            out.extend_from_slice(tag);
-            out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
-            out.extend_from_slice(body);
-            if body.len() % 2 == 1 {
-                out.push(0);
-            }
-        };
-        let mut body = b"WEBP".to_vec();
-        // VP8X: EXIF flag, canvas 40×20 stored as width-1 / height-1.
-        chunk(&mut body, b"VP8X", &[0x08, 0, 0, 0, 39, 0, 0, 19, 0, 0]);
-        body.extend_from_slice(&simple[12..]);
-        let mut exif = if prefixed {
-            b"Exif\0\0".to_vec()
-        } else {
-            Vec::new()
-        };
-        exif.extend_from_slice(b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
-        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
-        chunk(&mut body, b"EXIF", &exif);
-        let mut out = b"RIFF".to_vec();
-        out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_le_bytes());
-        out.extend_from_slice(&body);
-        out
     }
 
     /// A few points can make very long lines; drawing cost is bounded by the

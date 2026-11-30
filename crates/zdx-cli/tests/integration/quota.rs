@@ -1,10 +1,8 @@
 //! `zdx quota` starts the Go quota reader in its own place (exec): the
 //! reader gets `quota --root ROOT --zdx-version VERSION [--json]`, this
 //! `ZDX_HOME`, and this binary as `ZDX_BIN`, and keeps the PID, so the exit
-//! status passes through unchanged. Every test uses a temp home. The
-//! exec tests use a fake reader script; the opt-in parity test runs a real
-//! `zdx-go` named by `ZDX_GO_TEST_BIN` on an empty home, so no
-//! credentials exist and no provider is called.
+//! status passes through unchanged. Every test uses a temp home and a fake
+//! reader script; the reader itself is tested in `apps/shared/quota`.
 
 #![cfg(unix)]
 
@@ -12,7 +10,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 
 struct Sandbox {
@@ -122,12 +119,8 @@ fn test_quota_execs_the_go_reader_with_root_version_and_json() {
         .canonicalize()
         .unwrap();
     assert!(out.contains(&format!("bin={}\n", zdx.display())), "{out}");
-}
 
-#[test]
-fn test_quota_text_mode_sends_no_json_flag() {
-    let sb = sandbox();
-    let reader = fake_reader(&sb);
+    // Text mode sends no `--json`.
     let status = zdx_quota(&sb, Some(&reader), &[]).status().unwrap();
     assert_eq!(status.code(), Some(5));
     let (out, args) = recorded_args(&sb);
@@ -175,54 +168,4 @@ fn test_quota_fails_closed_without_a_usable_reader() {
         itself.contains("is this zdx binary, not zdx-go"),
         "{itself}"
     );
-}
-
-/// Opt-in: the help is the Go reader's.
-#[test]
-fn test_quota_help_lists_json_flag() {
-    let Some(bin) = crate::fixtures::go_test_bin() else {
-        return;
-    };
-    let sb = sandbox();
-    let output = zdx_quota(&sb, Some(Path::new(&bin)), &["--help"])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--json"));
-}
-
-/// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, an empty
-/// home reports every provider not logged in, with the JSON the Rust
-/// command printed before the move to Go.
-#[test]
-fn test_quota_real_reader_reports_all_providers_not_logged_in() {
-    let Some(bin) = crate::fixtures::go_test_bin() else {
-        return;
-    };
-    let sb = sandbox();
-    let output = zdx_quota(&sb, Some(Path::new(&bin)), &["--json"])
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let providers = [
-        "claude-cli",
-        "openai-codex",
-        "google-antigravity",
-        "grok-build",
-        "muse-code",
-        "github-copilot",
-    ];
-    let entries: Vec<Value> = providers
-        .iter()
-        .map(|provider| {
-            serde_json::json!({"provider": provider, "account": null, "error": "not logged in"})
-        })
-        .collect();
-    let want = serde_json::to_string_pretty(&serde_json::json!({ "providers": entries })).unwrap();
-    assert_eq!(stdout, format!("{want}\n"));
 }
