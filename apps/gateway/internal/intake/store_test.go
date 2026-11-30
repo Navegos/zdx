@@ -8,6 +8,7 @@ import (
 
 // Matches Rust's Path::new(p).file_name().and_then(to_str).
 func TestFileNameFromPathMatchesRust(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"photos/file_1.jpg": "file_1.jpg",
 		"report.pdf":        "report.pdf",
@@ -33,6 +34,7 @@ func TestFileNameFromPathMatchesRust(t *testing.T) {
 }
 
 func TestDirStoreLayout(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join(t.TempDir(), "telegram")
 	s := DirStore{Root: root}
 	path, err := s.Save(-1001234, 7, "sub/clip.ogg", []byte("one"))

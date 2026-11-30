@@ -1192,7 +1192,7 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let home = crate::test_support::temp_zdx_home();
+            let home = crate::test_support::temp_zdx_home_in_env();
             let root = tempfile::tempdir().unwrap();
             let mut config = Config::default();
             config.skills.sources = SkillSourceToggles {

@@ -13,6 +13,7 @@ import (
 // tool rows, their selection, and the detail pane still point at the right
 // call, and a refresh with new text does not move them.
 func TestTranscriptMarkdownKeepsToolRows(t *testing.T) {
+	t.Parallel()
 	ok := true
 	th := &data.Thread{ID: "t", Activity: []data.Activity{
 		{Type: "message", Sequence: 0, Role: "assistant", Speaker: "Z", Text: "**Plan**\n\n- one\n- two\n\n```sh\necho hi\n```"},

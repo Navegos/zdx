@@ -837,7 +837,9 @@ mod handoff_registry_tests {
             &ctx,
         )
         .await;
-        let data = output.data().expect("spawned");
+        let data = output
+            .data()
+            .unwrap_or_else(|| panic!("spawned: {output:?}"));
         let log = std::path::PathBuf::from(data["stdout_log"].as_str().unwrap());
 
         let mut content = String::new();

@@ -13,6 +13,7 @@ import (
 )
 
 func TestParseCommandMatchesTheRustBot(t *testing.T) {
+	t.Parallel()
 	cases := map[string]command{
 		"/new":                      {kind: "new"},
 		" /new@zdx_bot ":            {kind: "new"},
@@ -50,6 +51,7 @@ func lastText(t *testing.T, tg *fakeTG) string {
 }
 
 func TestNewResetsTheEffectiveThread(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapResetThread})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: "telegram-7", Kind: TopicOrdinary})
@@ -67,6 +69,7 @@ func TestNewResetsTheEffectiveThread(t *testing.T) {
 }
 
 func TestNewRefusals(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name, chat, topic string
 		info              TopicInfo
@@ -92,6 +95,7 @@ func TestNewRefusals(t *testing.T) {
 }
 
 func TestNewWithoutCapabilityResetsNothing(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, nil)
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: "telegram-7", Kind: TopicOrdinary})
@@ -103,6 +107,7 @@ func TestNewWithoutCapabilityResetsNothing(t *testing.T) {
 }
 
 func TestTopicModelSetAndResetGoThroughRust(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapUpdateThread})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: "effective", Kind: TopicOrdinary})
@@ -136,6 +141,7 @@ func TestTopicModelSetAndResetGoThroughRust(t *testing.T) {
 // In a chat without topics /model set|reset sets the chat thread's own
 // model, as in the Rust bot; in General it sets the chat default.
 func TestModelSetOutsideTopicsAndInGeneral(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapUpdateThread, engine.CapSetChatModel})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: "telegram-7", Kind: TopicOrdinary})
@@ -158,6 +164,7 @@ func TestModelSetOutsideTopicsAndInGeneral(t *testing.T) {
 }
 
 func TestCommandsInMirrorTopicsGoToTheWorker(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapComposeUserText, engine.CapResetThread})
 	h, _ := newHandler(tg, svc, TopicInfo{Kind: TopicWorkerMirror, WorkerThreadID: "w"})
@@ -169,6 +176,7 @@ func TestCommandsInMirrorTopicsGoToTheWorker(t *testing.T) {
 }
 
 func TestGeneralTopicCommandsStayUnsupported(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapResetThread})
 	h, _ := newHandler(tg, svc, TopicInfo{})
@@ -180,6 +188,7 @@ func TestGeneralTopicCommandsStayUnsupported(t *testing.T) {
 }
 
 func TestUpdateThreadEncodesThreeStateModel(t *testing.T) {
+	t.Parallel()
 	m := "x"
 	for want, u := range map[string]engine.UpdateThread{
 		`{"model":"x","op":"update_thread","thread_id":"t"}`:  {ThreadID: "t", Model: &m},
@@ -220,6 +229,7 @@ func (l *hookLog) HandleCallback(_ context.Context, q *telegram.CallbackQuery) b
 }
 
 func TestCommandHookRunsAfterTheBuiltInsAndUnclaimedTextGoesToTheAgent(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapComposeUserText, engine.CapRecordDelivery, engine.CapResetThread})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})

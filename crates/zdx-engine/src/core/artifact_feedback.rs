@@ -1807,7 +1807,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let (thread_id, _file) = setup_thread();
         let sub = submission(serde_json::json!([
             {
@@ -2027,7 +2027,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let (thread_id, _file) = setup_thread();
 
         let mut foreign = page_note();
@@ -2203,7 +2203,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(1600, 800);
         let (thread_id, file) = setup_image_thread("chart.png", &png);
         let copy = canonical::canonical_for_artifact(&thread_id, "chart.png").unwrap();
@@ -2320,7 +2320,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         // Stored 400×200 landscape, EXIF 6 (rotate 90° clockwise): the copy
         // is 200×400 portrait (the pixels are checked in the Go helper).
         let jpeg = png_with_orientation(400, 200, 6);
@@ -2367,7 +2367,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         // 40×20. (orientation, prefixed, copy size); the pixels of each
         // orientation are checked in the Go helper.
         for (orientation, prefixed, size) in [
@@ -2411,7 +2411,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let png = zdx_tools::test_images::png_rgba(300, 200, |x, _| {
             if x >= 150 {
                 [20, 120, 20, 255]
@@ -2444,7 +2444,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         // Noise does not compress: a JPEG copy at 1568 px only fits 768 KiB
         // further down the quality ladder or halved. The original stays
         // within the source limits (25 MiB, 40 MP).
@@ -2470,7 +2470,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         // The averaging itself is checked in the Go helper; here the size
         // and the hash the copy is made from.
         let png = zdx_tools::test_images::png_rgb(3137, 400, |x, y| match (y < 200, x % 2) {
@@ -2490,7 +2490,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home();
+        let home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
         let dir = home.path().join("cache/artifact-images");
@@ -2540,7 +2540,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("grow.png", &png);
         let mut sub = image_submission("grow.png", &png, pin_at(0.5, 0.5));
@@ -2569,7 +2569,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("huge.png", &png);
         fs::File::options()
@@ -2643,7 +2643,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         // Stored without compression: 2400×1800 RGB is about 13 MiB.
         let jpeg = zdx_tools::test_images::png_rgb(2400, 1800, |x, y| {
             [
@@ -2688,7 +2688,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let at = png_padded(64, 32, Some(canonical::MAX_SOURCE_BYTES));
         let (thread_id, _file) = setup_image_thread("at.png", &at);
         let copy = canonical::canonical_for_artifact(&thread_id, "at.png").unwrap();
@@ -2727,7 +2727,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let refusal = |width: u32, height: u32| match canonical::canonical_from_bytes(&png_header(
             width, height, 8,
         )) {
@@ -2819,7 +2819,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home();
+        let home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
         let first = canonical::canonical_from_bytes(&png).unwrap();
@@ -2839,7 +2839,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home();
+        let home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("icon.png", &png);
         let refused = |sub: &FeedbackSubmission| match save_feedback(&thread_id, BINDING, sub) {
@@ -2999,7 +2999,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let png = png_of(1600, 1000);
         let (thread_id, _file) = setup_image_thread("wide.png", &png);
         // 20 notes of 24 strokes zig-zagging edge to edge: within every point

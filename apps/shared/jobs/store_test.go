@@ -14,6 +14,7 @@ import (
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
 
 func TestAClaimIsCreatedOnceAndFinishedInPlace(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	first := NewClaim("demo", "20261020T120000Z", TriggerScheduler, Once, time.Now())
 	if ok, err := home.CreateClaim(first); !ok || err != nil {
@@ -45,6 +46,7 @@ func TestAClaimIsCreatedOnceAndFinishedInPlace(t *testing.T) {
 // (docs/SPEC.md §8 Jobs, State files), so existing state is read as is,
 // including the trigger `daemon` of runs from before the scheduler rename.
 func TestStateFilesKeepTheirFormat(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	existing := `{
   "job": "reminders-notify",
@@ -141,6 +143,7 @@ func TestTheLockIsExclusiveAndReleased(t *testing.T) {
 }
 
 func TestPruningKeepsOnceClaimsAndRecentOrUnfinishedRecurringOnes(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	old := time.Now().Add(-30 * 24 * time.Hour)
 	recurringOld := NewClaim("r", "20260901T0900", TriggerScheduler, Recurring, old).Finished(Succeeded, nil)
@@ -175,6 +178,7 @@ func runAtOf(t *testing.T, raw string) time.Time {
 }
 
 func TestArchiveMovesOnlyAFileThatStillHasTheSameRunAt(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	runAt := runAtOf(t, "2026-10-20T09:00:00-03:00")
 	path := onceJob(t, home, "remind", "2026-10-20T10:00:00-03:00", "Rescheduled.")
@@ -199,6 +203,7 @@ func TestArchiveMovesOnlyAFileThatStillHasTheSameRunAt(t *testing.T) {
 }
 
 func TestArchiveKeepsAFileReplacedDuringTheMove(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	runAt := runAtOf(t, "2026-10-20T12:00:00Z")
 	path := onceJob(t, home, "remind", "2026-10-20T12:00:00Z", "Old.")
@@ -221,6 +226,7 @@ func TestArchiveKeepsAFileReplacedDuringTheMove(t *testing.T) {
 }
 
 func TestArchiveSkipsAFileEditedInPlaceDuringTheMove(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	runAt := runAtOf(t, "2026-10-20T12:00:00Z")
 	path := onceJob(t, home, "remind", "2026-10-20T12:00:00Z", "Old.")
@@ -241,6 +247,7 @@ func TestArchiveSkipsAFileEditedInPlaceDuringTheMove(t *testing.T) {
 }
 
 func TestArchiveNeverReplacesAnExistingArchiveFile(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	taken := writeFile(t, filepath.Join(home.ArchiveDir(), "remind--20261020T120000Z.md"), "earlier archive")
 	path := onceJob(t, home, "remind", "2026-10-20T12:00:00Z", "Again.")
@@ -251,6 +258,7 @@ func TestArchiveNeverReplacesAnExistingArchiveFile(t *testing.T) {
 }
 
 func TestArchivedListsNewestFirstWithOutcomes(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	writeFile(t, filepath.Join(home.ArchiveDir(), "a--20261001T120000Z.md"), "x")
 	writeFile(t, filepath.Join(home.ArchiveDir(), "b--20261002T120000Z-2.md"), "x")
@@ -274,6 +282,7 @@ func TestArchivedListsNewestFirstWithOutcomes(t *testing.T) {
 }
 
 func TestReconcileRepairsAStaleLastRunFromAFinalClaimOnly(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	ago := func(m int) time.Time { return time.Now().UTC().Add(-time.Duration(m) * time.Minute) }
 	last := func(id string, at time.Time) LastRun {
@@ -308,6 +317,7 @@ func TestReconcileRepairsAStaleLastRunFromAFinalClaimOnly(t *testing.T) {
 }
 
 func TestMissedCheckpointNeverMovesBackward(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	_ = home.SetMissedThrough("j", utc(2026, 10, 20, 12, 0))
 	_ = home.SetMissedThrough("j", utc(2026, 10, 20, 11, 0))

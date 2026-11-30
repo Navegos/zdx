@@ -33,6 +33,7 @@ func stageSign() string {
 }
 
 func TestGenerationsStageUseAndPrune(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	root := h.DefaultGenerations()
@@ -106,6 +107,7 @@ func legacyRustEnginePlist(h *Host, program, root string) string {
 }
 
 func TestTheEnginePlistRunsTheCoordinatorAndALegacyOneIsOutdated(t *testing.T) {
+	t.Parallel()
 	h := fixtureHost()
 	plist := h.RenderPlist(Engine, "/Users/x/.local/bin/zdx", "/Users/x/projects")
 	if !strings.Contains(plist, "exec '/Users/x/.local/bin/zdx' '--root' '/Users/x/projects' 'engine' 'launch' '--generations' '/Users/x/.local/lib/zdx'") {
@@ -126,6 +128,7 @@ func TestTheEnginePlistRunsTheCoordinatorAndALegacyOneIsOutdated(t *testing.T) {
 }
 
 func TestTheEngineInstallIsCheckedAndGuarded(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	program := h.DefaultProgram()
@@ -186,6 +189,7 @@ func TestTheEngineInstallIsCheckedAndGuarded(t *testing.T) {
 // coordinator of the default install root in its place; with no current
 // generation it changes nothing and says how to stage one.
 func TestARestartAdoptsALegacyRustEnginePlist(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	program := h.DefaultProgram()
@@ -218,6 +222,7 @@ func TestARestartAdoptsALegacyRustEnginePlist(t *testing.T) {
 // guard too, and an engine that never answers is
 // reported, not taken as installed and ready.
 func TestAnEngineReinstallOnAnotherRootIsGuardedAndWaited(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	program := h.DefaultProgram()

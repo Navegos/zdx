@@ -274,6 +274,7 @@ var webm = []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42, 0x86, 0x81, 0x01, 0x42, 0x
 // the HTTP answer: model requests, thread records, the renderer's routed
 // turns, bundles and their queued markers.
 func TestRealFeedback(t *testing.T) {
+	t.Parallel()
 	f := startFeedback(t)
 	srv := f.http.URL
 	thread := parityThread

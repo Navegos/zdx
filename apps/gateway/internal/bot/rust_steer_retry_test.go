@@ -44,6 +44,7 @@ func count(texts []string, part string) int {
 // message sent meanwhile is not steered: it runs as the next turn, after
 // the first reply.
 func TestRealRustSteerJoinsTheRunningTurnAndQueueWaits(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
 			w.Header().Set("Content-Type", "text/event-stream")
@@ -107,6 +108,7 @@ func TestRealRustSteerJoinsTheRunningTurnAndQueueWaits(t *testing.T) {
 // not added (Not added: the turn was cancelled): it is never saved and
 // never runs.
 func TestRealRustCancelDropsAnUnreadSteer(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		select {
 		case <-ctx.Done():
@@ -142,6 +144,7 @@ func TestRealRustCancelDropsAnUnreadSteer(t *testing.T) {
 // request ends with the newer message, no message is saved twice, and only
 // the answered turns deliver.
 func TestRealRustRetryAnswersTheLatestMessage(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		switch n {
 		case 0:
@@ -203,6 +206,7 @@ func (r *realRust) keptInputs() []map[string]any {
 // (an ambiguous kept input, written here as a runner that stopped would
 // leave it) refuses Try again visibly, and runs and changes nothing.
 func TestRealRustRetryRefusesAnAmbiguousThread(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
 			w.Header().Set("Content-Type", "application/json")

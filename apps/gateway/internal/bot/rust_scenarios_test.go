@@ -392,6 +392,7 @@ const realThread = "telegram--100-topic-5"
 // A failed turn offers Try again; the tap reruns the saved history: no
 // second user message, and the answer arrives.
 func TestRealRustRetryReruns(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
 			w.Header().Set("Content-Type", "application/json")
@@ -426,6 +427,7 @@ func TestRealRustRetryReruns(t *testing.T) {
 // Cancel stops the running turn in the service; the status says so and the
 // thread settles.
 func TestRealRustCancelStopsTheTurn(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, _ int, w http.ResponseWriter) {
 		select {
 		case <-ctx.Done():
@@ -453,6 +455,7 @@ func TestRealRustCancelStopsTheTurn(t *testing.T) {
 // before a safe point, so the service runs it as the next turn, which the
 // renderer subscription renders and releases.
 func TestRealRustSteerRunsAsNextTurnThroughTheRenderer(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	open := func() { releaseOnce.Do(func() { close(release) }) }
@@ -494,6 +497,7 @@ func TestRealRustSteerRunsAsNextTurnThroughTheRenderer(t *testing.T) {
 // A persistent-profile topic resolves as profile and is submitted without
 // ordinary; the profile turn answers like an ordinary one.
 func TestRealRustProfileTopic(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("PROFILE-ANSWER"))
 	// Create the profile thread the way `zdx engine send` does.
 	threadID := realThread
@@ -525,6 +529,7 @@ func TestRealRustProfileTopic(t *testing.T) {
 // fails (no document fallback). The final
 // record's summary (Rust's text) is posted once.
 func TestRealRustReplyWithFiles(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	doc := writeFile(t, "report.pdf", []byte("%PDF-1.4 synthetic"))
 	png := writeFile(t, "shot.png", []byte("\x89PNG\r\n\x1a\n0000"))
@@ -592,6 +597,7 @@ func TestRealRustReplyWithFiles(t *testing.T) {
 // under the temp home) and Rust's compose_user_text: the model sees both
 // saved paths and the caption, and the answer is delivered.
 func TestRealRustDocumentAlbum(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("DOCS-ANSWER"))
 	r.tg.files = map[string]string{"docs/d1": "%PDF-1.4 one", "docs/d2": "%PDF-1.4 two"}
 	store := filepath.Join(r.home, "telegram")
@@ -626,6 +632,7 @@ func TestRealRustDocumentAlbum(t *testing.T) {
 // (artifacts_list, artifact_resolve) and uploads it as a reply to the card;
 // thread_view shows the turn. Needs a binary with the view capabilities.
 func TestRealRustViewsSendFileAndThreadView(t *testing.T) {
+	t.Parallel()
 	page := writeFile(t, "page.html", []byte("<html><body>synthetic</body></html>"))
 	r := startRealRust(t, answer("VIEWS-ANSWER\\n<medias><media>"+page+"</media></medias>"))
 	if err := r.eng.RequireAll(context.Background(), engine.CapThreadViews, engine.CapArtifactViews); err != nil {
@@ -691,6 +698,7 @@ func (m testMedia) PrepareImage(ctx context.Context, img intake.ImageFile) (inta
 // message is saved without a transcript (the temp home configures no
 // transcription), as Rust composes it.
 func TestRealRustPhotoAndVoice(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("MEDIA-ANSWER"))
 	if err := r.eng.RequireAll(context.Background(), engine.CapPrepareImage, engine.CapTranscribeAudio); err != nil {
 		t.Fatalf("stale binary (rebuild it with media operations): %v", err)
@@ -730,6 +738,7 @@ func TestRealRustPhotoAndVoice(t *testing.T) {
 // transcript reaches the model; a provider failure leaves the saved path
 // and the turn still runs, as in the Rust bot.
 func TestRealRustVoiceTranscription(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var stt []string
 	fail := false

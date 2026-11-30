@@ -17,6 +17,7 @@ import (
 // While the service does not answer, a polled batch is not handed off and
 // no further poll confirms it; a stop then leaves it for the next process.
 func TestPollerHoldsABatchWhileTheServiceIsDown(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	src := &scriptedSource{cancel: cancel, batches: [][]telegram.Update{
@@ -116,6 +117,7 @@ func (r *flakyResolver) ResolveTopic(ctx context.Context, chat int64, topic *int
 
 // A request that never reached the service is sent again; the turn runs once.
 func TestIntakeSendsAgainOnlyWhatWasNeverSent(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -141,6 +143,7 @@ func TestIntakeSendsAgainOnlyWhatWasNeverSent(t *testing.T) {
 
 // An ambiguous submit is never sent again: the user is told, once.
 func TestIntakeNeverResendsAnAmbiguousSubmit(t *testing.T) {
+	t.Parallel()
 	for _, ambiguous := range []error{
 		engine.ErrNoAnswer,
 		fmt.Errorf("%w: send request: broken pipe", engine.ErrRequestOutcomeUnknown),
@@ -162,6 +165,7 @@ func TestIntakeNeverResendsAnAmbiguousSubmit(t *testing.T) {
 
 // Retrying stops at the window and tells the user.
 func TestIntakeGivesUpAfterTheRetryWindow(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -185,6 +189,7 @@ func TestIntakeGivesUpAfterTheRetryWindow(t *testing.T) {
 // A failed capability check before a submit sent no submit, whatever the
 // status call's own outcome: the submit may go out again.
 func TestSubmitCapabilityCheckFailureIsNotSent(t *testing.T) {
+	t.Parallel()
 	c := engine.NewClient(t.TempDir() + "/none.sock")
 	_, err := c.SubmitOrdinary(context.Background(), engine.Submit{})
 	if !errors.Is(err, engine.ErrRequestNotSent) || errors.Is(err, engine.ErrRequestOutcomeUnknown) {
@@ -195,6 +200,7 @@ func TestSubmitCapabilityCheckFailureIsNotSent(t *testing.T) {
 // A Cancel that loses the race to the turn's end shows the real outcome:
 // the completed reply goes out and the status never says Cancelled.
 func TestCancelAfterCompletionKeepsTheReply(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -235,6 +241,7 @@ func TestCancelAfterCompletionKeepsTheReply(t *testing.T) {
 // A lost connection is no failure for a turn the service replays: the
 // status says the reply may still come, with no error and no Try again.
 func TestLostConnectionOfAReplayableTurnPostsNoError(t *testing.T) {
+	t.Parallel()
 	for _, replayable := range []bool{true, false} {
 		tg := newFakeTG(t)
 		svc := newFakeSvc(t, nil)
@@ -271,6 +278,7 @@ func TestLostConnectionOfAReplayableTurnPostsNoError(t *testing.T) {
 // Worker events run per owner, in order, off the bridge loop: a slow owner
 // delays nobody else, and Before waits only for its own owner's backlog.
 func TestOwnerQueuesOrderPerOwnerOnly(t *testing.T) {
+	t.Parallel()
 	var q ownerQueues
 	var mu sync.Mutex
 	var order []string

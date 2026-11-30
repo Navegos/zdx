@@ -30,6 +30,7 @@ func (s *syncBuffer) Write(p []byte) (int, error) {
 // against a backend whose agents call never answers: quitting must cancel
 // it, Run must return, and no goroutine may stay behind.
 func TestProgramQuitsCleanlyWithAFetchInFlight(t *testing.T) {
+	t.Parallel()
 	baseline := runtime.NumGoroutine()
 	var blocked, released atomic.Int32
 	f := &fake{

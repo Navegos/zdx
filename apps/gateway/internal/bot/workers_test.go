@@ -9,6 +9,7 @@ import (
 )
 
 func TestWorkerUpdateNoticeMatchesTheRustBot(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"completed": `✅ Worker 🛠 <a href="https://x/?startapp=w">a &lt;b&gt;</a> finished · reviewing…`,
 		"cancelled": `🚫 Worker 🛠 <a href="https://x/?startapp=w">a &lt;b&gt;</a> was cancelled · reviewing…`,
@@ -29,6 +30,7 @@ func TestWorkerUpdateNoticeMatchesTheRustBot(t *testing.T) {
 }
 
 func TestWorkerNoticesPostOnlyForOwnedCompletions(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapThreadViews})
 	svc.view = func(req map[string]any) map[string]any {
@@ -64,6 +66,7 @@ func TestWorkerNoticesPostOnlyForOwnedCompletions(t *testing.T) {
 }
 
 func TestQueueCommandMatchesTheRustBot(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"/queue run the tests":     "run the tests",
 		"/queue@zdx_bot  later ":   "later",

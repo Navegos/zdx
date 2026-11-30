@@ -148,6 +148,7 @@ func install(t *testing.T, h *Host, s Service) {
 }
 
 func TestTargetsLabelsAndOrder(t *testing.T) {
+	t.Parallel()
 	for target, want := range map[string]string{"bot": "bot", "scheduler": "scheduler", "engine": "engine", "all": "bot,scheduler,engine"} {
 		got, err := ParseTarget(target)
 		if err != nil || names(got) != strings.ReplaceAll(want, ",", ", ") {
@@ -169,6 +170,7 @@ func TestTargetsLabelsAndOrder(t *testing.T) {
 }
 
 func TestFormatUptime(t *testing.T) {
+	t.Parallel()
 	for d, want := range map[time.Duration]string{59 * time.Second: "59s", 61 * time.Second: "1m", 3*time.Hour + 5*time.Minute: "3h 5m", 50 * time.Hour: "2d 2h"} {
 		if got := FormatUptime(d); got != want {
 			t.Fatalf("%v: %q", d, got)
@@ -183,6 +185,7 @@ func fixtureHost() *Host { return &Host{Home: "/Users/x", ZdxHome: "/Users/x/.zd
 // wrote (the golden files were checked against it). The Rust reader
 // (zdx_engine::service::parse_launch) parses the same files.
 func TestPlistsMatchTheGoldenFiles(t *testing.T) {
+	t.Parallel()
 	h := fixtureHost()
 	golden := map[string]string{"escaped": h.RenderPlist(Scheduler, "/tmp/a&b/zdx", "/Users/x/it's <work> & co")}
 	for _, s := range All {
@@ -204,6 +207,7 @@ func TestPlistsMatchTheGoldenFiles(t *testing.T) {
 }
 
 func TestPlistEscapesAndReadsBack(t *testing.T) {
+	t.Parallel()
 	h := fixtureHost()
 	root := "/Users/x/it's <work> & co"
 	plist := h.RenderPlist(Scheduler, "/tmp/a&b/zdx", root)
@@ -232,6 +236,7 @@ func TestPlistEscapesAndReadsBack(t *testing.T) {
 }
 
 func TestOutdatedDefinitions(t *testing.T) {
+	t.Parallel()
 	h := fixtureHost()
 	root := "/Users/x/projects/zdx"
 	current := h.RenderPlist(Bot, "/Users/x/.local/bin/zdx-go", root)
@@ -259,6 +264,7 @@ func TestOutdatedDefinitions(t *testing.T) {
 }
 
 func TestCheckProgram(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	zdx := filepath.Join(dir, "zdx")
 	write(t, zdx, "")
@@ -278,6 +284,7 @@ func TestCheckProgram(t *testing.T) {
 }
 
 func TestLivenessTellsZombiesFromLiveProcesses(t *testing.T) {
+	t.Parallel()
 	if !Alive(os.Getpid()) || !Alive(liveChild(t)) {
 		t.Fatal("a live process is not alive")
 	}
@@ -306,6 +313,7 @@ func TestLivenessTellsZombiesFromLiveProcesses(t *testing.T) {
 }
 
 func TestRunningRemovesAStalePIDFileUnlessObserving(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	writePID(t, h, "bot", deadPID(t))
 	h.Observe = true
@@ -333,6 +341,7 @@ func marker(t *testing.T, h *Host, name string, fields map[string]any) string {
 // A marker counts while the process that wrote it runs: same PID and start
 // time, or (without birth_id) a process not started after the marker.
 func TestActiveRunsUseProcessIdentity(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	me := os.Getpid()
 	birth, ok := Birth(me)
@@ -383,6 +392,7 @@ func activeRun(t *testing.T, h *Host) {
 }
 
 func TestTheGuardBlocksActiveRunsUnlessForced(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	if err := h.guard("restart", All, false); err != nil {
 		t.Fatal(err)
@@ -452,6 +462,7 @@ func startEngine(t *testing.T, h *Host) *fakeEngine {
 // force overrides; a settled service allows it; one that does not answer
 // counts as busy.
 func TestTheGuardAsksTheEngine(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	writePID(t, h, "engine", os.Getpid())
 	if err := h.guard("restart", []Service{Engine}, false); err == nil || !strings.HasPrefix(err.Error(), "restart blocked: the engine service would lose unknown work (status unavailable:") {
@@ -484,6 +495,7 @@ func TestTheGuardAsksTheEngine(t *testing.T) {
 }
 
 func TestRestartChecksEveryInstallFirst(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	install(t, h, Engine)
 	_, err := h.Restart(All, true)
@@ -503,6 +515,7 @@ func TestRestartChecksEveryInstallFirst(t *testing.T) {
 // is bootstrapped; a restarted engine is waited for until a new process
 // answers, before the next service restarts.
 func TestRestartKickstartsOrBootstrapsInOrder(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	for _, s := range All {
 		install(t, h, s)
@@ -538,6 +551,7 @@ func TestRestartKickstartsOrBootstrapsInOrder(t *testing.T) {
 }
 
 func TestARestartedEngineThatDoesNotAnswerIsReported(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	h.Timing.EngineReady = 300 * time.Millisecond
 	install(t, h, Engine)
@@ -557,6 +571,7 @@ echo '`+report+`'`)
 // An outdated definition is installed again with the default program and
 // the installed root, not kickstarted; another ZDX_HOME refuses.
 func TestRestartReinstallsAnOutdatedDefinition(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	root := t.TempDir()
 	root, _ = filepath.EvalSymlinks(root)
@@ -586,6 +601,7 @@ func TestRestartReinstallsAnOutdatedDefinition(t *testing.T) {
 }
 
 func TestInstallWritesThePlistAndBootstraps(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	root := t.TempDir()
 	program := filepath.Join(h.Home, "bin", "zdx")
@@ -628,6 +644,7 @@ func dirExists(p string) bool {
 // The bot program must pass its read-only preflight before its plist is
 // written; every refusal leaves launchd and the plist alone.
 func TestInstallBotNeedsAReadyPreflight(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	root := t.TempDir()
 	program := filepath.Join(h.Home, "zdx-go-stub")
@@ -664,6 +681,7 @@ func TestInstallBotNeedsAReadyPreflight(t *testing.T) {
 }
 
 func TestStartStopUninstall(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	if _, err := h.Start(Bot); err == nil || !strings.Contains(err.Error(), "run `zdx service install bot` first") {
 		t.Fatal(err)
@@ -712,6 +730,7 @@ func supervisedBot(t *testing.T, h *Host) {
 func ptr(s string) *string { return &s }
 
 func TestQueueNeedsASupervisedBotAndMerges(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	if _, err := h.Queue(All, nil); err == nil || !strings.Contains(err.Error(), "bot service is not running under a supervisor") {
 		t.Fatal(err)
@@ -751,6 +770,7 @@ func TestQueueNeedsASupervisedBotAndMerges(t *testing.T) {
 }
 
 func TestAQueuedRestartIsFulfilledByANewerProcess(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	q := &QueuedRestart{Services: []Service{Bot}, RequestedAt: Timestamp(time.Now().Add(-time.Hour))}
 	if h.fulfilled(q) {
@@ -763,6 +783,7 @@ func TestAQueuedRestartIsFulfilledByANewerProcess(t *testing.T) {
 }
 
 func TestTimestampsAreWrittenAsChronoWritesThem(t *testing.T) {
+	t.Parallel()
 	base := time.Date(2026, 11, 27, 12, 0, 0, 0, time.FixedZone("x", -3*3600))
 	for ns, want := range map[int]string{0: "2026-11-27T15:00:00Z", 5e8: "2026-11-27T15:00:00.500Z", 123456000: "2026-11-27T15:00:00.123456Z", 1: "2026-11-27T15:00:00.000000001Z"} {
 		if got := Timestamp(base.Add(time.Duration(ns))).String(); got != want {
@@ -791,6 +812,7 @@ func writeQueue(t *testing.T, h *Host, services string, thread *string) {
 // outdated bot kept running, dropped without a supervisor, a failed peer
 // restart, an unreadable request, and a done peer restart.
 func TestRunQueuedOutcomes(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	if r := h.RunQueued(); r.Status != QueuedNone {
 		t.Fatal(r)
@@ -850,6 +872,7 @@ func TestRunQueuedOutcomes(t *testing.T) {
 }
 
 func TestStatusJSONAndText(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	now := time.Now()
 	h.Now = func() time.Time { return now }
@@ -919,6 +942,7 @@ func TestStatusJSONAndText(t *testing.T) {
 }
 
 func TestLogsTail(t *testing.T) {
+	t.Parallel()
 	h, _ := testHost(t)
 	write(t, h.LogPath(Bot, true), "a\r\nb\nc\n")
 	var out strings.Builder
@@ -939,6 +963,7 @@ func TestLogsTail(t *testing.T) {
 // change what happens: keys match exactly and once, required fields are
 // present, PIDs parse as Rust's u32, and text must be UTF-8.
 func TestInputsAreReadAsRustReadsThem(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	for _, q := range []string{
 		`{"SERVICES":["scheduler"],"requested_at":"2030-01-01T00:00:00Z"}`,
@@ -1003,6 +1028,7 @@ func TestInputsAreReadAsRustReadsThem(t *testing.T) {
 // A status reply Rust could not decode is not trusted as settled, before a
 // restart or as a restarted engine's readiness.
 func TestAMalformedEngineStatusIsBusy(t *testing.T) {
+	t.Parallel()
 	h, l := testHost(t)
 	writePID(t, h, "engine", os.Getpid())
 	f := startEngine(t, h)
@@ -1031,6 +1057,7 @@ func TestAMalformedEngineStatusIsBusy(t *testing.T) {
 }
 
 func TestPathsCompareAsRustPaths(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		a, b string
 		same bool

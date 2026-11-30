@@ -20,6 +20,7 @@ const feedbackPath = "/api/threads/telegram--1001234-topic-77/artifacts/feedback
 // The gate sees the route of a bot-minted id (conversation.Parse); a thread
 // with no chat skips it and is refused by the engine.
 func TestFeedbackGateGetsTheThreadRoute(t *testing.T) {
+	t.Parallel()
 	var routes []FeedbackRoute
 	engine := &fakeEngine{feedback: func(context.Context, FeedbackSubmit) (FeedbackResult, error) {
 		return FeedbackResult{Status: "queued"}, nil
@@ -35,6 +36,7 @@ func TestFeedbackGateGetsTheThreadRoute(t *testing.T) {
 }
 
 func TestFeedbackIsQueuedOnceAndPassedVerbatim(t *testing.T) {
+	t.Parallel()
 	var got FeedbackSubmit
 	engine := &fakeEngine{feedback: func(_ context.Context, req FeedbackSubmit) (FeedbackResult, error) {
 		got = req
@@ -60,6 +62,7 @@ func TestFeedbackIsQueuedOnceAndPassedVerbatim(t *testing.T) {
 }
 
 func TestFeedbackRefusalsBeforeTheEngine(t *testing.T) {
+	t.Parallel()
 	engine := &fakeEngine{feedback: func(context.Context, FeedbackSubmit) (FeedbackResult, error) {
 		return FeedbackResult{Status: "queued"}, nil
 	}}
@@ -92,6 +95,7 @@ func TestFeedbackRefusalsBeforeTheEngine(t *testing.T) {
 // A thread with no chat goes to the engine, which knows whether it is a
 // worker and words the refusal; the gate never sees it.
 func TestFeedbackOnAThreadWithoutAChatIsRefusedByTheEngine(t *testing.T) {
+	t.Parallel()
 	message := "Feedback on a worker thread cannot be sent from the Mini App yet."
 	engine := &fakeEngine{feedback: func(context.Context, FeedbackSubmit) (FeedbackResult, error) {
 		return FeedbackResult{}, &EngineError{Code: CodeNotRoutable, Message: message}
@@ -101,6 +105,7 @@ func TestFeedbackOnAThreadWithoutAChatIsRefusedByTheEngine(t *testing.T) {
 }
 
 func TestFeedbackEngineErrorsMapToTheExistingStatuses(t *testing.T) {
+	t.Parallel()
 	var next error
 	engine := &fakeEngine{feedback: func(context.Context, FeedbackSubmit) (FeedbackResult, error) {
 		return FeedbackResult{}, next
@@ -137,6 +142,7 @@ func TestFeedbackEngineErrorsMapToTheExistingStatuses(t *testing.T) {
 }
 
 func TestFeedbackSlotsInFlightKeysAndDisconnects(t *testing.T) {
+	t.Parallel()
 	entered := make(chan context.Context, 4)
 	release := make(chan struct{})
 	engine := &fakeEngine{feedback: func(ctx context.Context, _ FeedbackSubmit) (FeedbackResult, error) {
@@ -191,6 +197,7 @@ func TestFeedbackSlotsInFlightKeysAndDisconnects(t *testing.T) {
 }
 
 func TestFeedbackBodyLimit(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("allocates the 48 MiB limit")
 	}
@@ -218,6 +225,7 @@ func (r repeatReader) Read(p []byte) (int, error) {
 }
 
 func TestMonitorCachesTheSnapshotAndNeverAwaitsQuotas(t *testing.T) {
+	t.Parallel()
 	quotaGate := make(chan struct{})
 	var quotaCalls atomic.Int32
 	var failQuotas atomic.Bool
@@ -298,6 +306,7 @@ func TestMonitorCachesTheSnapshotAndNeverAwaitsQuotas(t *testing.T) {
 }
 
 func TestMonitorSnapshotIsSingleFlight(t *testing.T) {
+	t.Parallel()
 	start := make(chan struct{})
 	engine := &fakeEngine{
 		monitor: func() (json.RawMessage, error) {
@@ -325,6 +334,7 @@ func TestMonitorSnapshotIsSingleFlight(t *testing.T) {
 }
 
 func TestUsageWindowValidationAndCache(t *testing.T) {
+	t.Parallel()
 	var days []int
 	engine := &fakeEngine{usage: func(d int) (json.RawMessage, error) {
 		days = append(days, d)
@@ -343,6 +353,7 @@ func TestUsageWindowValidationAndCache(t *testing.T) {
 }
 
 func TestWorkspacesPassThrough(t *testing.T) {
+	t.Parallel()
 	engine := &fakeEngine{workspaces: func() (json.RawMessage, error) {
 		return json.RawMessage(`{"workspaces":[{"root":"/r"}]}`), nil
 	}}
@@ -351,6 +362,7 @@ func TestWorkspacesPassThrough(t *testing.T) {
 }
 
 func TestGitRoutesForwardToTheEngine(t *testing.T) {
+	t.Parallel()
 	var diff GitDiff
 	var scopeArgs, statusID string
 	engine := &fakeEngine{
@@ -392,6 +404,7 @@ func TestGitRoutesForwardToTheEngine(t *testing.T) {
 }
 
 func TestNewRequiresTokenAndEngine(t *testing.T) {
+	t.Parallel()
 	if _, err := New(Config{Engine: &fakeEngine{}}); err == nil {
 		t.Fatal("accepted an empty bot token")
 	}
@@ -461,6 +474,7 @@ func (e *idempotentEngine) count(key string) int {
 }
 
 func TestFeedbackRejectedNotSentAndUnknownOutcomes(t *testing.T) {
+	t.Parallel()
 	const body = `{"submission_id":"s1"}`
 	key := "telegram--1001234-topic-77/s1"
 	queuedOK := `{"status":"queued","annotations":1,"stale":false}`
@@ -533,6 +547,7 @@ func TestFeedbackRejectedNotSentAndUnknownOutcomes(t *testing.T) {
 // submission is queued once, a retry while it runs is told to wait, and a
 // retry after it is a duplicate.
 func TestFeedbackClientDisconnectThenRetry(t *testing.T) {
+	t.Parallel()
 	const body = `{"submission_id":"s-disconnect"}`
 	key := "telegram--1001234-topic-77/s-disconnect"
 	engine := newIdempotentEngine()

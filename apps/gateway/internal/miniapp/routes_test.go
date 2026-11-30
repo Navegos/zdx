@@ -15,6 +15,7 @@ import (
 )
 
 func TestThreadViewSetsDeliveringAroundTheEngineRead(t *testing.T) {
+	t.Parallel()
 	tracker := &DeliveryTracker{}
 	var during func()
 	var gotAfter *uint64
@@ -76,6 +77,7 @@ func TestThreadViewSetsDeliveringAroundTheEngineRead(t *testing.T) {
 }
 
 func TestThreadRoutesRefuseBadInputBeforeTheEngine(t *testing.T) {
+	t.Parallel()
 	engine := &fakeEngine{}
 	ts := newTestServer(t, engine)
 	for _, path := range []string{
@@ -99,6 +101,7 @@ func TestThreadRoutesRefuseBadInputBeforeTheEngine(t *testing.T) {
 }
 
 func TestThreadRoutesMapEngineAnswers(t *testing.T) {
+	t.Parallel()
 	notFound := &EngineError{Code: CodeNotFound, Message: "Thread not found"}
 	engine := &fakeEngine{
 		threadList: func(kind string) (json.RawMessage, error) {
@@ -120,6 +123,7 @@ func TestThreadRoutesMapEngineAnswers(t *testing.T) {
 
 // A missing engine capability is a 503 that says so, never an empty 200.
 func TestMissingCapabilitiesAnswer503(t *testing.T) {
+	t.Parallel()
 	ts := newTestServer(t, &fakeEngine{})
 	for _, route := range apiRoutes {
 		var got response
@@ -135,6 +139,7 @@ func TestMissingCapabilitiesAnswer503(t *testing.T) {
 }
 
 func TestArtifactFileServesOnlyWhatTheEngineResolves(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	report := filepath.Join(dir, `re"port.html`)
 	if err := os.WriteFile(report, []byte("<h1>report</h1>"), 0o600); err != nil {
@@ -215,6 +220,7 @@ func TestArtifactFileServesOnlyWhatTheEngineResolves(t *testing.T) {
 
 // The version is the engine's: Go passes the body through and never hashes.
 func TestArtifactVersionIsTheEngines(t *testing.T) {
+	t.Parallel()
 	var asked []string
 	body := `{"sha256":"` + strings.Repeat("ab", 32) + `","size_bytes":3,"modified_at":"2026-11-13T10:00:00.123+00:00"}`
 	engine := &fakeEngine{
@@ -247,6 +253,7 @@ func TestArtifactVersionIsTheEngines(t *testing.T) {
 }
 
 func TestArtifactImageHeadersErrorsAndConcurrency(t *testing.T) {
+	t.Parallel()
 	var running, peak int32
 	release := make(chan struct{})
 	engine := &fakeEngine{canonical: func(ctx context.Context, _ string, path string) (CanonicalImage, error) {
@@ -335,6 +342,7 @@ func TestArtifactImageHeadersErrorsAndConcurrency(t *testing.T) {
 }
 
 func TestDeliveryTracker(t *testing.T) {
+	t.Parallel()
 	tracker := &DeliveryTracker{}
 	if tracker.Running("t") || tracker.Finished() != 0 {
 		t.Fatal("new tracker not idle")
@@ -352,6 +360,7 @@ func TestDeliveryTracker(t *testing.T) {
 }
 
 func TestFormatting(t *testing.T) {
+	t.Parallel()
 	for d, want := range map[time.Duration]string{
 		42 * time.Second:                      "42s",
 		12 * time.Minute:                      "12m",
@@ -372,6 +381,7 @@ func TestFormatting(t *testing.T) {
 // no other carrier of initData is accepted. Responses that do carry bytes
 // are sandboxed in case one is ever rendered.
 func TestArtifactBytesNeedTheHeaderAndAreSandboxed(t *testing.T) {
+	t.Parallel()
 	page := filepath.Join(t.TempDir(), "page.html")
 	if err := os.WriteFile(page, []byte("<script>fetch('/api/threads')</script>"), 0o600); err != nil {
 		t.Fatal(err)

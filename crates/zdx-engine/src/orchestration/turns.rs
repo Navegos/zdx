@@ -859,7 +859,7 @@ mod tests {
     /// is not a thread control, is refused and touches no worker.
     #[tokio::test]
     async fn thread_control_calls_run_as_the_scope_thread_and_only_its_tools() {
-        let _home = crate::test_support::temp_zdx_home();
+        let _home = crate::test_support::temp_zdx_home_in_env();
         let root = tempfile::tempdir().unwrap();
         let control = super::super::coordinator_ops::PlannedWorkers::for_test(
             Vec::new(),

@@ -38,6 +38,7 @@ func parse(t *testing.T, content string) (Definition, error) {
 }
 
 func TestParseMinimalJobDefaults(t *testing.T) {
+	t.Parallel()
 	def, err := parse(t, "---\n---\nGenerate morning report from recent threads.")
 	if err != nil {
 		t.Fatal(err)
@@ -49,6 +50,7 @@ func TestParseMinimalJobDefaults(t *testing.T) {
 }
 
 func TestParseReadsEveryKey(t *testing.T) {
+	t.Parallel()
 	def, err := parse(t, "\ufeff---\r\n# a comment\r\nschedule: \"*/5 8-10 * * 1-5\" # weekdays\r\nmodel: claude-cli:claude-opus-5@high\r\nsubagent: 'explorer'\r\nroot: \"~/work/space\"\r\ntimeout_secs: 900\r\nmax_retries: 2\r\ngrace_secs: ~\r\n...\r\n\r\n  Prompt body.  \r\n")
 	if err != nil {
 		t.Fatal(err)
@@ -64,6 +66,7 @@ func TestParseReadsEveryKey(t *testing.T) {
 }
 
 func TestParseRejectsBadFiles(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"no frontmatter":                                  "Missing YAML frontmatter",
 		"---\nmodel: a\n":                                 "Unterminated YAML frontmatter",
@@ -95,6 +98,7 @@ func TestParseRejectsBadFiles(t *testing.T) {
 }
 
 func TestParseKeepsAnEmptyRootForResolution(t *testing.T) {
+	t.Parallel()
 	def, err := parse(t, "---\nroot: \"  \"\n---\nprompt")
 	if err != nil || def.Root == nil || *def.Root != "" {
 		t.Fatalf("%+v %v", def, err)
@@ -102,6 +106,7 @@ func TestParseKeepsAnEmptyRootForResolution(t *testing.T) {
 }
 
 func TestCatalogListsValidJobsAndIsolatesInvalidFiles(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	dir := home.JobsDir()
 	writeFile(t, filepath.Join(dir, "report.md"), "---\nschedule: \"0 8 * * *\"\n---\nprompt")
@@ -141,6 +146,7 @@ func TestCatalogListsValidJobsAndIsolatesInvalidFiles(t *testing.T) {
 }
 
 func TestOnceJobStateFollowsItsClaimAndTheClock(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	writeFile(t, filepath.Join(home.JobsDir(), "remind.md"), "---\nrun_at: \"2026-10-20T12:00:00Z\"\n---\nprompt")
 	job, err := LoadByName(home, "remind")
@@ -182,6 +188,7 @@ func TestOnceJobStateFollowsItsClaimAndTheClock(t *testing.T) {
 }
 
 func TestSummariesSortValidAndInvalidByName(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	writeFile(t, filepath.Join(home.JobsDir(), "b.md"), "---\nschedule: \"0 8 * * *\"\n---\nprompt")
 	writeFile(t, filepath.Join(home.JobsDir(), "a.md"), "---\nschedule: \"nope\"\n---\nprompt")
@@ -199,6 +206,7 @@ func TestSummariesSortValidAndInvalidByName(t *testing.T) {
 const editFixture = "---\n# owner: example\nroot: \"~/work\"   # keep me\nmodel: claude-cli:claude-opus-5@high # current pick\nsubagent: helper\nmax_retries: 1\n---\n\nBody line one.\n\nmodel: not frontmatter\n"
 
 func TestSetModelReplacesOnlyTheModelLine(t *testing.T) {
+	t.Parallel()
 	path := writeFile(t, filepath.Join(t.TempDir(), "job.md"), editFixture)
 	updated, err := SetModel(path, ptr("claude-cli@work:claude-sonnet-5@low@fast"))
 	if err != nil || *updated.Model != "claude-cli@work:claude-sonnet-5@low@fast" {
@@ -212,6 +220,7 @@ func TestSetModelReplacesOnlyTheModelLine(t *testing.T) {
 }
 
 func TestSetModelClearThenSetRoundTrips(t *testing.T) {
+	t.Parallel()
 	path := writeFile(t, filepath.Join(t.TempDir(), "job.md"), editFixture)
 	cleared, err := SetModel(path, nil)
 	if err != nil || cleared.Model != nil {
@@ -231,6 +240,7 @@ func TestSetModelClearThenSetRoundTrips(t *testing.T) {
 }
 
 func TestSetModelKeepsCRLFLineEndings(t *testing.T) {
+	t.Parallel()
 	path := writeFile(t, filepath.Join(t.TempDir(), "job.md"), "---\r\ntimeout_secs: 60\r\n---\r\nPrompt\r\n")
 	if _, err := SetModel(path, ptr("gemini:gemini-3.8-flash")); err != nil {
 		t.Fatal(err)
@@ -241,6 +251,7 @@ func TestSetModelKeepsCRLFLineEndings(t *testing.T) {
 }
 
 func TestSetModelRefusesInvalidEditsAndLeavesTheFileIntact(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	path := writeFile(t, filepath.Join(dir, "job.md"), editFixture)
 	for spec, want := range map[string]string{"a:b \"x": "invalid model spec", "  ": "model cannot be empty"} {

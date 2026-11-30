@@ -60,6 +60,7 @@ func startKeys(actions []Action) []string {
 func kinds(actions []Action) string { return fmt.Sprint(actions) }
 
 func TestOnceJobStartsOnTimeAndLateWithinGrace(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "remind", nil, ptr("2026-10-20T09:00:00-03:00"), nil)
 	w := newWorld()
 	if a := w.plan(tick(at(11, 59, 30), at(11, 59, 0)), j); len(a) != 0 {
@@ -74,6 +75,7 @@ func TestOnceJobStartsOnTimeAndLateWithinGrace(t *testing.T) {
 }
 
 func TestOnceJobPastGraceIsMissedNotRun(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "remind", nil, ptr("2026-10-20T12:00:00Z"), ptr(uint32(600)))
 	a := newWorld().plan(tick(at(12, 10, 1), at(12, 10, 0)), j)
 	if len(a) != 1 || a[0].Kind != ActMissOnce || a[0].Job != "remind" {
@@ -82,6 +84,7 @@ func TestOnceJobPastGraceIsMissedNotRun(t *testing.T) {
 }
 
 func TestOnceJobClaimsDecideArchiveWaitOrRecover(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "remind", nil, ptr("2026-10-20T12:00:00Z"), nil)
 	key, now := "20261020T120000Z", tick(at(12, 1, 0), at(12, 0, 30))
 	if a := newWorld().claim("remind", key, ClaimFinished).plan(now, j); len(a) != 1 || a[0].Kind != ActArchive {
@@ -98,6 +101,7 @@ func TestOnceJobClaimsDecideArchiveWaitOrRecover(t *testing.T) {
 }
 
 func TestBusyJobWaitsInsteadOfStartingTwice(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "remind", nil, ptr("2026-10-20T12:00:00Z"), nil)
 	w := newWorld()
 	w.busy["remind"] = true
@@ -107,6 +111,7 @@ func TestBusyJobWaitsInsteadOfStartingTwice(t *testing.T) {
 }
 
 func TestRecurringJobRunsOnlyTheLatestOccurrenceWithinGrace(t *testing.T) {
+	t.Parallel()
 	// Every 5 minutes, local UTC-3. 11:50 and 11:55 (UTC) ran; the scheduler was
 	// down from 11:58 to 12:07, so 12:00 and 12:05 passed while it was down.
 	j := planJob(t, "poll", ptr("*/5 * * * *"), nil, nil)
@@ -131,6 +136,7 @@ func TestRecurringJobRunsOnlyTheLatestOccurrenceWithinGrace(t *testing.T) {
 }
 
 func TestARecordedMissedSummaryIsNotRepeatedWhenTheTickWasNotSaved(t *testing.T) {
+	t.Parallel()
 	// 10:55, 11:00, and 11:05 expired unstarted; their summary was written,
 	// but last_checked_at stayed at 11:05.
 	j := planJob(t, "poll", ptr("*/5 * * * *"), nil, nil)
@@ -154,6 +160,7 @@ func TestARecordedMissedSummaryIsNotRepeatedWhenTheTickWasNotSaved(t *testing.T)
 }
 
 func TestRecurringOccurrenceAlreadyClaimedIsNotStartedAgain(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "daily", ptr("0 9 * * *"), nil, nil)
 	w := newWorld().claim("daily", "20261020T0900", ClaimFinished)
 	if a := w.plan(tick(at(12, 0, 30), at(12, 0, 0)), j); len(a) != 0 {
@@ -165,6 +172,7 @@ func TestRecurringOccurrenceAlreadyClaimedIsNotStartedAgain(t *testing.T) {
 }
 
 func TestRecurringOccurrencesBeforeTheFirstStartAreIgnored(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "daily", ptr("0 9 * * *"), nil, nil)
 	in := TickInput{Now: at(12, 5, 0), Since: at(12, 4, 0), LastCheckedAt: at(12, 4, 0)}
 	if a := newWorld().plan(in, j); len(a) != 0 {
@@ -173,6 +181,7 @@ func TestRecurringOccurrencesBeforeTheFirstStartAreIgnored(t *testing.T) {
 }
 
 func TestLongOutageReportsMissedOccurrencesFromACappedWindow(t *testing.T) {
+	t.Parallel()
 	j := planJob(t, "hourly", ptr("0 * * * *"), nil, nil)
 	long := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
 	a := newWorld().plan(TickInput{Now: at(12, 30, 0), Since: long, LastCheckedAt: long}, j)
@@ -182,6 +191,7 @@ func TestLongOutageReportsMissedOccurrencesFromACappedWindow(t *testing.T) {
 }
 
 func TestManualJobsAreNeverPlannedAndNextDueIgnoresThem(t *testing.T) {
+	t.Parallel()
 	jobs := []Definition{
 		planJob(t, "adhoc", nil, nil, nil),
 		planJob(t, "later", nil, ptr("2026-10-20T15:00:00Z"), nil),

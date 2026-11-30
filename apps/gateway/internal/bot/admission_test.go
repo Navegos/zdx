@@ -9,6 +9,7 @@ import (
 )
 
 func TestAdmissionCloseWaitsForAdmittedWorkAndHoldsNewWork(t *testing.T) {
+	t.Parallel()
 	a := &Admission{}
 	release, ok := a.Admit(context.Background())
 	if !ok {
@@ -75,6 +76,7 @@ func TestAdmissionCloseWaitsForAdmittedWorkAndHoldsNewWork(t *testing.T) {
 // A closed gate holds the update before hand-off; the offset does not move,
 // so a stop then leaves it unconfirmed for the next process.
 func TestPollerHoldsUpdatesAtAClosedGate(t *testing.T) {
+	t.Parallel()
 	a := &Admission{}
 	a.Close(context.Background())
 	ctx, cancel := context.WithCancel(context.Background())

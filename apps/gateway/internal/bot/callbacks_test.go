@@ -34,6 +34,7 @@ func lastMarkup(t *testing.T, tg *fakeTG) string {
 }
 
 func TestFollowupTapSendsTheSuggestionAndKeepsLinks(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -68,6 +69,7 @@ func TestFollowupTapSendsTheSuggestionAndKeepsLinks(t *testing.T) {
 }
 
 func TestFollowupDismissKeepsOnlyLinkRows(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, nil)
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -90,6 +92,7 @@ func TestFollowupDismissKeepsOnlyLinkRows(t *testing.T) {
 }
 
 func TestInertFollowupOnlyAnswers(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	h, _ := newHandler(tg, newFakeSvc(t, nil), TopicInfo{})
 	h.HandleCallback(context.Background(), tap(t, render.FollowupChosen, 900, ""))
@@ -101,6 +104,7 @@ func TestInertFollowupOnlyAnswers(t *testing.T) {
 
 // A reply's follow-ups are registered under the message that carries them.
 func TestDeliveryRegistersFollowups(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	d := &Deliverer{Telegram: tg.client(), Store: store, Followups: &Followups{}, Log: quiet}
@@ -134,6 +138,7 @@ func (f *fakeArtifacts) FindArtifact(_ context.Context, threadID, key string) (s
 const cardKey = "0123456789abcdef"
 
 func TestSendFileUploadsAsAReplyToTheCardAndRecordsIt(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapRecordDelivery})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: "effective-thread", Kind: TopicOrdinary})
@@ -160,6 +165,7 @@ func TestSendFileUploadsAsAReplyToTheCardAndRecordsIt(t *testing.T) {
 }
 
 func TestStaleSendFileTapUploadsNothingAndNotifiesOnce(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	stale := `{"ok":false,"error_code":400,"description":"Bad Request: query is too old and response timeout expired or query ID is invalid"}`
 	tg.queue("answerCallbackQuery", stale)
@@ -183,6 +189,7 @@ func TestStaleSendFileTapUploadsNothingAndNotifiesOnce(t *testing.T) {
 }
 
 func TestSendFileRefusals(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	h, _ := newHandler(tg, newFakeSvc(t, []string{engine.CapRecordDelivery}), TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
 	arts := &fakeArtifacts{err: errors.New("this file is no longer part of this chat")}
@@ -203,6 +210,7 @@ func TestSendFileRefusals(t *testing.T) {
 }
 
 func TestSendFileWithoutDeliveryRecordingUploadsNothing(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	h, _ := newHandler(tg, newFakeSvc(t, nil), TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
 	arts := &fakeArtifacts{path: writeFile(t, "p.html", []byte("x"))}
@@ -218,6 +226,7 @@ func TestSendFileWithoutDeliveryRecordingUploadsNothing(t *testing.T) {
 }
 
 func TestSendFileTapWhileSendingIsRefused(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	h, _ := newHandler(tg, newFakeSvc(t, []string{engine.CapRecordDelivery}), TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
 	arts := &fakeArtifacts{path: writeFile(t, "p.html", []byte("x")), block: make(chan struct{})}
@@ -234,6 +243,7 @@ func TestSendFileTapWhileSendingIsRefused(t *testing.T) {
 }
 
 func TestServiceArtifactsFindsByKeyThroughRustViews(t *testing.T) {
+	t.Parallel()
 	svc := newFakeSvc(t, []string{engine.CapArtifactViews})
 	svc.view = func(req map[string]any) map[string]any {
 		if req["op"] == engine.ViewArtifactResolve {

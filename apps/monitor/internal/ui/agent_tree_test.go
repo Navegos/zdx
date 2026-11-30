@@ -36,6 +36,7 @@ func shape(rows []data.Agent) string {
 }
 
 func TestAgentTreeNestsByReportedLineage(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{
 		run("w1", "orch-a", 2, "worker"), // the engine lists oldest first: children can come first
 		run("sub", "w1", 3, "explorer"),
@@ -60,6 +61,7 @@ func TestAgentTreeNestsByReportedLineage(t *testing.T) {
 }
 
 func TestAgentTreeIdleParentIsAContextRow(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{
 		run("w1", "orch-idle", 1, "worker"),
 		run("w2", "orch-idle", 2, "worker"),
@@ -76,6 +78,7 @@ func TestAgentTreeIdleParentIsAContextRow(t *testing.T) {
 }
 
 func TestAgentTreeBreaksCyclesAndSelfLinks(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{
 		run("a", "b", 1, "A"),
 		run("b", "a", 2, "B"),
@@ -96,6 +99,7 @@ func TestAgentTreeBreaksCyclesAndSelfLinks(t *testing.T) {
 }
 
 func TestAgentTreeDuplicateThreadUsesTheFirstRun(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{run("t", "", 1, "first"), run("t", "", 2, "second"), run("kid", "t", 3, "child")}
 	if got := shape(rows); got != "first\n└─ child\nsecond" {
 		t.Fatalf("got\n%s", got)
@@ -105,6 +109,7 @@ func TestAgentTreeDuplicateThreadUsesTheFirstRun(t *testing.T) {
 // TestAgentsSelectionFollowsARunThatMoves: a run that gets a parent (or
 // loses it) keeps the selection.
 func TestAgentsSelectionFollowsARunThatMoves(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{run("orch", "", 1, "orchestrator"), run("w", "", 2, "worker"), run("x", "", 3, "other")}
 	f := &fake{agents: func(context.Context) ([]data.Agent, error) { return rows, nil }}
 	m, c := newModel(t, f)
@@ -142,6 +147,7 @@ func TestAgentsSelectionFollowsARunThatMoves(t *testing.T) {
 }
 
 func TestModelSpecUsesOnlyReportedParts(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		model, provider, account, thinking *string
 		want                               string
@@ -170,6 +176,7 @@ func TestModelSpecUsesOnlyReportedParts(t *testing.T) {
 }
 
 func TestShortSpecKeepsModelAndThinking(t *testing.T) {
+	t.Parallel()
 	a := data.Agent{Model: ptr("gpt-6-astra"), Provider: ptr("openai-codex"), Account: ptr("work"), Thinking: ptr("high")}
 	spec := modelSpec(a)
 	for w, want := range map[int]string{
@@ -190,6 +197,7 @@ func TestShortSpecKeepsModelAndThinking(t *testing.T) {
 }
 
 func TestShortSpecCutsAtTheProviderBoundary(t *testing.T) {
+	t.Parallel()
 	a := data.Agent{Model: ptr("meta/llama-9:free"), Provider: ptr("openrouter")}
 	for w, want := range map[int]string{
 		30: "openrouter:meta/llama-9:free",

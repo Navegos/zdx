@@ -105,9 +105,11 @@ Scope: core runtime engine — config, agent orchestration, tools, prompt/contex
 ### Test isolation and storage state
 
 - Tests touching thread persistence/indexing or `$ZDX_HOME`-backed storage must hold `crate::test_support::temp_zdx_home()` for the duration of the test.
-- Do not call `std::env::set_var`/`remove_var` directly in tests; use `temp_zdx_home()` or pure helpers.
-- `temp_zdx_home()` returns an RAII guard (`TestZdxHomeGuard`) that acquires the engine test mutex, creates a `TempDir`, sets `ZDX_HOME`, resets `thread_index` caches, and restores original environment state on `Drop`.
-- Do not introduce process-global `OnceLock<PathBuf>` or `LazyLock<PathBuf>` cached paths derived from `ZDX_HOME` or environment state.
+- Do not call `std::env::set_var`/`remove_var` directly in tests; use the guards below or pure helpers.
+- `temp_zdx_home()` returns an RAII guard (`TestZdxHomeGuard`) with its own `TempDir` that `config::paths::zdx_home()` returns on the calling thread only (a `testing` thread-local), so these tests run in parallel. Elsewhere the process-wide `ZDX_HOME` names a shared sandbox, never the real home.
+- Use `temp_zdx_home_in_env()` when the code under test reads `ZDX_HOME` off the test thread: `spawn_blocking` (tool `execute_blocking`, skill runs, views), `std::thread::spawn`, a multi-thread runtime, a child process, or `${ZDX_HOME}` expansion. It also sets the process-wide `ZDX_HOME`, so those tests run one at a time. A test that reads the wrong home fails consistently; switch it to this guard.
+- Do not introduce process-global `OnceLock<PathBuf>` or `LazyLock<PathBuf>` cached paths derived from `ZDX_HOME` or environment state; key process-wide caches by path (`thread_index` keys its connection and sync times by database path).
+- A run lease (`flock`) dropped while a parallel test forks stays held until that child execs (the child shares the open file). A test that takes a lease again right after dropping one polls for it instead of asserting the first try.
 
 ### Logging / tracing
 

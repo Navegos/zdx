@@ -31,6 +31,7 @@ func msg(t *testing.T, raw string) *telegram.Message {
 }
 
 func TestMessageGate(t *testing.T) {
+	t.Parallel()
 	a := NewAllowlist([]int64{7}, []int64{-100})
 	cases := []struct {
 		name string
@@ -56,6 +57,7 @@ func TestMessageGate(t *testing.T) {
 }
 
 func TestCallbackGate(t *testing.T) {
+	t.Parallel()
 	a := NewAllowlist([]int64{7}, []int64{-100})
 	cb := func(user, chat int64, kind string, withMessage bool) *telegram.CallbackQuery {
 		q := &telegram.CallbackQuery{ID: "q", From: telegram.User{ID: user}}
@@ -129,6 +131,7 @@ func (r *recorder) HandleCallback(_ context.Context, q *telegram.CallbackQuery) 
 }
 
 func TestPollerAdvancesOffsetInMemoryAndRetriesErrors(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	src := &scriptedSource{
@@ -169,6 +172,7 @@ func TestPollerAdvancesOffsetInMemoryAndRetriesErrors(t *testing.T) {
 }
 
 func TestTopicQueuesSerializePerTopicAndRunTopicsConcurrently(t *testing.T) {
+	t.Parallel()
 	q := NewTopicQueues(context.Background())
 	a, b := KeyOf(-1, nil), KeyOf(-1, ptr(int64(5)))
 	release := make(chan struct{})
@@ -195,6 +199,7 @@ func TestTopicQueuesSerializePerTopicAndRunTopicsConcurrently(t *testing.T) {
 }
 
 func TestTicketCancelOnlyBeforeStart(t *testing.T) {
+	t.Parallel()
 	q := NewTopicQueues(context.Background())
 	k := KeyOf(1, nil)
 	started := make(chan struct{})
@@ -244,6 +249,7 @@ func (a *answers) AnswerCallbackQuery(_ context.Context, _ string, text *string)
 }
 
 func TestRouterGroupsAlbumsAndGatesSenders(t *testing.T) {
+	t.Parallel()
 	s := &sink{}
 	r := &Router{Allow: NewAllowlist([]int64{7}, nil), Messages: s, Callbacks: s, Log: quiet, Debounce: 20 * time.Millisecond}
 	member := func(id int64, from int64) *telegram.Message {
@@ -262,6 +268,7 @@ func TestRouterGroupsAlbumsAndGatesSenders(t *testing.T) {
 }
 
 func TestRouterAnswersDeniedCallbacks(t *testing.T) {
+	t.Parallel()
 	a := &answers{done: make(chan struct{})}
 	r := &Router{Allow: NewAllowlist([]int64{7}, nil), Answer: a, Messages: &sink{}, Callbacks: &sink{}, Log: quiet}
 	r.HandleCallback(context.Background(), &telegram.CallbackQuery{ID: "q", From: telegram.User{ID: 9}})
@@ -272,6 +279,7 @@ func TestRouterAnswersDeniedCallbacks(t *testing.T) {
 }
 
 func TestMediaGroupLateMemberOpensNewGroup(t *testing.T) {
+	t.Parallel()
 	var g MediaGroups
 	now := time.Unix(0, 0)
 	m := &telegram.Message{ID: 1, From: &telegram.User{ID: 7}, MediaGroupID: ptr("g")}
@@ -342,6 +350,7 @@ func write(conn net.Conn, v any) {
 }
 
 func TestBridgeRendersUnfollowedRoutedTurnsAndReleasesHolds(t *testing.T) {
+	t.Parallel()
 	sock, ln := listen(t)
 	releases := make(chan map[string]any, 4)
 	subscribed := make(chan map[string]any, 4)
@@ -435,6 +444,7 @@ func itoa(v int64) string {
 }
 
 func TestFeedbackGate(t *testing.T) {
+	t.Parallel()
 	a := NewAllowlist([]int64{7}, []int64{-100})
 	if !a.FeedbackAllowed(7, -100) || !a.FeedbackAllowed(7, 7) {
 		t.Fatal("allowed feedback refused")
@@ -445,6 +455,7 @@ func TestFeedbackGate(t *testing.T) {
 }
 
 func TestPollerStopsOnConflictAndConfirmsOnStop(t *testing.T) {
+	t.Parallel()
 	src := &scriptedSource{errs: []error{&telegram.APIError{Method: "getUpdates", Code: 409, Description: "Conflict: terminated by other getUpdates request"}}}
 	p := &Poller{Source: src, Handler: &recorder{}, Log: quiet, ErrorDelay: time.Millisecond}
 	if err := p.Run(context.Background()); !errors.Is(err, ErrPollConflict) {

@@ -165,6 +165,7 @@ func (r *realRust) countPrefix(topic int64, prefix string) int {
 // posts the prompt, the live tool line, and the result in the mirror
 // topic. Every notice, link, and answer goes to its exact topic once.
 func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
+	t.Parallel()
 	var r *realRust
 	root := ""
 	startOrchestrator(t, &r, func(_ context.Context, n int, w http.ResponseWriter) {
@@ -398,6 +399,7 @@ func TestRealRustWorkerUpdateAndMirrorTopic(t *testing.T) {
 // turns run at the same time, each calls Bash with an overlapping sleep,
 // and each tool sees its own ZDX_THREAD_ID and ZDX_ARTIFACT_DIR.
 func TestRealRustConcurrentTurnsSeeTheirOwnEnvironment(t *testing.T) {
+	t.Parallel()
 	var r *realRust
 	var calls, results atomic.Int32
 	overlapped := atomic.Bool{}
@@ -468,6 +470,7 @@ var envResult = regexp.MustCompile(`ENV\[(telegram-[^|\]]+)\|([^\]]*)\]`)
 // and its prompt never answers. Cancelling a thread that is not a managed
 // worker is refused.
 func TestRealRustCancelWorkerFromTheBot(t *testing.T) {
+	t.Parallel()
 	var r *realRust
 	root := ""
 	started := make(chan struct{})

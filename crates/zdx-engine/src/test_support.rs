@@ -1,19 +1,41 @@
-use std::ffi::OsString;
-use std::sync::{Mutex, MutexGuard};
+use std::path::PathBuf;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use tempfile::TempDir;
 
-static TEST_MUTEX: Mutex<()> = Mutex::new(());
+use crate::config::paths::TEST_ZDX_HOME;
 
-/// RAII guard providing isolated `ZDX_HOME` and thread index state for unit tests.
+/// Serializes the tests that point the process-wide `ZDX_HOME` at their home.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+/// What the process-wide `ZDX_HOME` names whenever no
+/// [`temp_zdx_home_in_env`] test holds it, so code that reads it outside a
+/// test's own thread never reaches the developer's real home.
+static SANDBOX: LazyLock<TempDir> = LazyLock::new(|| {
+    let sandbox = TempDir::new().unwrap();
+    // SAFETY: tests share the process environment; this runs once, under
+    // `ENV_LOCK`, like every other write of `ZDX_HOME` here.
+    unsafe {
+        std::env::set_var("ZDX_HOME", sandbox.path());
+    }
+    sandbox
+});
+
+fn lock_env() -> MutexGuard<'static, ()> {
+    let guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    LazyLock::force(&SANDBOX);
+    guard
+}
+
+/// RAII guard providing an isolated `ZDX_HOME` for unit tests.
 ///
-/// Acquires a process-wide mutex, creates a `TempDir`, sets `ZDX_HOME`, and resets
-/// `thread_index` caches. On `Drop`, it resets the cache again and restores the
-/// previous `ZDX_HOME` environment variable before releasing the lock and deleting `temp`.
+/// On `Drop`, it restores the calling thread's previous home (and the
+/// process-wide `ZDX_HOME`, for [`temp_zdx_home_in_env`]) before deleting the
+/// temp directory.
 pub struct TestZdxHomeGuard {
     temp: TempDir,
-    prev_zdx_home: Option<OsString>,
-    _lock_guard: MutexGuard<'static, ()>,
+    prev_thread_home: Option<PathBuf>,
+    env_lock: Option<MutexGuard<'static, ()>>,
 }
 
 impl TestZdxHomeGuard {
@@ -25,34 +47,54 @@ impl TestZdxHomeGuard {
 
 impl Drop for TestZdxHomeGuard {
     fn drop(&mut self) {
-        crate::core::thread_index::reset_cache_for_test();
-        unsafe {
-            if let Some(ref prev) = self.prev_zdx_home {
-                std::env::set_var("ZDX_HOME", prev);
-            } else {
-                std::env::remove_var("ZDX_HOME");
+        TEST_ZDX_HOME.set(self.prev_thread_home.take());
+        if self.env_lock.is_some() {
+            // SAFETY: `ENV_LOCK` is held until this guard is dropped.
+            unsafe {
+                std::env::set_var("ZDX_HOME", SANDBOX.path());
             }
         }
     }
 }
 
-/// Returns an isolated RAII test environment.
+/// Returns an isolated home for the calling thread.
+///
+/// `config::paths::zdx_home()` resolves to it on this thread only, so tests
+/// using it run in parallel. Code that reads `ZDX_HOME` on another thread or
+/// in a child process sees a shared sandbox instead; such tests use
+/// [`temp_zdx_home_in_env`].
 ///
 /// # Panics
 /// Panics if the temporary directory cannot be created.
 pub fn temp_zdx_home() -> TestZdxHomeGuard {
-    let guard = TEST_MUTEX
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let prev_zdx_home = std::env::var_os("ZDX_HOME");
-    let temp = TempDir::new().unwrap();
+    drop(lock_env());
+    guard(None)
+}
+
+/// Returns an isolated home that the process-wide `ZDX_HOME` also names.
+///
+/// For tests whose code reads `ZDX_HOME` outside the test's thread (spawned
+/// threads, a multi-thread runtime, child processes, `${ZDX_HOME}`
+/// expansion). These tests run one at a time.
+///
+/// # Panics
+/// Panics if the temporary directory cannot be created.
+pub fn temp_zdx_home_in_env() -> TestZdxHomeGuard {
+    let lock = lock_env();
+    let guard = guard(Some(lock));
+    // SAFETY: `ENV_LOCK` is held for the guard's lifetime.
     unsafe {
-        std::env::set_var("ZDX_HOME", temp.path());
+        std::env::set_var("ZDX_HOME", guard.path());
     }
-    crate::core::thread_index::reset_cache_for_test();
+    guard
+}
+
+fn guard(env_lock: Option<MutexGuard<'static, ()>>) -> TestZdxHomeGuard {
+    let temp = TempDir::new().unwrap();
+    let prev_thread_home = TEST_ZDX_HOME.replace(Some(temp.path().to_path_buf()));
     TestZdxHomeGuard {
         temp,
-        prev_zdx_home,
-        _lock_guard: guard,
+        prev_thread_home,
+        env_lock,
     }
 }

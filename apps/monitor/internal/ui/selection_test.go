@@ -11,6 +11,7 @@ import (
 )
 
 func TestMouseDragSelectionCopiesTranscript(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Title: "selection", Cursor: 1, Activity: []data.Activity{
 			{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "hello selection"},
@@ -53,6 +54,7 @@ func TestMouseDragSelectionCopiesTranscript(t *testing.T) {
 }
 
 func TestMouseClickToolRowOpensDetail(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Title: "tool", Cursor: 1, Activity: []data.Activity{
 			{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "work"},
@@ -75,6 +77,7 @@ func TestMouseClickToolRowOpensDetail(t *testing.T) {
 }
 
 func TestPlainClickCopiesNothing(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Title: "selection", Cursor: 1, Activity: []data.Activity{
 			{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "hello selection"},
@@ -101,6 +104,7 @@ func TestPlainClickCopiesNothing(t *testing.T) {
 }
 
 func TestHoverResetsOnScroll(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Title: "selection", Cursor: 1, Activity: []data.Activity{
 			{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "hello selection with enough lines to scroll a little"},

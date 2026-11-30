@@ -541,6 +541,7 @@ func sha(b []byte) string {
 // isolated engine service (and, for some, from the `zdx views` CLI), on
 // one real thread made by a real turn.
 func TestRealRouteParity(t *testing.T) {
+	t.Parallel()
 	p := startParity(t)
 	thread := parityThread
 	str := func(s string) *string { return &s }

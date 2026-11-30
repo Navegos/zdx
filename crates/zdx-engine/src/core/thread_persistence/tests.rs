@@ -3380,7 +3380,7 @@ fn concurrent_appends_survive_metadata_rewrites() {
     const APPENDS: usize = 400;
     const REWRITES: usize = 200;
 
-    let _home = crate::test_support::temp_zdx_home();
+    let _home = crate::test_support::temp_zdx_home_in_env();
     let id = format!("test-concurrent-{}", uuid::Uuid::new_v4());
     Thread::with_id(id.clone())
         .unwrap()

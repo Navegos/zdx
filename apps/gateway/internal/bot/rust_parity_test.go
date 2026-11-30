@@ -43,6 +43,7 @@ func (r *realRust) holdLease(threadID string) func() {
 // to the model, and nothing runs later; once the other run ends, the next
 // message is answered once.
 func TestRealRustBusyThreadIsRefused(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("BUSY-ANSWER"))
 	release := r.holdLease(realThread)
 	r.h.Dispatch(context.Background(), userMessage(t, 41, "while another run holds it"))
@@ -74,6 +75,7 @@ func TestRealRustBusyThreadIsRefused(t *testing.T) {
 // existing thread is refused, and an undefined mode is refused before the
 // thread is written.
 func TestRealRustModelOnlyForANewThread(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("MODEL-ANSWER"))
 	ctx := context.Background()
 	root := r.h.RootForChat(-100)
@@ -119,6 +121,7 @@ func TestRealRustModelOnlyForANewThread(t *testing.T) {
 // An image sent to a persistent-profile (orchestrator) thread reaches its
 // turn's model request, as it does on an ordinary thread.
 func TestRealRustProfileTurnSeesItsImage(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("PROFILE-IMAGE-ANSWER"))
 	ctx := context.Background()
 	threadID := realThread

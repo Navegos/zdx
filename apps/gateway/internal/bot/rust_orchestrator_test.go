@@ -68,6 +68,7 @@ func threadMessages(r *realRust, thread, role string) []string {
 // renderer, and delivered there once. Its turns run through the Go
 // coordinator's runner and its workers are the coordinator's processes.
 func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
+	t.Parallel()
 	var r *realRust
 	root := ""
 	r = startRealRust(t, func(_ context.Context, n int, w http.ResponseWriter) {
@@ -298,6 +299,7 @@ func dig(v any, keys ...string) any {
 // Update_Thread. The steer goes into the running prompt (in_turn), and the
 // cancel drops it.
 func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
+	t.Parallel()
 	var r *realRust
 	root := ""
 	var mu sync.Mutex
@@ -563,6 +565,7 @@ func (r *realRust) requireNoticeBefore(notice, answer string) {
 // and its result is delivered once. The message's input stays kept as the
 // coordinator recorded it (its turn may have run in part), never pending.
 func TestRealRustOrchestratorRunnerKilledAfterCreate(t *testing.T) {
+	t.Parallel()
 	r, requests := stopAfterCreate(t, func(r *realRust) {
 		out, _ := exec.Command("pkill", "-KILL", "-f", "engine chat-turn --thread "+realThread).CombinedOutput()
 		r.t.Logf("killed the runner: %s", out)
@@ -592,6 +595,7 @@ func TestRealRustOrchestratorRunnerKilledAfterCreate(t *testing.T) {
 // nothing of it runs again, the worker it created still runs once, and
 // its result is delivered once.
 func TestRealRustOrchestratorCancelAfterCreate(t *testing.T) {
+	t.Parallel()
 	r, requests := stopAfterCreate(t, func(r *realRust) {
 		r.h.HandleCallback(context.Background(), tap(r.t, "cancel:-100:42", 1, ""))
 	})
@@ -784,6 +788,7 @@ func steerIDOf(t *testing.T, result map[string]any) string {
 // the worker runs no other prompt, and the one update says it was read in
 // that turn.
 func TestRealRustOrchestratorSteerReachesTheRunningWorker(t *testing.T) {
+	t.Parallel()
 	sw := runSteerWorld(t, []step{steerStep("toolu_steer", "STEER-NOTE")}, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
 			io.WriteString(w, sseToolUse("toolu_wait", "Bash", `{"command":"sleep 3","description":"Wait a moment"}`))
@@ -822,6 +827,7 @@ func TestRealRustOrchestratorSteerReachesTheRunningWorker(t *testing.T) {
 // message, then the steer, each once; the first update says the steer was
 // not read in time.
 func TestRealRustOrchestratorLateSteerQueuesBehindWaitingPrompts(t *testing.T) {
+	t.Parallel()
 	queued := step{id: "toolu_queue", tool: "Send_Thread_Message", input: func(w string) map[string]any {
 		return map[string]any{"thread_id": w, "message": "QUEUED-NOTE"}
 	}}
@@ -887,6 +893,7 @@ func TestRealRustOrchestratorLateSteerQueuesBehindWaitingPrompts(t *testing.T) {
 // (cancelled) update says the cancel dropped it. The same against the Rust
 // service and the Go coordinator.
 func TestRealRustOrchestratorCancelDropsAPendingWorkerSteer(t *testing.T) {
+	t.Parallel()
 	cancel := step{id: "toolu_cancel", tool: "Cancel_Thread", input: func(w string) map[string]any {
 		return map[string]any{"thread_id": w}
 	}}

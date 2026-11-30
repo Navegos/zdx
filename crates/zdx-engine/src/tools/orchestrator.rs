@@ -998,7 +998,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_context_reports_latest_input_for_managed_and_unmanaged_threads() {
-        let home = crate::test_support::temp_zdx_home();
+        let home = crate::test_support::temp_zdx_home_in_env();
         let control = workers(Vec::new());
         let id = control
             .create_worker("owner", home.path(), "go", None, None, None)

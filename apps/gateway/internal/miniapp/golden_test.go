@@ -241,6 +241,7 @@ func normalize(echo map[string]any) map[string]any {
 }
 
 func TestTransportMatchesTheRustStack(t *testing.T) {
+	t.Parallel()
 	cases := loadGolden[goldenCase](t, "axum_cases.json")
 	answers := loadGolden[goldenAnswer](t, "axum_golden.json")
 	if len(cases) != len(answers) {
@@ -354,6 +355,7 @@ func utf8Body(payload []byte) bool {
 }
 
 func TestCompressionMatchesTowerHTTP(t *testing.T) {
+	t.Parallel()
 	answers := loadGolden[goldenAnswer](t, "axum_gzip_golden.json")
 	type gzipCase struct {
 		Name   string   `json:"name"`
@@ -426,6 +428,7 @@ func TestCompressionMatchesTowerHTTP(t *testing.T) {
 // error (422) or a syntax error (400). Go hands every one of these bodies
 // to the engine unchanged and shows the engine's code and text.
 func TestFeedbackBodiesAreLeftToTheEngine(t *testing.T) {
+	t.Parallel()
 	type jsonCase struct {
 		Name string `json:"name"`
 		Body string `json:"body"`

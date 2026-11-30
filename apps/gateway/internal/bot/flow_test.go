@@ -385,6 +385,7 @@ const thread = "telegram--100-topic-5"
 // The core flow: plain text -> ordinary Rust turn -> persisted delivery ->
 // reply, with the hold released only after the outcome is recorded.
 func TestPlainTextRunsAnOrdinaryTurnAndRecordsDelivery(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -483,6 +484,7 @@ func TestPlainTextRunsAnOrdinaryTurnAndRecordsDelivery(t *testing.T) {
 }
 
 func TestCancelButtonCancelsTheSubmittedInput(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -524,6 +526,7 @@ func TestCancelButtonCancelsTheSubmittedInput(t *testing.T) {
 }
 
 func TestSteeredMessageIsAcknowledgedAndUpdated(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -545,6 +548,7 @@ func TestSteeredMessageIsAcknowledgedAndUpdated(t *testing.T) {
 }
 
 func TestSteerAckOutcomes(t *testing.T) {
+	t.Parallel()
 	var acks SteerAcks
 	acks.Expect("1")
 	if _, ok := acks.Settle("1", AckNotAdd); ok {
@@ -567,6 +571,7 @@ func TestSteerAckOutcomes(t *testing.T) {
 }
 
 func TestMissingCapabilitySubmitsNothingAndTellsTheUser(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapComposeUserText, engine.CapRecordDelivery})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -581,6 +586,7 @@ func TestMissingCapabilitySubmitsNothingAndTellsTheUser(t *testing.T) {
 }
 
 func TestProfileTopicSubmitsWithoutOrdinary(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -596,6 +602,7 @@ func TestProfileTopicSubmitsWithoutOrdinary(t *testing.T) {
 }
 
 func TestWorkerMirrorTopicQueuesToTheWorker(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapComposeUserText})
 	h, _ := newHandler(tg, svc, TopicInfo{Kind: TopicWorkerMirror, WorkerThreadID: "w"})
@@ -614,6 +621,7 @@ func TestWorkerMirrorTopicQueuesToTheWorker(t *testing.T) {
 }
 
 func TestUnsupportedMessagesAreAnsweredWithoutEngineCalls(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, nil)
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -628,6 +636,7 @@ func TestUnsupportedMessagesAreAnsweredWithoutEngineCalls(t *testing.T) {
 }
 
 func TestRepliedToSkipsTopicCreationAndCutsLongText(t *testing.T) {
+	t.Parallel()
 	topicStarter := msg(t, `{"message_id":2,"chat":{"id":-100,"type":"supergroup"},"message_thread_id":5,"reply_to_message":{"message_id":5,"chat":{"id":-100,"type":"supergroup"},"text":"topic"}}`)
 	topicStarter.ThreadID = ptr(int64(5))
 	if repliedTo(topicStarter) != nil {
@@ -667,6 +676,7 @@ func heldTurn(svc *fakeSvc, turnID int, final string, onSubmit func()) func(sc s
 // Without record_delivery no turn starts: nothing is submitted, and the
 // user is told why.
 func TestNoTurnStartsWithoutDeliveryRecording(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -683,6 +693,7 @@ func TestNoTurnStartsWithoutDeliveryRecording(t *testing.T) {
 // A runtime recording failure keeps Rust's behavior: logged, the reply
 // still goes out, and the hold is released after it.
 func TestRecordingFailureStillRepliesAndReleases(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.recordErr = true
@@ -703,6 +714,7 @@ func TestRecordingFailureStillRepliesAndReleases(t *testing.T) {
 // onto an older build): the reply is not sent unrecorded, the status shows
 // why, and the hold is still released.
 func TestCapabilityLostMidTurnSendsNoReplyAndReleases(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = heldTurn(svc, 6, "secret answer", func() { svc.setCaps(engine.CapOrdinarySubmit) })
@@ -726,6 +738,7 @@ func TestCapabilityLostMidTurnSendsNoReplyAndReleases(t *testing.T) {
 
 // A failed turn shows the error and is still released.
 func TestFailedTurnShowsTheErrorAndReleases(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	svc.submit = func(sc svcConn) {
@@ -766,6 +779,7 @@ func lastMessageID(f *fakeTG) int64 {
 // /queue text, synthetic messages and slash text are queued, never steered;
 // a stale cancel_q button gets the Rust answer.
 func TestQueueAndSyntheticMessagesAreNotSteered(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})

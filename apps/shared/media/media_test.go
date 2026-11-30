@@ -119,6 +119,7 @@ func testdata(t *testing.T, name string) []byte {
 }
 
 func TestFitLeavesImagesWithinTheLimitUntouched(t *testing.T) {
+	t.Parallel()
 	for _, size := range [][2]int{{150, 100}, {edge, edge}} {
 		if _, ok := Fit(encodePNGOf(t, opaqueRGB(size[0], size[1])), edge, budget); ok {
 			t.Errorf("%v: re-encoded an image that fits", size)
@@ -131,6 +132,7 @@ func TestFitLeavesImagesWithinTheLimitUntouched(t *testing.T) {
 const edge, budget = 200, 1 << 20
 
 func TestFitClampsATallScreenshotAndKeepsTheAspectRatio(t *testing.T) {
+	t.Parallel()
 	fit, ok := Fit(encodePNGOf(t, opaqueRGB(60, 600)), edge, budget)
 	if !ok || fit.MIME != "image/jpeg" {
 		t.Fatalf("got %v %q", ok, fit.MIME)
@@ -145,6 +147,7 @@ func TestFitClampsATallScreenshotAndKeepsTheAspectRatio(t *testing.T) {
 }
 
 func TestFitKeepsIncompressibleContentUnderTheByteBudget(t *testing.T) {
+	t.Parallel()
 	const small = 30_000
 	fit, ok := Fit(encodePNGOf(t, noise(220, 220, 12_345)), edge, small)
 	if !ok || fit.MIME != "image/jpeg" || len(fit.Data) > small {
@@ -153,6 +156,7 @@ func TestFitKeepsIncompressibleContentUnderTheByteBudget(t *testing.T) {
 }
 
 func TestFitKeepsAlphaLosslessWhenItFits(t *testing.T) {
+	t.Parallel()
 	fit, ok := Fit(encodePNGOf(t, solid(300, 50, color.NRGBA{})), edge, budget)
 	if !ok || fit.MIME != "image/png" {
 		t.Fatalf("got %v %q", ok, fit.MIME)
@@ -163,6 +167,7 @@ func TestFitKeepsAlphaLosslessWhenItFits(t *testing.T) {
 }
 
 func TestFitShrinksBelowTheEdgeWhenQualityAloneCannotFit(t *testing.T) {
+	t.Parallel()
 	out, mime, err := encodeWithin(toNRGBA(noise(200, 200, 99)), false, 200, 3_000)
 	if err != nil || mime != "image/jpeg" || len(out) > 3_000 {
 		t.Fatalf("got %v %q %d bytes", err, mime, len(out))
@@ -173,6 +178,7 @@ func TestFitShrinksBelowTheEdgeWhenQualityAloneCannotFit(t *testing.T) {
 }
 
 func TestFitReEncodesAnImageWithinTheEdgeButOverTheBudget(t *testing.T) {
+	t.Parallel()
 	source := encodePNGOf(t, noise(80, 80, 7))
 	const small = 12_000
 	if len(source) <= small {
@@ -185,6 +191,7 @@ func TestFitReEncodesAnImageWithinTheEdgeButOverTheBudget(t *testing.T) {
 }
 
 func TestFitAppliesEXIFOrientation(t *testing.T) {
+	t.Parallel()
 	jpg := withJPEGOrientation(encodeJPEGOf(t, gradient(300, 100)), 6)
 	fit, ok := Fit(jpg, edge, budget)
 	if !ok {
@@ -202,6 +209,7 @@ func TestFitAppliesEXIFOrientation(t *testing.T) {
 }
 
 func TestDecodableRequiresAFullPixelDecode(t *testing.T) {
+	t.Parallel()
 	small := encodePNGOf(t, opaqueRGB(4, 4))
 	if !Decodable(small) {
 		t.Fatal("a valid PNG must decode")
@@ -222,6 +230,7 @@ func TestDecodableRequiresAFullPixelDecode(t *testing.T) {
 }
 
 func TestDecodeRefusesPixelsOverTheBoundFromTheHeader(t *testing.T) {
+	t.Parallel()
 	data := encodePNGOf(t, opaqueRGB(100, 100))
 	if _, err := decode(data, 100*100*3-1); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("got %v, want ErrTooLarge", err)
@@ -229,6 +238,7 @@ func TestDecodeRefusesPixelsOverTheBoundFromTheHeader(t *testing.T) {
 }
 
 func TestDecodesTheWebPFormats(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name  string
 		alpha bool
@@ -245,6 +255,7 @@ func TestDecodesTheWebPFormats(t *testing.T) {
 }
 
 func TestGIFDecodesItsFirstFrameWithAlpha(t *testing.T) {
+	t.Parallel()
 	var buf bytes.Buffer
 	frame := image.NewPaletted(image.Rect(0, 0, 30, 20), []color.Color{color.Black, color.White})
 	if err := gif.Encode(&buf, frame, nil); err != nil {
@@ -257,6 +268,7 @@ func TestGIFDecodesItsFirstFrameWithAlpha(t *testing.T) {
 }
 
 func TestPreparePhotoKeepsAFittingJPEGAndReEncodesTheRest(t *testing.T) {
+	t.Parallel()
 	small := encodeJPEGOf(t, opaqueRGB(64, 32))
 	kept, err := PreparePhoto(small, "a.jpg", "image/jpeg", TelegramPhoto)
 	if err != nil || kept.Changed || !bytes.Equal(kept.Data, small) {
@@ -292,6 +304,7 @@ func TestPreparePhotoKeepsAFittingJPEGAndReEncodesTheRest(t *testing.T) {
 }
 
 func TestPreparePhotoDataTypesByContentAndNamesTheFile(t *testing.T) {
+	t.Parallel()
 	photo, err := PreparePhotoData("/a/shot.jpeg", encodePNGOf(t, opaqueRGB(10, 10)), TelegramPhoto)
 	if err != nil || !photo.Changed || photo.FileName != "shot.jpg" {
 		t.Fatalf("%+v %v", photo, err)
@@ -307,6 +320,7 @@ func TestPreparePhotoDataTypesByContentAndNamesTheFile(t *testing.T) {
 var canonicalLimits = CanonicalLimits{MaxPixels: 40_000_000, MaxDecodedBytes: 160_000_000}
 
 func TestCanonicalTurnsACameraPhotoUprightAndShrinksIt(t *testing.T) {
+	t.Parallel()
 	// A 157 px edge instead of 1568: the rules do not depend on size.
 	jpg := withJPEGOrientation(encodeJPEGOf(t, gradient(400, 300)), 6)
 	c, err := canonical(jpg, canonicalLimits, 157, CanonicalMaxBytes)
@@ -329,6 +343,7 @@ func TestCanonicalTurnsACameraPhotoUprightAndShrinksIt(t *testing.T) {
 }
 
 func TestCanonicalReadsWebPOrientationWithOrWithoutTheExifHeader(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"tiny_exif_o8_180x90.webp", "tiny_exif_prefixed_o8_180x90.webp"} {
 		c, err := Canonical(testdata(t, name), canonicalLimits)
 		if err != nil || c.SourceOrientation != 8 || c.Width != 90 || c.Height != 180 || c.SourceFormat != "WebP" {
@@ -343,6 +358,7 @@ func TestCanonicalReadsWebPOrientationWithOrWithoutTheExifHeader(t *testing.T) {
 }
 
 func TestCanonicalKeepsTransparencyOnlyWhenUsed(t *testing.T) {
+	t.Parallel()
 	transparent := solid(300, 200, color.NRGBA{})
 	for x := range 100 {
 		transparent.SetNRGBA(x, 10, color.NRGBA{20, 120, 20, 255})
@@ -358,6 +374,7 @@ func TestCanonicalKeepsTransparencyOnlyWhenUsed(t *testing.T) {
 }
 
 func TestCanonicalRefusesWhatItCannotAnnotate(t *testing.T) {
+	t.Parallel()
 	var gifBuf bytes.Buffer
 	_ = gif.Encode(&gifBuf, image.NewPaletted(image.Rect(0, 0, 4, 4), []color.Color{color.Black}), nil)
 	svg := []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>`)
@@ -390,6 +407,7 @@ func TestCanonicalRefusesWhatItCannotAnnotate(t *testing.T) {
 }
 
 func TestCanonicalRefusesAnExifBlockTheFileDoesNotHold(t *testing.T) {
+	t.Parallel()
 	data := append([]byte{}, testdata(t, "tiny_exif_o8_180x90.webp")...)
 	at := bytes.LastIndex(data, []byte("EXIF"))
 	binary.LittleEndian.PutUint32(data[at+4:], 1<<20)
@@ -400,6 +418,7 @@ func TestCanonicalRefusesAnExifBlockTheFileDoesNotHold(t *testing.T) {
 }
 
 func TestCanonicalKeepsIncompressibleCopiesUnderBudget(t *testing.T) {
+	t.Parallel()
 	const small = 8_000
 	c, err := canonical(encodeJPEGOf(t, noise(240, 180, 5)), canonicalLimits, 157, small)
 	if err != nil || len(c.Data) > small || max(c.Width, c.Height) > 157 {
@@ -408,6 +427,7 @@ func TestCanonicalKeepsIncompressibleCopiesUnderBudget(t *testing.T) {
 }
 
 func TestMarksAreDrawnWhereTheFractionsPoint(t *testing.T) {
+	t.Parallel()
 	copyBytes := encodeJPEGOf(t, opaqueRGB(400, 200))
 	images, err := RenderMarks(copyBytes, "image/jpeg", 400, 200, []Mark{{Note: 1, Pin: &Point{X: 0.25, Y: 0.5}}})
 	if err != nil {
@@ -435,6 +455,7 @@ func TestMarksAreDrawnWhereTheFractionsPoint(t *testing.T) {
 }
 
 func TestMarksKeepThePNGCopysFormat(t *testing.T) {
+	t.Parallel()
 	copyBytes := encodePNGOf(t, solid(300, 200, color.NRGBA{0, 0, 0, 0}))
 	images, err := RenderMarks(copyBytes, "image/png", 300, 200, nil)
 	if err != nil || len(images) != 1 || images[0].Ext != "png" {
@@ -443,6 +464,7 @@ func TestMarksKeepThePNGCopysFormat(t *testing.T) {
 }
 
 func TestCloseupsStayInsideTheImageAndSkipLargeAreas(t *testing.T) {
+	t.Parallel()
 	r, ok := closeupRegion(1999, 999, 1999, 999, 2000, 1000)
 	if !ok || r[0]+r[2] != 2000 || r[1]+r[3] != 1000 {
 		t.Fatalf("bottom right %v", r)
@@ -460,6 +482,7 @@ func TestCloseupsStayInsideTheImageAndSkipLargeAreas(t *testing.T) {
 }
 
 func TestMarksRefuseADrawingTooLongToDraw(t *testing.T) {
+	t.Parallel()
 	var stroke []Point
 	for i := range 4000 {
 		stroke = append(stroke, Point{X: float64(i%2) * 0.95, Y: float64(i) / 4000})
@@ -476,6 +499,7 @@ func TestMarksRefuseADrawingTooLongToDraw(t *testing.T) {
 }
 
 func TestOrientMapsEveryEXIFOrientation(t *testing.T) {
+	t.Parallel()
 	// A 3x2 image whose pixels are numbered row by row.
 	src := image.NewNRGBA(image.Rect(0, 0, 3, 2))
 	for i := range 6 {
@@ -510,6 +534,7 @@ func TestOrientMapsEveryEXIFOrientation(t *testing.T) {
 }
 
 func TestTheCanonicalShrinkAveragesInsteadOfAliasing(t *testing.T) {
+	t.Parallel()
 	// One-pixel stripes above, solid red below: the box filter averages the
 	// stripes to grey and keeps the solid colour.
 	stripes := opaqueRGB(314, 40)
@@ -540,6 +565,7 @@ func TestTheCanonicalShrinkAveragesInsteadOfAliasing(t *testing.T) {
 }
 
 func TestMarksLeaveTheRestOfTheCopyAndItsTransparency(t *testing.T) {
+	t.Parallel()
 	copyImg := solid(300, 200, color.NRGBA{})
 	for y := range 200 {
 		for x := 150; x < 300; x++ {
@@ -563,6 +589,7 @@ func TestMarksLeaveTheRestOfTheCopyAndItsTransparency(t *testing.T) {
 }
 
 func TestYCbCrRowsMatchTheStandardConversion(t *testing.T) {
+	t.Parallel()
 	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411} {
 		m := image.NewYCbCr(image.Rect(1, 1, 8, 6), ratio)
 		for i := range m.Y {
@@ -587,6 +614,7 @@ func TestYCbCrRowsMatchTheStandardConversion(t *testing.T) {
 // Lossy WebP is BT.601 limited-range YUV with fancy chroma upsampling;
 // the decoded pixels equal libwebp's (`dwebp`, which wrote the PNGs).
 func TestLossyWebPDecodesToLibwebpPixels(t *testing.T) {
+	t.Parallel()
 	for _, name := range []string{"lossy_37x23", "lossy_alpha_41x21"} {
 		d, err := decode(testdata(t, name+".webp"), 0)
 		if err != nil {
@@ -608,6 +636,7 @@ func TestLossyWebPDecodesToLibwebpPixels(t *testing.T) {
 // black. It is decodable, so it passes through when it fits, and every
 // operation that changes pixels uses that frame.
 func TestAnimatedWebPDecodesItsFirstFrame(t *testing.T) {
+	t.Parallel()
 	data := testdata(t, "anim_firstoffset_320x160.webp")
 	d, err := decode(data, 0)
 	if err != nil {

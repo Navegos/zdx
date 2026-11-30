@@ -79,6 +79,7 @@ func mustShow(t *testing.T, m *Model, wants ...string) string {
 // into THINK, shows what a mode reference runs, and the strip says what x
 // falls back to, from the setting's inherited value and source.
 func TestConfigTableShowsSourcesLevelsAndReset(t *testing.T) {
+	t.Parallel()
 	m, _ := tidyModel(t, 120, false)
 	mustShow(t, m,
 		"Config  global   Documents • zdx ! example-app", "2/4",
@@ -100,6 +101,7 @@ func TestConfigTableShowsSourcesLevelsAndReset(t *testing.T) {
 // A row this file does not set has nothing to reset: the strip and footer
 // say so, and x runs no dry run.
 func TestConfigResetNeedsAValueInThisFile(t *testing.T) {
+	t.Parallel()
 	m, b := tidyModel(t, 120, false)
 	selectRow(t, m, "tldr_model")
 	got := mustShow(t, m, "○ from global", "↵ set it in this file", "x  nothing to reset in this file")
@@ -120,6 +122,7 @@ func TestConfigResetNeedsAValueInThisFile(t *testing.T) {
 // The confirm shows the value before and after and every workspace the dry
 // run names; ↵ writes, the row gets a ✓ until the next key.
 func TestConfigConfirmShowsReachAndSaveMark(t *testing.T) {
+	t.Parallel()
 	m, b := tidyModel(t, 120, false)
 	b.reach = data.Reach{Reads: []string{"Documents"}, Skips: []struct {
 		Workspace string `json:"workspace"`
@@ -151,6 +154,7 @@ func TestConfigConfirmShowsReachAndSaveMark(t *testing.T) {
 // The picker shows what each mode runs in this scope and marks the
 // current value; a set on an inherited row says the file does not set it.
 func TestConfigPickerMarksTheCurrentValue(t *testing.T) {
+	t.Parallel()
 	m, _ := tidyModel(t, 120, false)
 	press(m, special(tea.KeyEnter))
 	got := mustShow(t, m, "Edit model  in Documents", "now   mode:deep → claude-cli:claude-opus-5-5@max",
@@ -172,6 +176,7 @@ func TestConfigPickerMarksTheCurrentValue(t *testing.T) {
 
 // A scope whose config does not load says so and lists nothing.
 func TestConfigBrokenScope(t *testing.T) {
+	t.Parallel()
 	m, _ := tidyModel(t, 120, false)
 	press(m, key("]"))
 	got := mustShow(t, m, "3/4", "writes .zdx/config.toml  ·  does not load",
@@ -186,6 +191,7 @@ func TestConfigBrokenScope(t *testing.T) {
 
 // Below 96 columns rows drop the provider; the strip keeps the full spec.
 func TestConfigNarrowDropsTheProvider(t *testing.T) {
+	t.Parallel()
 	m, _ := tidyModel(t, 80, false)
 	got := mustShow(t, m, "deep → claude-opus-5-5    █ max", "── model claude-cli:claude-opus-5-5@max", "● here ○ inherited")
 	if strings.Contains(got, "mode:deep") || strings.Contains(got, "gemini:gemini-3.8-flash ") {
@@ -196,6 +202,7 @@ func TestConfigNarrowDropsTheProvider(t *testing.T) {
 // A service built before set_here: no marks or counts are guessed, and x
 // still runs the dry run (Rust says whether the file changes).
 func TestConfigWithoutSetHereGuessesNothing(t *testing.T) {
+	t.Parallel()
 	m, b := tidyModel(t, 120, true)
 	got := plain(m)
 	for _, no := range []string{"● Documents", "○ global", "set here  ·", "of 14 set here", "nothing to reset"} {

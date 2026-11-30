@@ -75,13 +75,13 @@ install-hooks:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run tests (skips doctests: there are none, and building them costs ~15s). The tests that run a Go program (the engine service included) skip without ZDX_GO_TEST_BIN; `test-go` runs them
-test:
-    cargo test --workspace --lib --bins --tests
+# Run tests (skips doctests: there are none, and building them costs ~15s). FILTER selects tests by name in the same build (`just test thread_lease`); `cargo test -p` resolves other features and builds a second copy. The tests that run a Go program (the engine service included) skip without ZDX_GO_TEST_BIN; `test-go` runs them
+test *FILTER:
+    cargo test --workspace --lib --bins --tests -- {{FILTER}}
 
 # `test` with the tests that run a Go program, on this checkout's zdx-go (built once, without the Mini App); a missing binary fails them instead of skipping
-test-go: go-build-dev
-    ZDX_GO="{{go_bin}}" ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests
+test-go *FILTER: go-build-dev
+    ZDX_GO="{{go_bin}}" ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests -- {{FILTER}}
 
 # ─── Xtask ────────────────────────────────────────
 

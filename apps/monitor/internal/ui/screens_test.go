@@ -91,6 +91,7 @@ func capture(t *testing.T, scenario fixture.Scenario, w, h int, steps []tea.Msg)
 // TestDumpScreens writes every screen of every scenario at three sizes to
 // ZDX_MONITOR_TEST_DUMP_DIR (`.ans` with styles, `.txt` plain) for review.
 func TestDumpScreens(t *testing.T) {
+	t.Parallel()
 	dir := os.Getenv("ZDX_MONITOR_TEST_DUMP_DIR")
 	_ = os.MkdirAll(dir, 0o755)
 	if dir == "" {
@@ -124,6 +125,7 @@ var frameSizes = [][2]int{{60, 16}, {80, 24}, {120, 34}, {200, 50}}
 // small and large sizes: each frame fills the height exactly and no line
 // is wider than the terminal.
 func TestFramesFitTheTerminal(t *testing.T) {
+	t.Parallel()
 	for _, sc := range fixture.Scenarios {
 		for _, size := range frameSizes {
 			for _, s := range screens {
@@ -145,6 +147,7 @@ func TestFramesFitTheTerminal(t *testing.T) {
 // TestTinyTerminalsNeverOverflow: below the layout's size the frame still
 // stays inside the terminal (no wrapped or scrolled lines).
 func TestTinyTerminalsNeverOverflow(t *testing.T) {
+	t.Parallel()
 	for _, size := range [][2]int{{1, 1}, {10, 4}, {19, 30}, {30, 6}, {60, 8}, {200, 7}} {
 		for _, s := range screens {
 			frame := capture(t, fixture.Full, size[0], size[1], s.steps)
@@ -213,6 +216,7 @@ var golden = []struct {
 // after an intended change with ZDX_MONITOR_TEST_UPDATE=1, then review the
 // diff.
 func TestScreenSnapshots(t *testing.T) {
+	t.Parallel()
 	update := os.Getenv("ZDX_MONITOR_TEST_UPDATE") != ""
 	steps := map[string][]tea.Msg{}
 	for _, s := range screens {
@@ -253,6 +257,7 @@ func trimRight(s string) string {
 // TestResizeKeepsTheSelection selects a row, shrinks and grows the
 // terminal, and refreshes: the same row stays selected and visible.
 func TestResizeKeepsTheSelection(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	clock := func() time.Time { return fixture.Base }
@@ -280,6 +285,7 @@ func TestResizeKeepsTheSelection(t *testing.T) {
 }
 
 func TestTableKeepsWideCharactersAligned(t *testing.T) {
+	t.Parallel()
 	tb := table{cols: []col{{title: "A", max: 6}, {title: "B", flex: true, min: 4}}}
 	tb.rows = [][]cell{{c("日本語テキスト"), c("ok")}, {c("ab"), c("🚀 launch the rocket")}}
 	tb.layout(20)
@@ -303,6 +309,7 @@ func TestTableKeepsWideCharactersAligned(t *testing.T) {
 // one `provider[@account]:model@thinking` spec and no activity text; the
 // activity and every spec part are in the selected run's detail.
 func TestAgentsListShowsTheModelSpecOnly(t *testing.T) {
+	t.Parallel()
 	for _, w := range []int{60, 80, 120, 200} {
 		frame := stripANSI(capture(t, fixture.Full, w, 34, nil))
 		list, detail, found := strings.Cut(frame, "Selected run")
@@ -342,6 +349,7 @@ var cutDuration = regexp.MustCompile(`\b[0-9]+[smhd]? ?[0-9]*…`)
 // duration ("1h", "12d", "100h"), so no cell ends in "…"; the selected
 // thread's detail keeps the full age.
 func TestDurationColumnsAreNeverCut(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		screen string
 		want   []string
@@ -385,6 +393,7 @@ func TestDurationColumnsAreNeverCut(t *testing.T) {
 // one footer line with the connection and help, the scope warning only on
 // the tabs it concerns, at every size.
 func TestChromeIsTabsOnTopStatusAtTheBottom(t *testing.T) {
+	t.Parallel()
 	steps := map[string][]tea.Msg{}
 	for _, s := range screens {
 		steps[s.name] = s.steps
@@ -439,6 +448,7 @@ func (b *contextCounter) ThreadContext(ctx context.Context, id string) (data.Thr
 // one context per selection (never one per listed thread) and shows a known
 // limit, an unknown limit, no reading, and a failure as such.
 func TestThreadContextIsReadForTheSelectedThreadOnly(t *testing.T) {
+	t.Parallel()
 	clock := func() time.Time { return fixture.Base }
 	b := &contextCounter{Backend: fixture.New(fixture.Full, clock)}
 	m := New(context.Background(), b, Options{Root: "/Users/example/Documents", Home: "/Users/example/.zdx", Now: clock})
@@ -505,6 +515,7 @@ func ptrTo[T any](v T) *T { return &v }
 // row (percent, tokens when the limit is unknown, "—" for none), and the
 // selected row shows the reading its detail read, so the two never differ.
 func TestCTXColumnAgreesWithTheDetail(t *testing.T) {
+	t.Parallel()
 	clock := func() time.Time { return fixture.Base }
 	m := New(context.Background(), freshContext{fixture.New(fixture.Full, clock)}, Options{Root: "/Users/example/Documents", Home: "/Users/example/.zdx", Now: clock})
 	rowOf := func(title string) string {
