@@ -63,7 +63,7 @@ All common tasks are available via `just` (see `justfile`). Run `just` to list a
 - `just lint` (format + clippy)
 - `just fmt` (nightly rustfmt)
 - `just clippy` (lint only)
-- `just test` (workspace tests; skips doctests, which are empty and cost ~15s to build, and skips the tests that need `ZDX_GO_TEST_BIN`) / `just test-go` (the same plus those tests, on this checkout's `apps/bin/zdx-go`, built once without the Mini App; with `ZDX_GO_TEST_REQUIRED=1` a missing binary fails them. Tests that need image pixel work (the Go media helper) run when `ZDX_GO` names a built `zdx-go`, which `just test-go` sets to the same binary; without it they return early, and with `ZDX_GO_TEST_REQUIRED=1` they fail)
+- `just test [FILTER]` (workspace tests; skips doctests, which are empty and cost ~15s to build, and skips the tests that need `ZDX_GO_TEST_BIN`. FILTER selects tests by name in the same build) / `just test-go` (the same plus those tests, on this checkout's `apps/bin/zdx-go`, built once without the Mini App; with `ZDX_GO_TEST_REQUIRED=1` a missing binary fails them. Tests that need image pixel work (the Go media helper) run when `ZDX_GO` names a built `zdx-go`, which `just test-go` sets to the same binary; without it they return early, and with `ZDX_GO_TEST_REQUIRED=1` they fail)
 - `just install-hooks` (enable pre-commit formatting and change-aware pre-push Clippy)
 - `just update-defaults` (maintainer: refresh both default_models.toml + default_config.toml)
 - `just update-models` (maintainer: refresh default_models.toml)
@@ -89,7 +89,7 @@ All common tasks are available via `just` (see `justfile`). Run `just` to list a
 ## Verification
 
 - During iteration, prefer `just ci-fast` for quick feedback (clippy on default features, lib+bins only).
-- When behavior changes, also run `just test` (or a narrower `cargo test -p <crate> --lib --bins --tests`).
+- When behavior changes, also run `just test` (or a narrower `just test <name filter>`, which reuses the full run's build; `cargo test -p <crate>` resolves features differently, for example `zdx-tools` without `testing`, and builds a second copy of the workspace crates).
 - `just ci` covers what GHA's Rust job runs on push/PR, plus the Go-backed integration tests GHA skips; treat it as an optional pre-push gate rather than the default after every change. GHA will catch what local `ci-fast` misses (all-features, all-targets, tests), but not those Go-backed tests.
 - Use `just lint` or `just test` only when intentionally running one half of CI.
 
@@ -145,6 +145,7 @@ For any disposable store rebuilt from files on disk (SQLite caches, search index
   - Never cache a value derived from `ZDX_HOME`, another environment variable, or the current directory in an unkeyed `OnceLock`/`LazyLock`/`static`. Prefer instance-owned state or caches keyed by the explicit path.
   - Never call `std::env::set_var`/`remove_var` directly in unit tests without an RAII guard that restores previous environment state and clears dependent caches on `Drop`.
   - Use UUIDs (`uuid::Uuid::new_v4()`) or atomic counters for test IDs and temporary markers; do not use system clock nanoseconds or sleeps for uniqueness.
+- **Go test parallelism**: tests in `shared/service`, `shared/jobs`, `shared/media`, `gateway/internal/{bot,intake,miniapp}`, `monitor/internal/ui`, and `tui/internal/ui` start with `t.Parallel()`; new tests there do too. Keep a test serial when it asserts a short debounce or deadline, or takes a `flock` again right after releasing it (a child that a parallel test forks holds the lock until it execs). `coordinator`, `gateway/internal/gateway`, and `monitor/internal/source` stay serial: their lease and deadline tests fail when run in parallel.
 
 ## Docs
 
