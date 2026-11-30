@@ -556,18 +556,20 @@ fn lookups(sb: &Sandbox) -> Vec<String> {
         .collect()
 }
 
+/// A hang bound: under a loaded parallel test run, starting `zdx`, the jobs
+/// program, and its lookup child can take seconds.
 fn wait_for_lookup(sb: &Sandbox) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while lookups(sb).is_empty() {
         assert!(Instant::now() < deadline, "the lookup child never started");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Every lookup child is gone within a short grace (an orphan is reaped by
-/// the system, not by us).
+/// Every lookup child is gone within a grace (an orphan is reaped by the
+/// system, not by us, and would stay).
 fn assert_no_leftovers(sb: &Sandbox) {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         let left = lookups(sb);
         if left.is_empty() {
