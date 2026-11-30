@@ -15,13 +15,16 @@ import (
 )
 
 // parentBackend serves agents and thread_view for idle-parent tests and
-// records every thread_view call as "id@cursor" ("id@" for a full load).
+// records every thread_view call as "id@cursor" ("id@" for a full load),
+// also grouped by the fetch that made it (one context per fetch).
 type parentBackend struct {
 	mu      sync.Mutex
 	rows    []data.Agent
 	threads map[string]data.Thread
 	errs    map[string]error
 	calls   []string
+	fetches [][]string
+	lastCtx context.Context
 }
 
 func (p *parentBackend) fake() *fake {
@@ -31,7 +34,7 @@ func (p *parentBackend) fake() *fake {
 			defer p.mu.Unlock()
 			return append([]data.Agent(nil), p.rows...), nil
 		},
-		thread: func(_ context.Context, id string, after *uint64) (data.Thread, error) {
+		thread: func(ctx context.Context, id string, after *uint64) (data.Thread, error) {
 			p.mu.Lock()
 			defer p.mu.Unlock()
 			c := ""
@@ -39,6 +42,10 @@ func (p *parentBackend) fake() *fake {
 				c = strconv.Itoa(int(*after))
 			}
 			p.calls = append(p.calls, id+"@"+c)
+			if ctx != p.lastCtx {
+				p.fetches, p.lastCtx = append(p.fetches, nil), ctx
+			}
+			p.fetches[len(p.fetches)-1] = append(p.fetches[len(p.fetches)-1], id+"@"+c)
 			if err := p.errs[id]; err != nil {
 				return data.Thread{}, err
 			}
@@ -71,6 +78,12 @@ func (p *parentBackend) callLog() string {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	return strings.Join(p.calls, " ")
+}
+
+func (p *parentBackend) fetchLog() [][]string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([][]string(nil), p.fetches...)
 }
 
 func usage(seq uint64, provider, model string) data.Activity {
@@ -290,7 +303,10 @@ func TestIdleParentActiveTransitions(t *testing.T) {
 }
 
 // More idle parents than one fetch reads: every one is read in turn, the
-// never-read ones first, and each later look is a delta.
+// never-read ones first, and each later look is a delta. Each fetch reads
+// at most maxParentLookups. How many fetches run depends on the order of
+// one refresh's answers: an agents answer that comes after the parents
+// answer still finds never-read parents and fetches them at once.
 func TestIdleParentLookupsRotate(t *testing.T) {
 	t.Parallel()
 	pb := &parentBackend{threads: map[string]data.Thread{}}
@@ -306,10 +322,16 @@ func TestIdleParentLookupsRotate(t *testing.T) {
 		c.add(16e9)
 		pump(m, m.refresh(c.now()))
 	}
-	calls := strings.Fields(pb.callLog())
-	if len(calls) != 3*maxParentLookups {
-		t.Fatalf("%d lookups: %q", len(calls), calls)
+	fetches := pb.fetchLog()
+	if len(fetches) < 3 {
+		t.Fatalf("%d fetches: %q", len(fetches), fetches)
 	}
+	for _, f := range fetches {
+		if len(f) != maxParentLookups {
+			t.Fatalf("a fetch read %d parents: %q", len(f), fetches)
+		}
+	}
+	calls := strings.Fields(pb.callLog())
 	full := map[string]int{}
 	for _, call := range calls[:n] {
 		if id, cursor, _ := strings.Cut(call, "@"); cursor == "" {

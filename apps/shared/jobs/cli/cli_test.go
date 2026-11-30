@@ -132,15 +132,22 @@ func TestListSchedulerStopsAStalledLookup(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "zdx")
 	write(t, bin, "#!/bin/sh\necho $$ > \""+dir+"/pid\"\ncat >/dev/null\nexec sleep 30\n", 0o755)
-	shortLookups(t)
+	shortLookups(t, 1500*time.Millisecond)
 
 	start := time.Now()
 	r := zdxJobs(t, home, "--zdx", bin, "list", "--scheduler", "--json")
 	if took := time.Since(start); took > 3*time.Second {
 		t.Fatalf("list waited %s for the stalled lookup", took)
 	}
-	if pid := readPID(t, filepath.Join(dir, "pid")); alive(pid) {
-		t.Fatalf("the stalled lookup (pid %d) outlived the list", pid)
+	// Under load the timeout can stop the child before its script records
+	// a PID; it then still runs the script, under the fake's path.
+	if b, err := os.ReadFile(filepath.Join(dir, "pid")); err == nil {
+		if pid, _ := strconv.Atoi(strings.TrimSpace(string(b))); alive(pid) {
+			t.Fatalf("the stalled lookup (pid %d) outlived the list", pid)
+		}
+	}
+	if left := running(t, bin); len(left) > 0 {
+		t.Fatalf("the stalled lookup outlived the list: %q", left)
 	}
 	var view struct {
 		Scheduler struct{ Status, Reason string }
@@ -175,7 +182,10 @@ func TestListSchedulerStartsNoSecondLookupWhileOneLives(t *testing.T) {
 	dir := t.TempDir()
 	bin := filepath.Join(dir, "zdx")
 	write(t, bin, "#!/bin/sh\necho run >> \""+dir+"/calls\"\nsleep 30 >/dev/null 2>&1 &\necho $! > \""+dir+"/pid\"\ncat >/dev/null\nexec sleep 30\n", 0o755)
-	shortLookups(t)
+	// The child must start its grandchild before the timeout stops it: the
+	// production bound, as a loaded machine can take seconds to start a
+	// shell.
+	shortLookups(t, 5*time.Second)
 	var holder int
 	t.Cleanup(func() {
 		if holder > 0 {
@@ -212,11 +222,11 @@ func TestListSchedulerStartsNoSecondLookupWhileOneLives(t *testing.T) {
 	}
 }
 
-// shortLookups makes the lookup bounds short for one test. The timeout
-// leaves the fake ample time to record its PID before it is stopped.
-func shortLookups(t *testing.T) {
+// shortLookups sets the lookup timeout and makes the other lookup bounds
+// short for one test.
+func shortLookups(t *testing.T, lookup time.Duration) {
 	timeout, grace, wait := schedulerResolveTimeout, resolveStopGrace, resolveLockWait
-	schedulerResolveTimeout, resolveStopGrace, resolveLockWait = 1500*time.Millisecond, time.Second, 100*time.Millisecond
+	schedulerResolveTimeout, resolveStopGrace, resolveLockWait = lookup, time.Second, 100*time.Millisecond
 	t.Cleanup(func() { schedulerResolveTimeout, resolveStopGrace, resolveLockWait = timeout, grace, wait })
 }
 
@@ -231,6 +241,22 @@ func readPID(t *testing.T, path string) int {
 		t.Fatal(err)
 	}
 	return pid
+}
+
+// running lists the live processes whose command line names path.
+func running(t *testing.T, path string) []string {
+	t.Helper()
+	out, err := exec.Command("ps", "-A", "-o", "stat=,command=").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, line := range strings.Split(string(out), "\n") {
+		if stat, command, _ := strings.Cut(strings.TrimSpace(line), " "); !strings.HasPrefix(stat, "Z") && strings.Contains(command, path) {
+			found = append(found, line)
+		}
+	}
+	return found
 }
 
 // alive: the process exists and is not a zombie waiting to be reaped.

@@ -375,7 +375,9 @@ func (ed *editor) read() map[string]any {
 			ed.t.Fatal("server closed stdout")
 		}
 		return m
-	case <-time.After(10 * time.Second):
+	// Only a hang waits this long: a race build on a loaded machine took
+	// over 10s to pass a 2 MiB prompt.
+	case <-time.After(30 * time.Second):
 		ed.t.Fatal("no message from the server")
 	}
 	return nil
@@ -807,6 +809,12 @@ func TestOversizedContextIsRefusedBeforeAnythingIsSent(t *testing.T) {
 	updates := e.requests("update_thread")
 	if len(updates) == 0 || updates[0]["model"] != "p:a@high" {
 		t.Fatalf("the waiting pick did not go with the prompt: %v", updates)
+	}
+	// The title is made in the background, after the prompt is sent.
+	select {
+	case <-ed.titles:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no title for the sent prompt")
 	}
 	if n := len(e.requests("generate")); n != 1 {
 		t.Fatalf("%d title requests", n)

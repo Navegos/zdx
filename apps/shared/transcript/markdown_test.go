@@ -217,10 +217,12 @@ func TestMarkdownFitsAnyWidth(t *testing.T) {
 func TestMarkdownLongWordSplitsInLinearTime(t *testing.T) {
 	for _, unit := range []string{"x", "日", "👨‍👩‍👧"} {
 		word := strings.Repeat(unit, 400_000/len(unit))
-		start := time.Now()
+		// CPU time, not wall time: a loaded machine stretches wall time, and
+		// no other test of this package runs while this serial one does.
+		start := cpuTime()
 		lines := Markdown("see "+word+" end", 80, Normal)
-		if elapsed := time.Since(start); elapsed > 15*time.Second {
-			t.Fatalf("%q: %v", unit, elapsed)
+		if spent := cpuTime() - start; spent > 15*time.Second {
+			t.Fatalf("%q: %v of CPU", unit, spent)
 		}
 		var got strings.Builder
 		for _, l := range lines {
