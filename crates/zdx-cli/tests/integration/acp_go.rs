@@ -451,14 +451,7 @@ fn spawn_acp(
 }
 
 fn go_bin() -> Option<std::ffi::OsString> {
-    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
-    if bin.is_none() {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
-    } else if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
-        eprintln!("skipped: cannot bind localhost");
-        return None;
-    }
-    bin
+    crate::fixtures::engine_service_bin().map(std::path::PathBuf::into_os_string)
 }
 
 /// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, a real `zdx acp`

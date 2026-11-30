@@ -446,8 +446,7 @@ fn test_scheduler_resolve_observe_leaves_a_stale_pid_file() {
 /// from the job files, the scheduler is unavailable, and nothing resolves.
 #[test]
 fn test_real_jobs_list_with_blocked_config() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let sb = sandbox();
@@ -504,7 +503,7 @@ fn test_real_jobs_list_with_blocked_config() {
 
     // Quit while a list waits: the monitor kills the group it started the
     // list in; the lookup child is in that group and dies with it.
-    let mut listing = list_in_own_group(&sb, &bin);
+    let mut listing = list_in_own_group(&sb, bin.as_os_str());
     wait_for_lookup(&sb);
     // SAFETY: the group id is the PID of the live child spawned above.
     unsafe { libc::kill(-(listing.id() as i32), libc::SIGKILL) };
@@ -513,7 +512,7 @@ fn test_real_jobs_list_with_blocked_config() {
 
     // SIGTERM to the jobs program alone: it stops its lookup child, then
     // exits as interrupted.
-    let mut listing = list_in_own_group(&sb, &bin);
+    let mut listing = list_in_own_group(&sb, bin.as_os_str());
     wait_for_lookup(&sb);
     // SAFETY: the PID is the live child spawned above.
     unsafe { libc::kill(listing.id() as i32, libc::SIGTERM) };

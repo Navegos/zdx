@@ -52,8 +52,8 @@ jobs *ARGS: go-build-dev
 
 # ─── Quality ──────────────────────────────────────
 
-# Full local CI (lint + test) — use before pushing
-ci: lint test
+# Full local CI (lint + test-go) — use before pushing; needs Go
+ci: lint test-go
 
 # Fast inner-loop check — single cargo mode (clippy), default features, lib+bins only
 ci-fast: fmt
@@ -75,9 +75,13 @@ install-hooks:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run tests (skips doctests: there are none, and building them costs ~15s)
+# Run tests (skips doctests: there are none, and building them costs ~15s). The tests that run a Go program (the engine service included) skip without ZDX_GO_TEST_BIN; `test-go` runs them
 test:
     cargo test --workspace --lib --bins --tests
+
+# `test` with the tests that run a Go program, on this checkout's zdx-go (built once, without the Mini App); a missing binary fails them instead of skipping
+test-go: go-build-dev
+    ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests
 
 # ─── Xtask ────────────────────────────────────────
 

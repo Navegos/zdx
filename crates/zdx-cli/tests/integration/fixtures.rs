@@ -99,20 +99,36 @@ fn escape_json(s: &str) -> String {
         .replace('\t', "\\t")
 }
 
-/// The `zdx-go` of `ZDX_GO_TEST_BIN`, for tests that need the engine
-/// service; `None` (the test is skipped) when it is unset or localhost
-/// cannot be bound. The engine service is the Go coordinator, so these
-/// tests are opt-in like every other test of a Go program.
+/// The built `zdx-go` of `ZDX_GO_TEST_BIN`, for the tests that run a Go
+/// program. `None` (the test is skipped) when it is unset, unless
+/// `ZDX_GO_TEST_REQUIRED` is set (`just ci`): then the test fails, so a gate
+/// never passes by skipping them.
+pub fn go_test_bin() -> Option<std::path::PathBuf> {
+    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
+    if bin.is_none() {
+        skip_or_fail("ZDX_GO_TEST_BIN not set");
+    }
+    bin.map(Into::into)
+}
+
+/// [`go_test_bin`] for tests that need the engine service (the Go
+/// coordinator) and a localhost mock provider; `None` (skipped, or with
+/// `ZDX_GO_TEST_REQUIRED` failed) when localhost cannot be bound either.
 pub fn engine_service_bin() -> Option<std::path::PathBuf> {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
-        return None;
-    };
+    let bin = go_test_bin()?;
     if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
-        eprintln!("skipped: cannot bind localhost");
+        skip_or_fail("cannot bind localhost");
         return None;
     }
-    Some(bin.into())
+    Some(bin)
+}
+
+fn skip_or_fail(why: &str) {
+    assert!(
+        std::env::var_os("ZDX_GO_TEST_REQUIRED").is_none_or(|v| v.is_empty()),
+        "{why} (ZDX_GO_TEST_REQUIRED is set)"
+    );
+    eprintln!("skipped: {why}");
 }
 
 /// Starts the engine service for `root` on `zdx_home`: the Go coordinator of

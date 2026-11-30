@@ -192,8 +192,7 @@ fn test_quota_help_lists_json_flag() {
 /// command printed before the move to Go.
 #[test]
 fn test_quota_real_reader_reports_all_providers_not_logged_in() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let sb = sandbox();
