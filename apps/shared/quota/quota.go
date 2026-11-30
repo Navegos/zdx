@@ -25,6 +25,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/tallesborges/zdx/apps/shared/oauth"
 )
 
 // Provider ids, in the order Fetch reports them.
@@ -262,10 +264,10 @@ func Fetch(ctx context.Context, o Options) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	accounts := cache.accounts()
+	accounts := storedAccounts(cache)
 	// Proactive refresh: never show "expired" while refresh token is valid.
 	f.ensureFresh(ctx, cache, accounts)
-	accounts = cache.accounts()
+	accounts = storedAccounts(cache)
 	results := make([]Result, len(accounts))
 	var wg sync.WaitGroup
 	for i, a := range accounts {
@@ -294,7 +296,7 @@ func StoredAccounts(o Options) ([]Account, error) {
 	if err != nil {
 		return nil, err
 	}
-	return cache.accounts(), nil
+	return storedAccounts(cache), nil
 }
 
 type fetcher struct {
@@ -317,9 +319,9 @@ func newFetcher(o Options) (*fetcher, error) {
 	}
 	f.home = o.Home
 	if f.home == "" {
-		home, err := resolveHome(f.lookupEnv)
+		home, err := oauth.ResolveHome(f.lookupEnv)
 		if err != nil {
-			return nil, err
+			return nil, discoveryError("%v", err)
 		}
 		f.home = home
 	}
@@ -339,34 +341,26 @@ func (f *fetcher) close() {
 	}
 }
 
-func (f *fetcher) fetch(ctx context.Context, cache *oauthCache, a Account) (*Quota, *Error) {
+func (f *fetcher) fetch(ctx context.Context, cache *oauth.Cache, a Account) (*Quota, *Error) {
 	switch a.Provider {
 	case ProviderClaude:
-		return f.claude(ctx, cache.get(a))
+		return f.claude(ctx, credentialsOf(cache, a))
 	case ProviderCodex:
-		return f.codex(ctx, cache.get(a))
+		return f.codex(ctx, credentialsOf(cache, a))
 	case ProviderAntigravity:
-		return f.antigravity(ctx, cache.get(a))
+		return f.antigravity(ctx, credentialsOf(cache, a))
 	case ProviderGrok:
-		return f.grok(ctx, cache.get(a))
+		return f.grok(ctx, credentialsOf(cache, a))
 	case ProviderMuseCode:
-		return f.museCode(ctx, cache.get(a))
+		return f.museCode(ctx, credentialsOf(cache, a))
 	case ProviderCopilot:
-		return f.copilot(ctx, cache.get(a))
+		return f.copilot(ctx, credentialsOf(cache, a))
 	}
 	return nil, failure(KindNotAuthenticated)
 }
 
-// expired is OAuthCredentials::is_expired: now in Unix milliseconds (u64
-// max before the epoch) at or past the stored expiry.
-func (f *fetcher) expired(c *credentials) bool {
-	now := f.now()
-	ms := uint64(1<<64 - 1)
-	if !now.Before(time.Unix(0, 0)) {
-		ms = uint64(now.UnixMilli())
-	}
-	return ms >= c.expires
-}
+// expired is OAuthCredentials::is_expired.
+func (f *fetcher) expired(c *oauth.Credentials) bool { return c.Expired(f.now(), 0) }
 
 func sortAccounts(names []string) []*string {
 	sort.Strings(names)

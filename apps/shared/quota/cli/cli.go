@@ -1,7 +1,7 @@
 // Package cli is `zdx-go quota`. It prints the live subscription quota of every stored
 // provider account: the reader `zdx quota [--json]` runs in its own place.
-// It reads credentials read-only through package quota (it never refreshes
-// or writes oauth.json) and never runs zdx.
+// It reads credentials through package quota, which renews an expiring
+// access token through package oauth, and never runs zdx.
 //
 // Usage: zdx-go quota [--root ROOT] [--zdx-version VERSION] [--json]
 //

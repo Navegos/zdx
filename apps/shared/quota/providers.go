@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/tallesborges/zdx/apps/shared/oauth"
 )
 
 // --- fetchers: one per provider, each a port of its Rust `fetch_*_quota` ---
@@ -34,7 +36,7 @@ func claudeHeaders(access string) [][2]string {
 
 // claude reads usage and, at the same time, the OAuth profile for the plan
 // label. A failed profile read leaves the plan unset.
-func (f *fetcher) claude(ctx context.Context, c *credentials) (*Quota, *Error) {
+func (f *fetcher) claude(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
 	if c == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
@@ -46,12 +48,12 @@ func (f *fetcher) claude(ctx context.Context, c *credentials) (*Quota, *Error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		body, err := f.do(ctx, request{method: "GET", url: f.urls.ClaudeProfile, headers: claudeHeaders(c.access)})
+		body, err := f.do(ctx, request{method: "GET", url: f.urls.ClaudeProfile, headers: claudeHeaders(c.Access)})
 		if err == nil {
 			plan = claudePlan(body)
 		}
 	}()
-	body, err := f.do(ctx, request{method: "GET", url: f.urls.ClaudeUsage, headers: claudeHeaders(c.access)})
+	body, err := f.do(ctx, request{method: "GET", url: f.urls.ClaudeUsage, headers: claudeHeaders(c.Access)})
 	wg.Wait()
 	if err != nil {
 		return nil, err
@@ -59,19 +61,19 @@ func (f *fetcher) claude(ctx context.Context, c *credentials) (*Quota, *Error) {
 	return incompatibleUnless(parseClaude(body, plan))
 }
 
-func (f *fetcher) codex(ctx context.Context, c *credentials) (*Quota, *Error) {
+func (f *fetcher) codex(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
 	if c == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
 	if f.expired(c) {
 		return nil, failure(KindExpired)
 	}
-	if c.accountID == nil {
+	if c.AccountID == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
 	body, err := f.do(ctx, request{method: "GET", url: f.urls.CodexUsage, headers: [][2]string{
-		bearer(c.access),
-		{"chatgpt-account-id", *c.accountID},
+		bearer(c.Access),
+		{"chatgpt-account-id", *c.AccountID},
 		{"originator", "zdx"},
 		{"user-agent", "zdx/" + f.version},
 	}})
@@ -89,7 +91,7 @@ func (f *fetcher) codex(ctx context.Context, c *credentials) (*Quota, *Error) {
 // live 2026-11-14.
 const antigravityUserAgent = "antigravity/cli/2.24.0"
 
-func (f *fetcher) antigravity(ctx context.Context, c *credentials) (*Quota, *Error) {
+func (f *fetcher) antigravity(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
 	if c == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
@@ -97,11 +99,11 @@ func (f *fetcher) antigravity(ctx context.Context, c *credentials) (*Quota, *Err
 		return nil, failure(KindExpired)
 	}
 	project := ""
-	if c.accountID != nil {
-		project = *c.accountID
+	if c.AccountID != nil {
+		project = *c.AccountID
 	}
 	body, err := f.do(ctx, request{method: "POST", url: f.urls.AntigravityQuota, headers: [][2]string{
-		bearer(c.access),
+		bearer(c.Access),
 		{"Accept", "application/json"},
 		{"user-agent", antigravityUserAgent},
 		{"Content-Type", "application/json"},
@@ -112,7 +114,7 @@ func (f *fetcher) antigravity(ctx context.Context, c *credentials) (*Quota, *Err
 	return incompatibleUnless(parseAntigravity(body))
 }
 
-func (f *fetcher) grok(ctx context.Context, c *credentials) (*Quota, *Error) {
+func (f *fetcher) grok(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
 	if c == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
@@ -120,7 +122,7 @@ func (f *fetcher) grok(ctx context.Context, c *credentials) (*Quota, *Error) {
 		return nil, failure(KindExpired)
 	}
 	body, err := f.do(ctx, request{method: "GET", url: f.urls.GrokBilling, headers: [][2]string{
-		bearer(c.access),
+		bearer(c.Access),
 		{"X-XAI-Token-Auth", "xai-grok-cli"},
 		{"x-grok-client-version", "1.0.0"},
 		{"x-grok-client-mode", "interactive"},
@@ -138,12 +140,12 @@ func (f *fetcher) grok(ctx context.Context, c *credentials) (*Quota, *Error) {
 // the refresh: every quota fetch re-mints, so Muse Code is auto-refreshed
 // on each monitor poll without a separate refresh-token flow. A 401 from
 // the mint means the identity token was rejected and the user must re-login.
-func (f *fetcher) museCode(ctx context.Context, c *credentials) (*Quota, *Error) {
+func (f *fetcher) museCode(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
 	if c == nil {
 		return nil, failure(KindNotAuthenticated)
 	}
 	body, err := f.do(ctx, request{method: "POST", url: f.urls.MuseCodeKey, headers: [][2]string{
-		bearer(c.refresh),
+		bearer(c.Refresh),
 		{"Content-Type", "application/json"},
 		{"Accept", "application/json"},
 		{"x-api-version", "1.0.0"},
@@ -158,29 +160,20 @@ func (f *fetcher) museCode(ctx context.Context, c *credentials) (*Quota, *Error)
 	return museOutcome(body)
 }
 
-// Copilot identity: VS Code Copilot Chat, as zdx's Copilot model client sends
-// it (crates/zdx-providers/src/oauth.rs, github_copilot::identity_headers).
-// Keep the versions in step with that file.
-const (
-	copilotUserAgent           = "GitHubCopilotChat/0.35.0"
-	copilotEditorVersion       = "vscode/1.107.0"
-	copilotEditorPluginVersion = "copilot-chat/0.35.0"
-)
-
 // copilot reads copilot_internal/user with the stored GitHub OAuth token
 // (the `refresh` field). That token has no expiry of its own; the stored
 // expiry is the short-lived Copilot API token's (`access`), which this call
 // does not use, so there is no expiry check and no refresh.
-func (f *fetcher) copilot(ctx context.Context, c *credentials) (*Quota, *Error) {
-	if c == nil || c.refresh == "" {
+func (f *fetcher) copilot(ctx context.Context, c *oauth.Credentials) (*Quota, *Error) {
+	if c == nil || c.Refresh == "" {
 		return nil, failure(KindNotAuthenticated)
 	}
 	body, err := f.do(ctx, request{method: "GET", url: f.urls.CopilotUser, headers: [][2]string{
-		{"Authorization", "token " + c.refresh},
+		{"Authorization", "token " + c.Refresh},
 		{"Accept", "application/json"},
-		{"user-agent", copilotUserAgent},
-		{"editor-version", copilotEditorVersion},
-		{"editor-plugin-version", copilotEditorPluginVersion},
+		{"user-agent", oauth.CopilotUserAgent},
+		{"editor-version", oauth.CopilotEditorVersion},
+		{"editor-plugin-version", oauth.CopilotEditorPluginVersion},
 	}})
 	if err != nil {
 		return nil, err

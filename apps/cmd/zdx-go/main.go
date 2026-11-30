@@ -14,6 +14,8 @@
 //	service  the launchd lifecycle of the services (`zdx service`)
 //	acp      the Agent Client Protocol agent for editors (`zdx acp`)
 //	media    local image work Rust asks for (JSON on stdin; run by zdx)
+//	auth     provider login and logout (`zdx login`, `zdx logout`), and the
+//	         token refresh Rust asks for (JSON on stdin; run by zdx)
 //	coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
 //	version  print the zdx version this binary was built with
 package main
@@ -30,6 +32,7 @@ import (
 	git "github.com/tallesborges/zdx/apps/shared/gitview/cli"
 	jobs "github.com/tallesborges/zdx/apps/shared/jobs/cli"
 	media "github.com/tallesborges/zdx/apps/shared/media/cli"
+	auth "github.com/tallesborges/zdx/apps/shared/oauth/cli"
 	quota "github.com/tallesborges/zdx/apps/shared/quota/cli"
 	service "github.com/tallesborges/zdx/apps/shared/service/cli"
 	"github.com/tallesborges/zdx/apps/shared/version"
@@ -47,6 +50,8 @@ const usage = `usage: zdx-go <command> ARGS
   service  the launchd lifecycle of the services (zdx service)
   acp      the Agent Client Protocol agent for editors (zdx acp)
   media    local image work Rust asks for (JSON on stdin; run by zdx)
+  auth     provider login and logout (zdx login, zdx logout), and the
+           token refresh Rust asks for (JSON on stdin; run by zdx)
   coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
   version  print the zdx version this binary was built with
 
@@ -62,6 +67,7 @@ var commands = map[string]func([]string) int{
 	"service":     service.Main,
 	"acp":         acp.Main,
 	"media":       media.Main,
+	"auth":        auth.Main,
 	"coordinator": coordinator.Main,
 }
 
