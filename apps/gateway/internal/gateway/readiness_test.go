@@ -75,8 +75,6 @@ func TestMissingNamesEveryUnwiredDependency(t *testing.T) {
 	wired("Presenter", reflect.ValueOf(pres).Elem())
 	wired("Deliverer", reflect.ValueOf(pres.Deliverer).Elem())
 
-	_, checkOnly := pres.Deliverer.Photos.(bot.CheckOnlyPhotos)
-	gap("prepare_photo", checkOnly)
 	gap("touched_workers", !hasJSONField(reflect.TypeFor[engine.Event](), "touched_workers"))
 }
 

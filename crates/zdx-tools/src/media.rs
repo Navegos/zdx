@@ -259,6 +259,47 @@ pub fn probe(data: &[u8]) -> Result<Option<Header>, MediaError> {
     }))
 }
 
+/// A photo made ready for a chat's photo upload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Photo {
+    /// The bytes to send: the file's own when nothing changed.
+    pub bytes: Vec<u8>,
+    pub file_name: String,
+    pub mime_type: String,
+    /// The bytes differ from the file (cropped, resized, or re-encoded).
+    pub changed: bool,
+}
+
+/// Reads `path` and prepares it under the helper's named photo `policy`
+/// (`telegram`: Telegram's `sendPhoto` limits), typed by its content.
+///
+/// # Errors
+/// [`MediaError::Failed`] with the helper's message when the file cannot be
+/// read, decoded where it must change, or brought within the policy's size;
+/// [`MediaError::Unavailable`] when the helper is.
+pub fn photo_file(path: &std::path::Path, policy: &str) -> Result<Photo, MediaError> {
+    let reply = call(json!({"op": "photo", "path": path, "policy": policy}))?;
+    let photo = &reply["photo"];
+    let changed = photo["changed"].as_bool().unwrap_or(false);
+    let bytes = if changed {
+        bytes_field(photo, "data")?
+    } else {
+        std::fs::read(path).map_err(|err| {
+            MediaError::Failed(Refusal {
+                code: "failed".to_string(),
+                message: format!("read photo file {}: {err}", path.display()),
+                ..Refusal::default()
+            })
+        })?
+    };
+    Ok(Photo {
+        bytes,
+        file_name: photo["file_name"].as_str().unwrap_or_default().to_string(),
+        mime_type: photo["mime_type"].as_str().unwrap_or_default().to_string(),
+        changed,
+    })
+}
+
 /// Whether tests may run the real helper: `ZDX_GO` names a built `zdx-go`
 /// (`just test` sets it). Tests that need pixels return early without it,
 /// so the Rust build and `cargo test` need no Go.

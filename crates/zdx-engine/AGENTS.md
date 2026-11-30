@@ -36,7 +36,7 @@ Scope: core runtime engine — config, agent orchestration, tools, prompt/contex
 - `src/core/chat_turn.rs`: chat input composition (`compose_user_text`), inline image preparation, reply parts and send types; shared by the bot and the socket.
 - `src/core/thread_lease.rs`: the per-thread run lease (one writer of a thread's turns across processes; `AgentOptions::run_lease` carries it into a turn). `as_raw_fd`/`adopt_inherited` hand a held lease to a child turn as an inherited descriptor.
 - `src/core/topic_start.rs`: the starting model of a seeded (`/handoff`, `/btw`) topic; refuses creation when it does not resolve.
-- `src/telegram/photo.rs`: photos fitted to `sendPhoto` limits (shared by the bot and `prepare_photo`).
+- `src/telegram/photo.rs`: photos fitted to `sendPhoto` limits for `prepare_photo` and `zdx telegram prepare-photo`, through the Go media helper (`zdx_tools::media::photo_file`, policy `telegram`); the Go gateway prepares its own in process.
 - `src/observe.rs`: observe-only mode for one process (`zdx views --local`, `zdx helper --local`, set once at start; never in-process tests): the thread index opens read-only (`immutable` with no `-wal`, else `mode=ro`; a missing or other-schema index is an error, never a rebuild) and never syncs, the listing paths skip their file-scan fallback, usage copies its cache into memory and syncs the copy from a directory walk, and run markers, background records, and PID files are read without cleanup. Tested by `crates/zdx-cli/tests/integration/observe_views.rs` (fingerprint of a seeded home)
 - `src/pidfile.rs`: PID file management
 - `src/proc_liveness.rs`: process liveness and identity primitives shared by the PID file, agent-activity, and background-process trackers

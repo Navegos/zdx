@@ -186,10 +186,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 		Telegram: client, Engine: r.eng, Retries: &Retries{}, Planner: ServicePlanner{Engine: r.eng}, Cancels: &Cancels{}, Log: quiet,
 		Deliverer: &Deliverer{Telegram: client, Store: r.eng, Followups: &Followups{}, Log: quiet},
 	}
-	// With the v8 capabilities the bot runs as in production.
-	if report.Has(engine.CapPreparePhoto) {
-		pres.Deliverer.Photos = ServicePhotos{Engine: r.eng}
-	}
+	pres.Deliverer.Photos = LocalPhotos{}
 	var mirrors *MirrorFeed
 	if report.Has(engine.CapWorkerMirrorRoute) {
 		mirrors = &MirrorFeed{Telegram: client, Lookup: r.eng.WorkerMirror, MiniAppBase: "https://t.me/x/app", Log: quiet, Interval: 100 * time.Millisecond}
@@ -603,7 +600,7 @@ func TestRealRustReplyWithFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	wide := writeFile(t, "wide.png", big.Bytes())
-	// Cut short: Rust reads 3000x100, then cannot decode the pixels.
+	// Cut short: the header reads 3000x100, the pixels do not decode.
 	broken := writeFile(t, "broken.png", big.Bytes()[:big.Len()-20])
 	missing := dir + "/gone.pdf"
 	media := []string{doc, missing, png, jpg, wide, broken}
@@ -613,13 +610,9 @@ func TestRealRustReplyWithFiles(t *testing.T) {
 	}
 	text += "</medias>"
 	r := startRealRust(t, answer(text))
-	if r.eng.Require(context.Background(), engine.CapPreparePhoto) != nil {
-		sandbox.RustFeatureMissing(t, "the binary lacks prepare_photo")
-	}
 	r.h.Presenter.Planner = ServicePlanner{Engine: r.eng, MiniAppBase: "https://t.me/x/app"}
 	r.h.Dispatch(context.Background(), userMessage(t, 42, "send files"))
-	// Six files, one a 3000 px image Rust resizes: 10-14 s alone, over 20 s
-	// under a loaded gate run.
+	// Six files, one a 3000 px image the gateway resizes.
 	r.waitFor("summary", 60*time.Second, func() bool { return r.sent("Part of this reply was not delivered") })
 	r.waitFor("settled", 10*time.Second, func() bool { return r.settled(realThread) })
 

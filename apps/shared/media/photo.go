@@ -39,6 +39,12 @@ func PreparePhotoFile(path string, p PhotoPolicy) (Photo, error) {
 	if err != nil {
 		return Photo{}, fmt.Errorf("read photo file %s: %w", path, err)
 	}
+	return PreparePhotoData(path, data, p)
+}
+
+// PreparePhotoData is PreparePhotoFile for the bytes of path, already
+// read. The result is at most p.MaxBytes, or an error.
+func PreparePhotoData(path string, data []byte, p PhotoPolicy) (Photo, error) {
 	name := filepath.Base(path)
 	if name == "." || name == string(filepath.Separator) || name == "" {
 		name = "photo.png"

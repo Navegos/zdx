@@ -14,6 +14,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
 	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/media"
 )
 
 // ReplyPlanner turns a turn's final text into a delivery plan. workers are
@@ -63,38 +64,19 @@ type PhotoPreparer interface {
 	PreparePhoto(ctx context.Context, path string, u telegram.Upload) (telegram.Upload, error)
 }
 
-// CheckOnlyPhotos sends photos Telegram takes as is and refuses the rest
-// before any request. Resizing and re-encoding stay in Rust (requested op);
-// until it exists, such photos are recorded as not delivered.
-type CheckOnlyPhotos struct{}
+// LocalPhotos prepares reply photos in this process with the shared media
+// package under Telegram's sendPhoto rule (media.TelegramPhoto), the rule
+// Rust used. A photo that cannot be prepared fails the item; it is not
+// sent as a document.
+type LocalPhotos struct{}
 
 // PreparePhoto implements PhotoPreparer.
-func (CheckOnlyPhotos) PreparePhoto(_ context.Context, path string, u telegram.Upload) (telegram.Upload, error) {
-	if err := telegram.CheckPhoto(u); err != nil {
-		if errors.Is(err, telegram.ErrPhotoNeedsPreparation) {
-			return telegram.Upload{}, fmt.Errorf("prepare photo for Telegram %s: %w (photo preparation is not available in the Go gateway yet)", path, err)
-		}
+func (LocalPhotos) PreparePhoto(_ context.Context, path string, u telegram.Upload) (telegram.Upload, error) {
+	p, err := media.PreparePhotoData(path, u.Data, media.TelegramPhoto)
+	if err != nil {
 		return telegram.Upload{}, err
 	}
-	return u, nil
-}
-
-// ServicePhotos prepares reply photos with Rust prepare_photo, the rule the
-// Rust bot uses. A photo Rust cannot prepare fails the item, as in the Rust
-// bot; it is not sent as a document.
-type ServicePhotos struct{ Engine *engine.Client }
-
-// PreparePhoto implements PhotoPreparer.
-func (s ServicePhotos) PreparePhoto(ctx context.Context, path string, u telegram.Upload) (telegram.Upload, error) {
-	p, err := s.Engine.PreparePhoto(ctx, path)
-	if err != nil {
-		return telegram.Upload{}, fmt.Errorf("prepare photo for Telegram %s: %w", path, err)
-	}
-	data := u.Data
-	if p.Changed {
-		data = p.Data
-	}
-	return telegram.Upload{Data: data, FileName: p.FileName, MimeType: p.MimeType}, nil
+	return telegram.Upload{Data: p.Data, FileName: p.FileName, MimeType: p.MIME}, nil
 }
 
 // ReplyTarget is where a reply goes.
@@ -351,7 +333,7 @@ func (s *sender) SendFile(ctx context.Context, f render.File, method render.Meth
 	if method == render.MethodPhoto {
 		photos := s.d.Photos
 		if photos == nil {
-			photos = CheckOnlyPhotos{}
+			photos = LocalPhotos{}
 		}
 		if upload, err = photos.PreparePhoto(ctx, f.Path, upload); err != nil {
 			return 0, err
