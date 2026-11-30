@@ -95,6 +95,7 @@ func idleRow(m *Model, thread string) string {
 }
 
 func TestIdleParentShowsTitleAndLastModel(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{
 		rows: []data.Agent{run("w1", "orch-idle", 2, "worker"), run("w2", "orch-idle", 3, "worker")},
 		threads: map[string]data.Thread{"orch-idle": parentThread("orch-idle", "Plan the release",
@@ -157,6 +158,7 @@ func TestIdleParentShowsTitleAndLastModel(t *testing.T) {
 }
 
 func TestIdleParentUnknownStates(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{
 		rows: []data.Agent{run("w1", "gone", 2, "worker"), run("w2", "quiet", 3, "worker"), run("w3", "broken", 4, "worker")},
 		threads: map[string]data.Thread{
@@ -196,6 +198,7 @@ func TestIdleParentUnknownStates(t *testing.T) {
 }
 
 func TestIdleParentFailureKeepsOlderData(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{
 		rows:    []data.Agent{run("w1", "orch", 2, "worker")},
 		threads: map[string]data.Thread{"orch": parentThread("orch", "Release", usage(0, "openai", "gpt-5.6-terra"))},
@@ -215,6 +218,7 @@ func TestIdleParentFailureKeepsOlderData(t *testing.T) {
 }
 
 func TestIdleParentAliasAndReset(t *testing.T) {
+	t.Parallel()
 	alias := parentThread("topic", "Resumed topic", usage(0, "claude-cli", "claude-sonnet-5"))
 	alias.SourceID = "source-thread"
 	pb := &parentBackend{rows: []data.Agent{run("w1", "topic", 2, "worker")}, threads: map[string]data.Thread{"topic": alias}}
@@ -243,6 +247,7 @@ func TestIdleParentAliasAndReset(t *testing.T) {
 }
 
 func TestIdleParentActiveTransitions(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{
 		rows:    []data.Agent{run("w1", "orch", 2, "worker")},
 		threads: map[string]data.Thread{"orch": parentThread("orch", "Release", usage(0, "openai", "gpt-5.6-terra"))},
@@ -287,6 +292,7 @@ func TestIdleParentActiveTransitions(t *testing.T) {
 // More idle parents than one fetch reads: every one is read in turn, the
 // never-read ones first, and each later look is a delta.
 func TestIdleParentLookupsRotate(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{threads: map[string]data.Thread{}}
 	const n = 20
 	for i := 0; i < n; i++ {
@@ -328,6 +334,7 @@ func TestIdleParentLookupsRotate(t *testing.T) {
 // An answer for an entry that changed while the look ran is dropped: a
 // delta must never land on an entry that has not had its full read.
 func TestIdleParentStaleAnswerIsDropped(t *testing.T) {
+	t.Parallel()
 	m, _ := newModel(t, &fake{})
 	m.agents.parents = map[string]parentInfo{"orch": {shown: true}}
 	two := uint64(2)
@@ -345,6 +352,7 @@ func TestIdleParentStaleAnswerIsDropped(t *testing.T) {
 
 // Parents the tree no longer shows are kept for a return, up to a bound.
 func TestIdleParentCacheIsBounded(t *testing.T) {
+	t.Parallel()
 	var ta agentsTab
 	for i := 0; i < maxKeptParents+10; i++ {
 		ta.tree = []agentNode{{thread: "p" + strconv.Itoa(i), run: -1}}
@@ -364,6 +372,7 @@ func TestIdleParentCacheIsBounded(t *testing.T) {
 }
 
 func TestIdleParentLookupsAreBounded(t *testing.T) {
+	t.Parallel()
 	pb := &parentBackend{threads: map[string]data.Thread{}}
 	for i := 0; i < 20; i++ {
 		id := "p" + strconv.Itoa(i)
@@ -378,6 +387,7 @@ func TestIdleParentLookupsAreBounded(t *testing.T) {
 }
 
 func TestIdleParentTextIsCleaned(t *testing.T) {
+	t.Parallel()
 	th := parentThread("orch", "Bad \x1b]8;;https://x\x07title", usage(0, "open\x1b[31mai", "gpt\x07"))
 	pb := &parentBackend{rows: []data.Agent{run("w1", "orch", 2, "worker")}, threads: map[string]data.Thread{"orch": th}}
 	m, _ := newModel(t, pb.fake())

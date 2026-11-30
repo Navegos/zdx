@@ -34,6 +34,7 @@ func docMessage(t *testing.T, id int64, fileID, extra string) *telegram.Message 
 var mediaCaps = []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery}
 
 func TestDocumentAlbumIsSavedComposedAndSubmitted(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.files = map[string]string{"docs/d1": "one", "docs/d2": "two"}
 	svc := newFakeSvc(t, mediaCaps)
@@ -66,6 +67,7 @@ func TestDocumentAlbumIsSavedComposedAndSubmitted(t *testing.T) {
 // Images and audio need their Rust operations: without the capability the
 // message is refused before any download.
 func TestImagesAndAudioNeedTheirRustCapabilities(t *testing.T) {
+	t.Parallel()
 	for capability, extra := range map[string]string{
 		engine.CapPrepareImage:    `"photo":[{"file_id":"p","width":10,"height":10}]`,
 		engine.CapTranscribeAudio: `"voice":{"file_id":"v","mime_type":"audio/ogg"}`,
@@ -88,6 +90,7 @@ func TestImagesAndAudioNeedTheirRustCapabilities(t *testing.T) {
 }
 
 func TestUnreadableAndEmptyAttachments(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, mediaCaps)
 	h, _ := mediaHandler(t, tg, svc)
@@ -108,6 +111,7 @@ func TestUnreadableAndEmptyAttachments(t *testing.T) {
 }
 
 func TestFailedDownloadOffersToLoadTheMessageAgain(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.files = map[string]string{"docs/d1": "one"}
 	tg.failing = map[string]bool{"docs/d1": true}
@@ -152,6 +156,7 @@ func TestFailedDownloadOffersToLoadTheMessageAgain(t *testing.T) {
 // A rich message (no text) runs as a turn with its flattened text, and a
 // reply to one quotes that text.
 func TestRichMessageRunsWithItsFlattenedText(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, mediaCaps)
 	h, _ := newHandler(tg, svc, TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
@@ -195,6 +200,7 @@ func (fakePreparer) PrepareImage(context.Context, intake.ImageFile) (intake.Prep
 // The loaded-media flag comes from what intake loaded across the album:
 // a photo in a later member counts, a photo whose download failed does not.
 func TestCommandRequestCarriesLoadedMediaAndSynthetic(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.files = map[string]string{"docs/d1": "one", "docs/p1": "img"}
 	svc := newFakeSvc(t, append(mediaCaps, engine.CapPrepareImage))
@@ -237,6 +243,7 @@ func TestCommandRequestCarriesLoadedMediaAndSynthetic(t *testing.T) {
 // With a loaded image the bot's own /new does not run (Rust reads no
 // command from such a message).
 func TestBuiltinCommandsSkipMessagesWithLoadedImages(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.files = map[string]string{"docs/p1": "img"}
 	svc := newFakeSvc(t, append(mediaCaps, engine.CapPrepareImage, engine.CapResetThread))

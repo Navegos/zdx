@@ -11,6 +11,7 @@ import (
 )
 
 func TestMouseDragSelectionCopiesVisibleText(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.thread = transcript.Thread{Cursor: 2, Activity: []transcript.Activity{
 		{Type: "message", Sequence: 0, Role: "user", Speaker: "you", Text: "hello user"},
@@ -47,6 +48,7 @@ func TestMouseDragSelectionCopiesVisibleText(t *testing.T) {
 }
 
 func TestPlainClickCopiesNothing(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.thread = transcript.Thread{Cursor: 2, Activity: []transcript.Activity{
 		{Type: "message", Sequence: 0, Role: "user", Speaker: "you", Text: "hello user"},
@@ -78,6 +80,7 @@ func TestPlainClickCopiesNothing(t *testing.T) {
 }
 
 func TestMouseClickToolRowOpensDetail(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.thread = transcript.Thread{Cursor: 2, Activity: []transcript.Activity{
 		{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "work"},
@@ -138,6 +141,7 @@ func TestMouseClickToolRowOpensDetail(t *testing.T) {
 }
 
 func TestDetailResizeRewraps(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.thread = transcript.Thread{Cursor: 2, Activity: []transcript.Activity{
 		{Type: "message", Sequence: 0, Role: "assistant", Speaker: "assistant", Text: "work"},
@@ -166,6 +170,7 @@ func TestDetailResizeRewraps(t *testing.T) {
 }
 
 func TestPickerWheelDoesNotScroll(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	h := start(t, be, Options{Root: "/r", ThreadID: "t"})
 	m := h.m

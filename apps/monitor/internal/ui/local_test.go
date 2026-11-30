@@ -66,6 +66,7 @@ func notRunning(context.Context) (*wire.StatusReport, error) { return nil, wire.
 // With no engine, the Agents tab shows the local read and says so, and the
 // Services tab says live engine work is unavailable instead of "nothing".
 func TestLocalReadsAreLabeledAndLiveStatusIsUnavailable(t *testing.T) {
+	t.Parallel()
 	m := localModel(t, notRunning)
 	out := plain(m)
 	if !strings.Contains(out, "bash: ls") || !strings.Contains(out, "1 run marker on disk · live state unavailable") ||
@@ -82,6 +83,7 @@ func TestLocalReadsAreLabeledAndLiveStatusIsUnavailable(t *testing.T) {
 // Config names the reason instead of showing defaults, and Usage marks
 // unattributed usage.
 func TestConfigUnavailableIsReportedNotDefaulted(t *testing.T) {
+	t.Parallel()
 	m := localModel(t, notRunning)
 	pump(m, m.switchTab(tabBackground))
 	if out := plain(m); !strings.Contains(out, "sleep 60") {
@@ -105,6 +107,7 @@ func TestConfigUnavailableIsReportedNotDefaulted(t *testing.T) {
 // A local read answers for --root, so the "! scope" mark (the service's
 // views root differs) does not apply to it.
 func TestLocalAnswersHaveNoScopeMark(t *testing.T) {
+	t.Parallel()
 	other := "/elsewhere"
 	m := localModel(t, func(context.Context) (*wire.StatusReport, error) {
 		st := modernStatus()
@@ -127,6 +130,7 @@ func (f *localThreads) Threads(ctx context.Context, kind string) (data.ThreadLis
 
 // A local thread list says it is the index as last updated, not live.
 func TestLocalThreadListSaysItIsTheIndexAsLastUpdated(t *testing.T) {
+	t.Parallel()
 	f := &localThreads{&fake{status: notRunning, threads: func(context.Context, string) (data.ThreadList, error) {
 		return data.ThreadList{Threads: []data.ThreadListItem{{ID: "t-1", Title: "One", Age: ptr("2m")}}}, nil
 	}}}
@@ -141,6 +145,7 @@ func TestLocalThreadListSaysItIsTheIndexAsLastUpdated(t *testing.T) {
 
 // A local usage read repeats every 5 minutes, not every minute.
 func TestLocalUsageRefreshesLessOften(t *testing.T) {
+	t.Parallel()
 	f := &localFake{fake: &fake{status: notRunning}}
 	m, c := newModel(t, f.fake)
 	m.backend = f
@@ -164,6 +169,7 @@ func TestLocalUsageRefreshesLessOften(t *testing.T) {
 
 // With only local evidence, an empty list never claims nothing runs.
 func TestLocalEmptyListsAreNotAuthoritative(t *testing.T) {
+	t.Parallel()
 	f := &localFake{fake: &fake{status: notRunning}}
 	m, _ := newModel(t, f.fake)
 	m.backend = f

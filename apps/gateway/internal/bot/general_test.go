@@ -11,6 +11,7 @@ import (
 )
 
 func TestTopicNameMatchesTheRustBot(t *testing.T) {
+	t.Parallel()
 	now := time.Date(2026, 1, 2, 3, 4, 5, 0, time.FixedZone("x", 3600))
 	long := strings.Repeat("word ", 20)
 	cases := map[string]string{
@@ -58,6 +59,7 @@ func generalMessage(t *testing.T, id int64, text string) Incoming {
 // General; one whose orchestrator profile cannot be stored gets it in the
 // new topic. Neither runs a turn or posts a header.
 func TestGeneralTopicFailuresRunNoTurn(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery})
 	hooks := &fakeTopicHooks{}

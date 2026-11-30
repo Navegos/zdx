@@ -21,6 +21,7 @@ func mustCron(t *testing.T, expr string) *Cron {
 }
 
 func TestCronMatches(t *testing.T) {
+	t.Parallel()
 	local := func(y int, mo time.Month, d, h, mi int) time.Time { return time.Date(y, mo, d, h, mi, 0, 0, time.UTC) }
 	cases := []struct {
 		expr string
@@ -46,6 +47,7 @@ func TestCronMatches(t *testing.T) {
 }
 
 func TestCronRejectsBadExpressions(t *testing.T) {
+	t.Parallel()
 	for expr, want := range map[string]string{
 		"0 8 * *":     "expected 5 cron fields",
 		"60 8 * * *":  "out of range",
@@ -62,6 +64,7 @@ func TestCronRejectsBadExpressions(t *testing.T) {
 }
 
 func TestOnceKeyIsTheUTCInstantAndDescribeKeepsTheOffset(t *testing.T) {
+	t.Parallel()
 	s, err := ParseSchedule(nil, ptr("2026-10-20T09:00:00-03:00"))
 	if err != nil {
 		t.Fatal(err)
@@ -84,6 +87,7 @@ func TestOnceKeyIsTheUTCInstantAndDescribeKeepsTheOffset(t *testing.T) {
 }
 
 func TestRunAtAcceptsWhatChronoAccepted(t *testing.T) {
+	t.Parallel()
 	want := utc(2030, 1, 1, 9, 0)
 	for _, raw := range []string{"2030-01-01T09:00:00Z", "2030-01-01t09:00:00z", "2030-01-01 09:00:00Z", "2030-01-01T06:00:00-03:00", "2030-01-01T09:00:00.000Z"} {
 		if at, err := parseRunAt(raw); err != nil || !at.Equal(want) {
@@ -98,6 +102,7 @@ func TestRunAtAcceptsWhatChronoAccepted(t *testing.T) {
 }
 
 func TestOccurrencesCoverAHalfOpenWindowInLocalTime(t *testing.T) {
+	t.Parallel()
 	loc := time.FixedZone("", -3*3600)
 	found := RecurringOccurrences(mustCron(t, "*/30 9 * * *"), utc(2026, 10, 20, 12, 0), utc(2026, 10, 20, 13, 0), loc)
 	if len(found) != 1 || found[0].Key != "20261020T0930" || !found[0].At.Equal(utc(2026, 10, 20, 12, 30)) {
@@ -114,6 +119,7 @@ func saoPaulo(t *testing.T) *time.Location {
 }
 
 func TestDSTFallBackRunsARepeatedLocalMinuteOnce(t *testing.T) {
+	t.Parallel()
 	// 2019-02-17 00:00 local (-02) became 2019-02-16 23:00 (-03): local
 	// 23:00-23:59 on the 16th happened twice.
 	found := RecurringOccurrences(mustCron(t, "30 23 * * *"), utc(2019, 2, 17, 0, 0), utc(2019, 2, 17, 4, 0), saoPaulo(t))
@@ -123,6 +129,7 @@ func TestDSTFallBackRunsARepeatedLocalMinuteOnce(t *testing.T) {
 }
 
 func TestDSTSpringForwardSkipsAMissingLocalMinute(t *testing.T) {
+	t.Parallel()
 	// 2018-11-04 00:00 local (-03) became 01:00 (-02): local 00:00-00:59
 	// did not exist that day.
 	loc := saoPaulo(t)
@@ -137,6 +144,7 @@ func TestDSTSpringForwardSkipsAMissingLocalMinute(t *testing.T) {
 }
 
 func TestNextOccurrenceSkipsAheadAndGivesUpOnImpossibleDates(t *testing.T) {
+	t.Parallel()
 	loc := time.FixedZone("", -3*3600)
 	next, ok := NextRecurringAfter(mustCron(t, "0 9 * * 1"), utc(2026, 10, 13, 12, 0), loc)
 	if !ok || !next.Equal(utc(2026, 10, 19, 12, 0)) {
@@ -148,6 +156,7 @@ func TestNextOccurrenceSkipsAheadAndGivesUpOnImpossibleDates(t *testing.T) {
 }
 
 func TestOffsetRFC3339MatchesChrono(t *testing.T) {
+	t.Parallel()
 	for in, want := range map[time.Time]string{
 		time.Date(2026, 11, 15, 8, 30, 0, 0, time.UTC):         "2026-11-15T08:30:00+00:00",
 		time.Date(2026, 11, 15, 8, 30, 0, 449929000, time.UTC): "2026-11-15T08:30:00.449929+00:00",

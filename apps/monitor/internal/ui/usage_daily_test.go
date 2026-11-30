@@ -10,6 +10,7 @@ import (
 )
 
 func TestSplitCellsFillsTheBarAndKeepsSmallParts(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		parts []uint64
 		n     int
@@ -31,6 +32,7 @@ func TestSplitCellsFillsTheBarAndKeepsSmallParts(t *testing.T) {
 }
 
 func TestDailyChartMetricAndSplitKeys(t *testing.T) {
+	t.Parallel()
 	window := data.QuotaWindow{Label: "5h", UsedPercent: 10}
 	m, frame := quotaFrame(t, fixture.Full, 120, quotaAnswer{subs: []data.Subscription{{Provider: "openai-codex", Name: "Codex", Windows: []data.QuotaWindow{window}}}})
 	got := frame()
@@ -55,6 +57,7 @@ func TestDailyChartMetricAndSplitKeys(t *testing.T) {
 }
 
 func TestQuotaStrip(t *testing.T) {
+	t.Parallel()
 	share := &data.QuotaHistory{Pace: 10, Days: []quota.DayUse{
 		{}, {Known: true}, {Known: true, Percent: 40, Reset: true}, {Known: true, Percent: 5},
 	}}

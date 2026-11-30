@@ -79,6 +79,7 @@ func records(t *testing.T, home Home) []RunRecord {
 }
 
 func TestManualRunConsumesAOnceJobAndKeepDoesNot(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, dir := fakeZdx(t)
 	path := onceJob(t, home, "remind", "2030-01-02T09:00:00-03:00", "Say hello.")
@@ -133,6 +134,7 @@ func TestManualRunConsumesAOnceJobAndKeepDoesNot(t *testing.T) {
 }
 
 func TestAttemptGetsTheJobAndTheLockedDescriptor(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, dir := fakeZdx(t)
 	writeFile(t, filepath.Join(home.JobsDir(), "daily.md"),
@@ -165,6 +167,7 @@ func TestAttemptGetsTheJobAndTheLockedDescriptor(t *testing.T) {
 }
 
 func TestFailedAttemptsRetryAndUnpreparedOnesDoNot(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, _ := fakeZdx(t, "failed", "succeeded", "unprepared")
 	writeFile(t, filepath.Join(home.JobsDir(), "flaky.md"), "---\nmax_retries: 2\n---\nTry.\n")
@@ -192,6 +195,7 @@ func TestFailedAttemptsRetryAndUnpreparedOnesDoNot(t *testing.T) {
 }
 
 func TestInterruptedOrKilledAttemptsEndTheRun(t *testing.T) {
+	t.Parallel()
 	for _, outcome := range []string{"interrupted", "signal"} {
 		home := Home{Dir: t.TempDir()}
 		bin, _ := fakeZdx(t, outcome, "succeeded")
@@ -207,6 +211,7 @@ func TestInterruptedOrKilledAttemptsEndTheRun(t *testing.T) {
 }
 
 func TestAnAttemptWithoutAResultFailsAndIsRetried(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, _ := fakeZdx(t, "noresult")
 	writeFile(t, filepath.Join(home.JobsDir(), "crashy.md"), "---\nmax_retries: 1\n---\nWork.\n")
@@ -220,6 +225,7 @@ func TestAnAttemptWithoutAResultFailsAndIsRetried(t *testing.T) {
 }
 
 func TestAnInterruptDuringTheRetryWaitEndsTheRun(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, _ := fakeZdx(t, "failed")
 	writeFile(t, filepath.Join(home.JobsDir(), "slow.md"), "---\nmax_retries: 1\n---\nWork.\n")
@@ -242,6 +248,7 @@ func TestAnInterruptDuringTheRetryWaitEndsTheRun(t *testing.T) {
 }
 
 func TestSignalsReachALiveAttempt(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	dir := t.TempDir()
 	bin := writeFile(t, filepath.Join(dir, "zdx"), "#!/bin/sh\nexec sleep 30\n")
@@ -261,6 +268,7 @@ func TestSignalsReachALiveAttempt(t *testing.T) {
 }
 
 func TestARunRefusesWhileTheJobLockIsHeld(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, dir := fakeZdx(t)
 	writeFile(t, filepath.Join(home.JobsDir(), "busy.md"), "---\n---\nWork.\n")
@@ -276,6 +284,7 @@ func TestARunRefusesWhileTheJobLockIsHeld(t *testing.T) {
 }
 
 func TestAScheduledRunSkipsAJobThatChanged(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, dir := fakeZdx(t)
 	onceJob(t, home, "moved", "2030-01-02T09:00:00Z", "Work.")

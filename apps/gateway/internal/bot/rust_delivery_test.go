@@ -137,6 +137,7 @@ func (r *realRust) submitQueued(text string) {
 // and name the sent message; the release lets the queued input run, and
 // the bridge delivers it the same way.
 func TestRealRustOrdinaryTelegramTurnHoldsUntilRelease(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		answer(fmt.Sprintf("S1-ANSWER-%d", n+1))(ctx, n, w)
 	})
@@ -197,6 +198,7 @@ func TestRealRustOrdinaryTelegramTurnHoldsUntilRelease(t *testing.T) {
 // stays saved once with no answer; the run lease is free, so the next
 // message runs and delivers normally.
 func TestRealRustEngineCrashMidTurnLosesOnlyThatTurn(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
 			select {
@@ -253,6 +255,7 @@ func TestRealRustEngineCrashMidTurnLosesOnlyThatTurn(t *testing.T) {
 // runs, and its model request carries a <delivery_status> note for that
 // reply.
 func TestRealRustEngineCrashDuringDeliveryNeverResends(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, func(ctx context.Context, n int, w http.ResponseWriter) {
 		answer(fmt.Sprintf("C-ANSWER-%d", n+1))(ctx, n, w)
 	})
@@ -294,6 +297,7 @@ func TestRealRustEngineCrashDuringDeliveryNeverResends(t *testing.T) {
 // them: the same pending record twice, the same outcome twice, and a second
 // release are all accepted; the latest record wins, and the thread settles.
 func TestRealRustRepeatedRecordsAndReleasesAreHarmless(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("REPEATED"))
 	r.requireHolds()
 	sub, end, _ := r.followRaw("hi", false)

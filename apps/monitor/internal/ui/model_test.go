@@ -207,6 +207,7 @@ func agent(thread string, pid uint32, label string) data.Agent {
 }
 
 func TestFirstRefreshShowsStatusAndAgents(t *testing.T) {
+	t.Parallel()
 	f := &fake{agents: func(context.Context) ([]data.Agent, error) {
 		return []data.Agent{agent("thread-a", 1, "bash: ls")}, nil
 	}}
@@ -224,6 +225,7 @@ func TestFirstRefreshShowsStatusAndAgents(t *testing.T) {
 }
 
 func TestSlowFetchNeverRunsTwice(t *testing.T) {
+	t.Parallel()
 	release := make(chan struct{})
 	f := &fake{agents: func(ctx context.Context) ([]data.Agent, error) {
 		select {
@@ -268,6 +270,7 @@ func containsKey(keys []fetchKey, k fetchKey) bool {
 }
 
 func TestSelectionFollowsTheRowAcrossRefreshes(t *testing.T) {
+	t.Parallel()
 	rows := []data.Agent{agent("a", 1, "one"), agent("b", 2, "two"), agent("c", 3, "three")}
 	f := &fake{agents: func(context.Context) ([]data.Agent, error) { return rows, nil }}
 	m, c := newModel(t, f)
@@ -291,6 +294,7 @@ func TestSelectionFollowsTheRowAcrossRefreshes(t *testing.T) {
 }
 
 func TestFailedRefreshKeepsDataAndSaysStale(t *testing.T) {
+	t.Parallel()
 	fail := false
 	f := &fake{agents: func(context.Context) ([]data.Agent, error) {
 		if fail {
@@ -310,6 +314,7 @@ func TestFailedRefreshKeepsDataAndSaysStale(t *testing.T) {
 }
 
 func TestUnavailableServiceSaysSoAndNamesTheLocalReads(t *testing.T) {
+	t.Parallel()
 	f := &fake{status: func(context.Context) (*wire.StatusReport, error) {
 		return nil, wire.ErrNotRunning
 	}, agents: func(context.Context) ([]data.Agent, error) { return nil, wire.ErrNotRunning }}
@@ -337,6 +342,7 @@ func lastLine(s string) string {
 // TestViewsRootMismatchIsShown: no banner; the tabs that answer for the
 // views root say so in the footer, and help has both full paths.
 func TestViewsRootMismatchIsShown(t *testing.T) {
+	t.Parallel()
 	f := &fake{status: func(context.Context) (*wire.StatusReport, error) {
 		r := modernStatus()
 		r.ViewsRoot = ptr("/elsewhere/Documents")
@@ -363,6 +369,7 @@ func TestViewsRootMismatchIsShown(t *testing.T) {
 }
 
 func TestConnectionStatesInTheFooter(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		status func(context.Context) (*wire.StatusReport, error)
@@ -402,6 +409,7 @@ func TestConnectionStatesInTheFooter(t *testing.T) {
 }
 
 func TestThreadKindToggleDropsTheOlderAnswer(t *testing.T) {
+	t.Parallel()
 	gate := make(chan struct{})
 	f := &fake{threads: func(ctx context.Context, kind string) (data.ThreadList, error) {
 		if kind == "all" {
@@ -432,6 +440,7 @@ func TestThreadKindToggleDropsTheOlderAnswer(t *testing.T) {
 }
 
 func TestMergeThreadKeepsPersistedAndReplacesRunningTools(t *testing.T) {
+	t.Parallel()
 	old := &data.Thread{Cursor: 3, Activity: []data.Activity{
 		{Type: "message", Sequence: 1, Text: "hi"},
 		{Type: "tool_use", Sequence: 2, ID: "c1", Name: "bash"},
@@ -455,6 +464,7 @@ func TestMergeThreadKeepsPersistedAndReplacesRunningTools(t *testing.T) {
 }
 
 func TestTranscriptPollsWithCursorAndOpensToolDetail(t *testing.T) {
+	t.Parallel()
 	var afters []string
 	var mu sync.Mutex
 	f := &fake{
@@ -526,6 +536,7 @@ func TestTranscriptPollsWithCursorAndOpensToolDetail(t *testing.T) {
 }
 
 func TestClosedTranscriptDropsItsLateAnswer(t *testing.T) {
+	t.Parallel()
 	gate := make(chan struct{})
 	f := &fake{thread: func(ctx context.Context, id string, _ *uint64) (data.Thread, error) {
 		select {
@@ -553,6 +564,7 @@ func TestClosedTranscriptDropsItsLateAnswer(t *testing.T) {
 // says it is loading rather than reporting a state, and the footer says
 // disconnected.
 func TestLogsDoNotWaitForAStalledServiceStatusOrTheEngine(t *testing.T) {
+	t.Parallel()
 	stalled := make(chan struct{})
 	f := &fake{
 		status: func(context.Context) (*wire.StatusReport, error) { return nil, wire.ErrNotRunning },
@@ -593,6 +605,7 @@ func TestLogsDoNotWaitForAStalledServiceStatusOrTheEngine(t *testing.T) {
 }
 
 func TestLogsFilterByLevelAndQuery(t *testing.T) {
+	t.Parallel()
 	f := &fake{logs: func(int, int, source.LogStamp) (source.LogTail, error) {
 		return source.LogTail{Files: []string{"zdx.log.2026-11-14"}, File: "zdx.log.2026-11-14", Stamp: source.LogStamp{Size: 1}, Lines: []string{
 			"2026-11-14T03:15:27Z  INFO zdx_engine::skills: Loaded skills",
@@ -628,6 +641,7 @@ func TestLogsFilterByLevelAndQuery(t *testing.T) {
 }
 
 func TestLogEntryOpensInFullAndKeepsPlace(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("very long reason ", 20) + "(os error 4)"
 	f := &fake{logs: func(int, int, source.LogStamp) (source.LogTail, error) {
 		return source.LogTail{Files: []string{"zdx.log.2026-11-14"}, File: "zdx.log.2026-11-14", Stamp: source.LogStamp{Size: 1}, Lines: []string{
@@ -665,6 +679,7 @@ func TestLogEntryOpensInFullAndKeepsPlace(t *testing.T) {
 }
 
 func TestSplitFields(t *testing.T) {
+	t.Parallel()
 	text, fields := splitFields(`Turn started thinking="low x=1" tools=0 warning=Failed to read: Interrupted (os error 4)`)
 	want := []logField{{"thinking", `"low x=1"`}, {"tools", "0"}, {"warning", "Failed to read: Interrupted (os error 4)"}}
 	if text != "Turn started" || len(fields) != len(want) {
@@ -678,6 +693,7 @@ func TestSplitFields(t *testing.T) {
 }
 
 func TestQuitCancelsRunningFetches(t *testing.T) {
+	t.Parallel()
 	started := make(chan struct{})
 	var cancelled atomic.Bool
 	f := &fake{agents: func(ctx context.Context) ([]data.Agent, error) {
@@ -703,6 +719,7 @@ func TestQuitCancelsRunningFetches(t *testing.T) {
 }
 
 func TestTrajectoryOverlayAsksForTheSourceThread(t *testing.T) {
+	t.Parallel()
 	var asked []string
 	var mu sync.Mutex
 	f := &fake{
@@ -751,6 +768,7 @@ func TestTrajectoryOverlayAsksForTheSourceThread(t *testing.T) {
 // Closing and reopening the timing overlay while its fetch runs must not
 // start a second fetch or let the cancelled answer land.
 func TestTrajectoryReopenKeepsOneFetch(t *testing.T) {
+	t.Parallel()
 	gate, started := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	f := &fake{trajectory: func(string) (data.Trajectory, error) {
@@ -796,6 +814,7 @@ func TestTrajectoryReopenKeepsOneFetch(t *testing.T) {
 // A tool_running item with completed_at is a finished call whose round is
 // not saved yet: it must not read as running.
 func TestFinishedLiveToolIsNotRunning(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		pending := &data.ToolView{Outcome: "pending", Head: &data.ToolHead{Kind: "shell", Command: "make"}}
 		return data.Thread{ID: id, Cursor: 3, Activity: []data.Activity{
@@ -820,6 +839,7 @@ func TestFinishedLiveToolIsNotRunning(t *testing.T) {
 // A delta whose cursor went back (the thread was reset) or whose source
 // changed (the alias moved) is not merged: the transcript loads again.
 func TestTranscriptReloadsAfterHistoryReset(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var polls []string
 	reset := false
@@ -858,6 +878,7 @@ func TestTranscriptReloadsAfterHistoryReset(t *testing.T) {
 }
 
 func TestAttachmentOnlyMessageShowsItsFiles(t *testing.T) {
+	t.Parallel()
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Cursor: 1, Activity: []data.Activity{{Type: "message", Sequence: 0, Role: "assistant", Speaker: "zdx",
 			Artifacts: []data.Attachment{{Name: "report.html", Path: "/tmp/a/report.html", Kind: "html", Exists: true}, {Name: "gone.png", Path: "/tmp/a/gone.png", Kind: "image"}}}}}, nil
@@ -875,6 +896,7 @@ func TestAttachmentOnlyMessageShowsItsFiles(t *testing.T) {
 // TestTabOrderMatchesKeysAndCycling: number keys, the tab bar, and tab /
 // shift+tab cycling all follow one order.
 func TestTabOrderMatchesKeysAndCycling(t *testing.T) {
+	t.Parallel()
 	order := []string{"Agents", "Threads", "Services", "Config", "Usage", "Jobs", "Background", "Logs"}
 	m, _ := newModel(t, &fake{})
 	m.Update(tea.WindowSizeMsg{Width: 200, Height: 30})

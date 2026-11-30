@@ -38,6 +38,7 @@ func failThenAnswer(svc *fakeSvc) func(sc svcConn) {
 var retryCaps = []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery, engine.CapRerun}
 
 func TestFailedOrdinaryTurnOffersRetryAndRerunsTheHistory(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, retryCaps)
 	svc.submit = failThenAnswer(svc)
@@ -105,6 +106,7 @@ func TestFailedOrdinaryTurnOffersRetryAndRerunsTheHistory(t *testing.T) {
 }
 
 func TestNoRetryButtonWithoutRerunOrOnProfileTopics(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		caps []string
 		kind TopicKind
@@ -128,6 +130,7 @@ func TestNoRetryButtonWithoutRerunOrOnProfileTopics(t *testing.T) {
 }
 
 func TestRetryDismissDeletesTheButtons(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	h, _ := newHandler(tg, newFakeSvc(t, retryCaps), TopicInfo{ThreadID: thread, Kind: TopicOrdinary})
 	h.Presenter.Retries.put(-100, 900, RetryRequest{ThreadID: thread, Chat: -100})

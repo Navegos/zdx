@@ -47,6 +47,7 @@ func holdService(t *testing.T, onSubscribe func(conn net.Conn, req map[string]an
 // reply (events carry none), releases its turns and replays with it, and
 // renders a replay as a reply without a status message.
 func TestBridgeOwnsItsTurnsWithTheSubscriptionToken(t *testing.T) {
+	t.Parallel()
 	route := map[string]any{"chat": -100, "topic": 5}
 	subs := make(chan map[string]any, 1)
 	sock, releases := holdService(t, func(conn net.Conn, req map[string]any) {
@@ -101,6 +102,7 @@ func TestBridgeOwnsItsTurnsWithTheSubscriptionToken(t *testing.T) {
 // turns of a service with hold tokens: it reads the token from the direct
 // subscribed reply and releases with it. A token in an event is ignored.
 func TestBridgeWithoutReplayStillTakesTheSubscriptionToken(t *testing.T) {
+	t.Parallel()
 	route := map[string]any{"chat": -100, "topic": 5}
 	subs := make(chan map[string]any, 1)
 	sock, releases := holdService(t, func(conn net.Conn, req map[string]any) {
@@ -143,6 +145,7 @@ func TestBridgeWithoutReplayStillTakesTheSubscriptionToken(t *testing.T) {
 // them before the subscription: the bridge resubscribes to read the token
 // instead of rendering holds it cannot release.
 func TestBridgeResubscribesWhenTheServiceGainsHoldTokens(t *testing.T) {
+	t.Parallel()
 	sock, ln := listen(t)
 	var statuses atomic.Int32
 	subs := make(chan map[string]any, 4)
@@ -211,6 +214,7 @@ func TestBridgeResubscribesWhenTheServiceGainsHoldTokens(t *testing.T) {
 // A refused renderer subscription (another renderer is live) is retried at
 // most 3 times, then Run fails with ErrRendererConflict.
 func TestBridgeStopsAfterRepeatedRendererConflicts(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	sock, _ := holdService(t, func(conn net.Conn, _ map[string]any) {
 		attempts.Add(1)
@@ -233,6 +237,7 @@ func TestBridgeStopsAfterRepeatedRendererConflicts(t *testing.T) {
 
 // A conflict that clears within the retries connects normally.
 func TestBridgeRecoversFromABriefRendererConflict(t *testing.T) {
+	t.Parallel()
 	var attempts atomic.Int32
 	connected := make(chan struct{}, 1)
 	sock, _ := holdService(t, func(conn net.Conn, _ map[string]any) {
@@ -264,6 +269,7 @@ func TestBridgeRecoversFromABriefRendererConflict(t *testing.T) {
 // A followed held turn: replay opt-in on the submit, records and release
 // carry the token from the submit reply.
 func TestFollowedHeldTurnUsesTheSubmitToken(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := newFakeSvc(t, []string{engine.CapOrdinarySubmit, engine.CapComposeUserText, engine.CapRecordDelivery, engine.CapHoldTokens})
 	svc.submit = func(sc svcConn) {
@@ -304,6 +310,7 @@ func TestFollowedHeldTurnUsesTheSubmitToken(t *testing.T) {
 // A replay posts the reply only (no status message, no Cancel), with the
 // hold's records; a failed replay posts its error.
 func TestReplayPostsOnlyTheReply(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	p := &Presenter{Telegram: tg.client(), Planner: TextPlanner{}, Cancels: &Cancels{}, Log: quiet,
@@ -337,6 +344,7 @@ func TestReplayPostsOnlyTheReply(t *testing.T) {
 // A release with no answer is retried with the same token; a refused one
 // is not.
 func TestReleaseRetriesTransportFailuresOnly(t *testing.T) {
+	t.Parallel()
 	for _, refuse := range []bool{false, true} {
 		var releases atomic.Int32
 		sock, ln := listen(t)

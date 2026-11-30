@@ -24,6 +24,7 @@ func agent(turn uint64, js string) engine.Event {
 }
 
 func TestLiveKeepsEveryDeltaAndCompletedTextWins(t *testing.T) {
+	t.Parallel()
 	l := newLive(1)
 	l.user("hi", 0)
 	for _, js := range []string{
@@ -65,6 +66,7 @@ func TestLiveKeepsEveryDeltaAndCompletedTextWins(t *testing.T) {
 }
 
 func TestLiveFailureAndInterrupt(t *testing.T) {
+	t.Parallel()
 	l := newLive(1)
 	a, _ := agent(1, `{"type":"turn_finished","status":{"status":"failed","kind":"http_status","message":"429"},"final_text":"","messages":[]}`).Agent()
 	l.apply(a)
@@ -257,6 +259,7 @@ func checkFrame(t *testing.T, m *Model) string {
 }
 
 func TestChatTurnStreamsAndSettles(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.onSubmit = func(req engine.SubmitRequest, input uint64) []engine.Event {
 		be.thread = transcript.Thread{Cursor: 3, Activity: []transcript.Activity{
@@ -295,6 +298,7 @@ func TestChatTurnStreamsAndSettles(t *testing.T) {
 // The subscription can show a turn's start before the submit's receipt
 // arrives; the message still shows in that turn, once.
 func TestReceiptAfterTurnStart(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.delay = 200 * time.Millisecond
 	be.onSubmit = func(_ engine.SubmitRequest, input uint64) []engine.Event {
@@ -314,6 +318,7 @@ func TestReceiptAfterTurnStart(t *testing.T) {
 // A message queued while a reply streams never lands inside that reply,
 // and the completed text replaces the deltas once.
 func TestQueuedMessageStaysOutOfTheStreamingReply(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	h := start(t, be, Options{Root: "/r"})
 	be.stream <- started(1, 99)
@@ -341,6 +346,7 @@ func TestQueuedMessageStaysOutOfTheStreamingReply(t *testing.T) {
 }
 
 func TestEnterWhileRunningSteersAndEscInterrupts(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.inTurn = true
 	h := start(t, be, Options{Root: "/r"})
@@ -367,6 +373,7 @@ func TestEnterWhileRunningSteersAndEscInterrupts(t *testing.T) {
 // A failed turn shows its error once: live, then from the saved notice
 // after the thread loads; the status line only says it failed.
 func TestFailedTurnErrorShowsOnceAfterTheThreadLoads(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	be.onSubmit = func(_ engine.SubmitRequest, input uint64) []engine.Event {
 		be.thread = transcript.Thread{Cursor: 2, Activity: []transcript.Activity{
@@ -396,6 +403,7 @@ func TestFailedTurnErrorShowsOnceAfterTheThreadLoads(t *testing.T) {
 }
 
 func TestRetryReruns(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	h := start(t, be, Options{Root: "/r", ThreadID: "t"})
 	h.typeEnter("/retry")
@@ -410,6 +418,7 @@ func TestRetryReruns(t *testing.T) {
 
 // An older load answer never replaces a newer one.
 func TestStaleThreadLoadIsDropped(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	h := start(t, be, Options{Root: "/r", ThreadID: "t"})
 	m := h.m
@@ -423,6 +432,7 @@ func TestStaleThreadLoadIsDropped(t *testing.T) {
 }
 
 func TestModelPickedBeforeFirstMessageGoesWithIt(t *testing.T) {
+	t.Parallel()
 	be := newFake()
 	h := start(t, be, Options{Root: "/r"})
 	h.send(tea.KeyPressMsg{Code: 'l', Mod: tea.ModCtrl})
@@ -447,6 +457,7 @@ func TestModelPickedBeforeFirstMessageGoesWithIt(t *testing.T) {
 }
 
 func TestImagePathPaste(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	p := dir + "/shot one.png"
 	if err := os.WriteFile(p, []byte("x"), 0o600); err != nil {
@@ -467,6 +478,7 @@ func TestImagePathPaste(t *testing.T) {
 // Streamed text reaches the screen without foreign escape sequences or
 // controls.
 func TestLiveTextCarriesNoForeignControls(t *testing.T) {
+	t.Parallel()
 	l := newLive(1)
 	for _, js := range []string{
 		`{"type":"assistant_delta","text":"a\u001b]52;c;eA==\u0007b \u001b[2Jcleared"}`,

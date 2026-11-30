@@ -63,6 +63,7 @@ var realCaps = []string{
 // turn, reply_parts, record_delivery, release. Telegram is fake, and only
 // plain text is covered (no media, commands, or Mini App).
 func TestRealRustPlainTextSlice(t *testing.T) {
+	t.Parallel()
 	bin := sandbox.RustBinary(t)
 	coordinator := sandbox.Coordinator(t)
 	home, err := os.MkdirTemp("", "zr")
@@ -263,6 +264,7 @@ func childEnv(parent []string, home string, settings ...string) []string {
 }
 
 func TestChildEnvKeepsOnlyTheAllowlistAndTestSettings(t *testing.T) {
+	t.Parallel()
 	parent := []string{
 		"PATH=/bin", "TMPDIR=/tmp/x", "LANG=C", "LC_ALL=C",
 		"HOME=/Users/real", "ZDX_HOME=/Users/real/.zdx", "ZDX_THREAD_ID=t", "ZDX_ARTIFACT_DIR=/a", "ZDX_MEMORY_ROOT=/m",

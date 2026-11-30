@@ -87,6 +87,7 @@ func smallJPEG(t *testing.T) []byte {
 }
 
 func TestTextAndDocumentGoOutAsPlannedAndAreRecorded(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	doc := writeFile(t, "report.pdf", []byte("%PDF-1.4"))
@@ -113,6 +114,7 @@ func TestTextAndDocumentGoOutAsPlannedAndAreRecorded(t *testing.T) {
 }
 
 func TestShortTextAndOnePhotoGoAsOneCaptionedMessage(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	photo := writeFile(t, "shot.jpg", smallJPEG(t))
@@ -128,6 +130,7 @@ func TestShortTextAndOnePhotoGoAsOneCaptionedMessage(t *testing.T) {
 }
 
 func TestAPNGPhotoIsSentAsAJPEG(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	var buf bytes.Buffer
@@ -143,6 +146,7 @@ func TestAPNGPhotoIsSentAsAJPEG(t *testing.T) {
 }
 
 func TestAPhotoThatCannotBePreparedFailsAndTheTextStillGoesOut(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	// A PNG must become a JPEG; this one's header reads, its pixels do not.
@@ -164,6 +168,7 @@ func TestAPhotoThatCannotBePreparedFailsAndTheTextStillGoesOut(t *testing.T) {
 var mp4Bytes = []byte("\x00\x00\x00\x18ftypisom\x00\x00\x00\x00isomiso2")
 
 func TestVideoGoesOutAsSendVideo(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	clip := writeFile(t, "clip.mp4", mp4Bytes)
@@ -178,6 +183,7 @@ func TestVideoGoesOutAsSendVideo(t *testing.T) {
 }
 
 func TestShortTextAndOneVideoGoAsOneCaptionedMessage(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	clip := writeFile(t, "clip.mp4", mp4Bytes)
@@ -193,6 +199,7 @@ func TestShortTextAndOneVideoGoAsOneCaptionedMessage(t *testing.T) {
 }
 
 func TestAVideoTelegramCannotPlayFallsBackToADocument(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.queue("sendVideo", `{"ok":false,"error_code":400,"description":"Bad Request: wrong file"}`)
 	store := &memStore{}
@@ -212,6 +219,7 @@ func TestAVideoTelegramCannotPlayFallsBackToADocument(t *testing.T) {
 }
 
 func TestOversizedVideoFailsWithoutASend(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	big := filepath.Join(t.TempDir(), "clip.mp4")
@@ -231,6 +239,7 @@ func TestOversizedVideoFailsWithoutASend(t *testing.T) {
 }
 
 func TestVoiceAndAudioUseTheirMethods(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	voice := writeFile(t, "note.ogg", []byte("OggS"))
@@ -246,6 +255,7 @@ func TestVoiceAndAudioUseTheirMethods(t *testing.T) {
 }
 
 func TestHTMLFileWithALinkIsACardAndLinkOnly(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	page := writeFile(t, "page.html", []byte("<html></html>"))
@@ -260,6 +270,7 @@ func TestHTMLFileWithALinkIsACardAndLinkOnly(t *testing.T) {
 }
 
 func TestMissingFileFailsWithoutASend(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	deliver(t, tg, store, plan(render.Reply{HTML: "x", Files: []render.File{{Path: "/nope/a.pdf", Missing: true, Method: render.MethodDocument}}}))
@@ -270,6 +281,7 @@ func TestMissingFileFailsWithoutASend(t *testing.T) {
 }
 
 func TestSplitReplyRecordsEachPart(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	long := strings.Repeat("word ", 2000)
@@ -284,6 +296,7 @@ func TestSplitReplyRecordsEachPart(t *testing.T) {
 }
 
 func TestAmbiguousReplyIsUnknownAndNeverResent(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.queue("sendMessage", "not json")
 	store := &memStore{}
@@ -297,6 +310,7 @@ func TestAmbiguousReplyIsUnknownAndNeverResent(t *testing.T) {
 }
 
 func TestInvalidReplyTargetIsDroppedOnce(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.queue("sendMessage", `{"ok":false,"error_code":400,"description":"Bad Request: message to be replied not found"}`)
 	store := &memStore{}
@@ -311,6 +325,7 @@ func TestInvalidReplyTargetIsDroppedOnce(t *testing.T) {
 }
 
 func TestUnabsorbedFloodRefusalStopsTheRest(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	tg.queue("sendMessage", `{"ok":false,"error_code":429,"description":"Too Many Requests","parameters":{"retry_after":500}}`)
 	store := &memStore{}
@@ -329,6 +344,7 @@ func TestUnabsorbedFloodRefusalStopsTheRest(t *testing.T) {
 // response.rs append_delivery does. The outcome record gets one retry with
 // the same id; the reply is never sent again.
 func TestRecordingFailureDoesNotStopTheReply(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{err: errors.New("down")}
 	if err := deliver(t, tg, store, plan(render.Reply{HTML: "x"})); err != nil {
@@ -345,6 +361,7 @@ func TestRecordingFailureDoesNotStopTheReply(t *testing.T) {
 // A held follow-ups-only reply writes an empty pending record before it
 // sends; a refused one sends nothing.
 func TestHeldFollowupsOnlyReplyIsRecordedFirst(t *testing.T) {
+	t.Parallel()
 	hold := &engine.Hold{TurnID: 4, Holder: "H"}
 	p := plan(render.Reply{HTML: " ", Followups: []string{"Next"}})
 	tg := newFakeTG(t)
@@ -366,6 +383,7 @@ func TestHeldFollowupsOnlyReplyIsRecordedFirst(t *testing.T) {
 
 // A service that cannot record deliveries at all gets no unrecorded reply.
 func TestUnsupportedRecordingSendsNothing(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{err: &engine.ErrUnsupported{Capability: engine.CapRecordDelivery, Protocol: 2}}
 	err := deliver(t, tg, store, plan(render.Reply{HTML: "x"}))
@@ -378,6 +396,7 @@ func TestUnsupportedRecordingSendsNothing(t *testing.T) {
 }
 
 func TestEmptyPlanOnlyDeletesTheStatusAndPostsFollowups(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{}
 	deliver(t, tg, store, plan(render.Reply{Followups: []string{"Run tests"}}))
@@ -388,6 +407,7 @@ func TestEmptyPlanOnlyDeletesTheStatusAndPostsFollowups(t *testing.T) {
 }
 
 func TestDebounceSendsTheNewestAfterTheInterval(t *testing.T) {
+	t.Parallel()
 	now := mustTime()
 	d := NewDebounce(StatusWaiting, now)
 	d.Observe(ToolRunningStatus("bash"))
@@ -414,6 +434,7 @@ func mustTime() time.Time { return time.Unix(1_700_000_000, 0) }
 // The pending record has problems too (all pending), but only the final
 // record's summary is posted, once, after the reply.
 func TestOnlyTheFinalSummaryIsPosted(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	store := &memStore{summary: "⚠️ Part of this reply was not delivered: <file>"}
 	deliver(t, tg, store, plan(render.Reply{HTML: "x", Files: []render.File{{Path: "/nope.pdf", Missing: true, Method: render.MethodDocument}}}))
@@ -429,6 +450,7 @@ func TestOnlyTheFinalSummaryIsPosted(t *testing.T) {
 }
 
 func TestPlanFromPartsMapsRustMedia(t *testing.T) {
+	t.Parallel()
 	doc := writeFile(t, "r.html", []byte("<html>12345</html>"))
 	parts := engine.ReplyParts{
 		Text:      "**hi**",
@@ -457,6 +479,7 @@ func TestPlanFromPartsMapsRustMedia(t *testing.T) {
 }
 
 func TestUnknownSendAsFailsWithoutASend(t *testing.T) {
+	t.Parallel()
 	doc := writeFile(t, "a.bin", []byte("x"))
 	parts := engine.ReplyParts{Text: "t", Media: []engine.ReplyMedia{{Path: doc, ArtifactKey: "0123456789abcdef", Kind: "other", SendAs: "hologram", Sendable: true}}}
 	tg := newFakeTG(t)
@@ -477,6 +500,7 @@ func TestUnknownSendAsFailsWithoutASend(t *testing.T) {
 // nothing is sent until the pending record is acknowledged: one retry with
 // the same id after no answer, none after a refusal.
 func TestHeldTurnRecordsNameTheHoldAndAnUnacknowledgedPendingSendsNothing(t *testing.T) {
+	t.Parallel()
 	hold := &engine.Hold{TurnID: 9, Holder: "H"}
 	status := int64(77)
 

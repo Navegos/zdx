@@ -128,6 +128,7 @@ func (r *realRust) lastDelivery() (id string, statuses []string) {
 // record: the service hands the turn to the renderer, which posts the reply
 // only (no status message), records it with its own token and releases.
 func TestRealRustHoldsReplayAfterFollowerLoss(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("REPLAYED-ANSWER"))
 	r.requireHolds()
 	_, _, crash := r.followRaw("hi", true)
@@ -146,6 +147,7 @@ func TestRealRustHoldsReplayAfterFollowerLoss(t *testing.T) {
 // delivery started, so the service marks the pending items unknown and
 // releases. Nothing is replayed or sent.
 func TestRealRustHoldsCrashAfterPendingEndsUnknown(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("NEVER-SENT"))
 	r.requireHolds()
 	sub, end, crash := r.followRaw("hi", true)
@@ -168,6 +170,7 @@ func TestRealRustHoldsCrashAfterPendingEndsUnknown(t *testing.T) {
 // crashes: the item becomes unknown and the next renderer gets no second
 // replay.
 func TestRealRustHoldsReplayedRendererCrashAfterPending(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("REPLAY-ONCE"))
 	r.requireHolds()
 	r.stopBridge()
@@ -199,6 +202,7 @@ func TestRealRustHoldsReplayedRendererCrashAfterPending(t *testing.T) {
 // record: the next renderer (the Go bridge) gets the replay and posts the
 // reply only.
 func TestRealRustHoldsRendererLossBeforePending(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("UNFOLLOWED-ANSWER"))
 	r.requireHolds()
 	r.stopBridge()
@@ -229,6 +233,7 @@ func TestRealRustHoldsRendererLossBeforePending(t *testing.T) {
 // that keeps being refused stops with ErrRendererConflict, and the first
 // one keeps rendering.
 func TestRealRustHoldsRendererConflict(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("STILL-RENDERING"))
 	r.requireHolds()
 	stream, err := r.eng.Open(context.Background(), engine.Subscribe{Renderer: true, Replay: true})
@@ -265,6 +270,7 @@ func TestRealRustHoldsRendererConflict(t *testing.T) {
 // none is refused and changes nothing, and the Deliverer sends nothing
 // after a refused pending record.
 func TestRealRustHoldsRefusedRecordsAndReleases(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("REFUSED"))
 	r.requireHolds()
 	sub, end, _ := r.followRaw("hi", false)

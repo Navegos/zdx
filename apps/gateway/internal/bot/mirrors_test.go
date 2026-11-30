@@ -112,6 +112,7 @@ func TestMirrorFeedMatchesTheRustBot(t *testing.T) {
 // Without worker_mirror_route nothing is asked or posted; a route whose
 // thread does not match is ignored.
 func TestMirrorFeedNeedsTheCapabilityAndAConsistentRoute(t *testing.T) {
+	t.Parallel()
 	tg := newFakeTG(t)
 	svc := mirrorSvc(t, nil)
 	eng := engine.NewClient(svc.socket)
@@ -145,6 +146,7 @@ func TestMirrorFeedNeedsTheCapabilityAndAConsistentRoute(t *testing.T) {
 }
 
 func TestMirrorResultTextMatchesTheRustBot(t *testing.T) {
+	t.Parallel()
 	str := func(s string) *string { return &s }
 	long := strings.Repeat("x", 600)
 	cases := []struct {

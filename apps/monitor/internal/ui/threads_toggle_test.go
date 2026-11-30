@@ -57,6 +57,7 @@ func settled(t *testing.T, m *Model, when string) {
 // TestTogglingWorkersLoadsBothLists: `t` switches the list both ways and
 // each list loads; none is left "Loading threads…".
 func TestTogglingWorkersLoadsBothLists(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		name    string
 		backend func(*fake) Backend
@@ -86,6 +87,7 @@ func TestTogglingWorkersLoadsBothLists(t *testing.T) {
 // TestTogglingWhileAListLoads: `t` while the first list is still loading
 // drops that answer and loads the other list.
 func TestTogglingWhileAListLoads(t *testing.T) {
+	t.Parallel()
 	f := &fake{threads: threadLists([]data.ThreadListItem{{ID: "worker-1", Title: "Worker thread", IsWorker: true}})}
 	m := newCtxModel(t, f)
 	pump(m, m.Init())
@@ -102,6 +104,7 @@ func TestTogglingWhileAListLoads(t *testing.T) {
 // TestAnEmptyWorkersListIsShownAsEmpty: no workers is "No threads.", not a
 // list that never loads.
 func TestAnEmptyWorkersListIsShownAsEmpty(t *testing.T) {
+	t.Parallel()
 	f := &fake{threads: threadLists([]data.ThreadListItem{})}
 	m := newCtxModel(t, f)
 	pump(m, m.Init())
@@ -120,6 +123,7 @@ func TestAnEmptyWorkersListIsShownAsEmpty(t *testing.T) {
 // TestWheelMovesTheSelectionAndReadsItsContext: a wheel step on Threads
 // moves the selection and reads the new thread's context, like `j`.
 func TestWheelMovesTheSelectionAndReadsItsContext(t *testing.T) {
+	t.Parallel()
 	f := &fake{threads: threadLists(nil)}
 	m := newCtxModel(t, f)
 	pump(m, m.Init())

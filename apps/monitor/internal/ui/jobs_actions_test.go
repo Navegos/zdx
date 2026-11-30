@@ -89,6 +89,7 @@ func selectJob(t *testing.T, m *Model, name string) {
 // R asks first, then runs `zdx jobs run` in the scheduler's root and
 // directory; esc and other keys start nothing.
 func TestJobRunAsksFirstAndRunsAsTheScheduler(t *testing.T) {
+	t.Parallel()
 	m, f := jobsModel(t)
 	if !strings.Contains(plain(m), "R run now") {
 		t.Fatalf("no run-now hint:\n%s", plain(m))
@@ -127,6 +128,7 @@ func TestJobRunAsksFirstAndRunsAsTheScheduler(t *testing.T) {
 }
 
 func TestJobRunFailureShowsTheLastLogLine(t *testing.T) {
+	t.Parallel()
 	m, f := jobsModel(t)
 	f.exit = source.JobExit{Code: 1, Last: "provider error: 529"}
 	press(m, key("R"))
@@ -139,6 +141,7 @@ func TestJobRunFailureShowsTheLastLogLine(t *testing.T) {
 // A running or invalid job, or no scheduler context, is refused with the
 // reason; nothing asks or starts.
 func TestJobRunRefusals(t *testing.T) {
+	t.Parallel()
 	for _, tc := range []struct {
 		job, want string
 		noCtx     bool
@@ -166,6 +169,7 @@ func TestJobRunRefusals(t *testing.T) {
 // A once job warns that y consumes it and offers k, a --keep test run; k
 // does nothing on a recurring job.
 func TestOnceJobOffersATestRun(t *testing.T) {
+	t.Parallel()
 	m, f := jobsModel(t)
 	press(m, key("R"))
 	press(m, key("k"))
@@ -187,6 +191,7 @@ func TestOnceJobOffersATestRun(t *testing.T) {
 // ↵ opens the history; ↵ on a run opens its thread, and a run that never
 // ran says it has none. esc goes back to the list.
 func TestJobHistoryOpensRunThreads(t *testing.T) {
+	t.Parallel()
 	m, f := jobsModel(t)
 	f.history = []data.JobRun{
 		{RunID: ptr("r2"), Trigger: "scheduler", Outcome: "missed", StartedAt: "2026-11-14T11:00:00Z", FinishedAt: "2026-11-14T11:00:00Z",

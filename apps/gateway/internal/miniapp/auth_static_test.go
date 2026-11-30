@@ -28,6 +28,7 @@ const (
 var sampleAllowlist = map[int64]struct{}{testUserID: {}}
 
 func TestInitDataValidation(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		data     string
@@ -61,6 +62,7 @@ func TestInitDataValidation(t *testing.T) {
 }
 
 func TestInitDataUserObject(t *testing.T) {
+	t.Parallel()
 	for raw, want := range map[string]bool{
 		`{"id":279058397,"first_name":"A"}`: true,
 		`{"first_name":"A","id":279058397}`: true,
@@ -79,6 +81,7 @@ func TestInitDataUserObject(t *testing.T) {
 }
 
 func TestAuthorizationHeaderStatuses(t *testing.T) {
+	t.Parallel()
 	engine := &fakeEngine{workspaces: func() (json.RawMessage, error) { return json.RawMessage(`{"workspaces":[]}`), nil }}
 	ts := newTestServer(t, engine)
 	cases := []struct {
@@ -110,6 +113,7 @@ func TestAuthorizationHeaderStatuses(t *testing.T) {
 // it, while the shell pages stay public (server.rs
 // `protects_every_api_route_but_not_the_miniapp_page`).
 func TestProtectsEveryAPIRouteButNotTheShell(t *testing.T) {
+	t.Parallel()
 	engine := &fakeEngine{}
 	ts := newTestServer(t, engine)
 	for _, route := range apiRoutes {
@@ -166,6 +170,7 @@ func rustRoutes(t *testing.T) (api, shell [][2]string) {
 // the right method needs authorization; a wrong method is authorized first
 // and then 405 with Allow; a trailing slash is another path (404).
 func TestServesEveryRouteOfTheRustRouterWithItsMethod(t *testing.T) {
+	t.Parallel()
 	api, shell := rustRoutes(t)
 	if len(api) < 15 || len(shell) < 4 {
 		t.Fatalf("parsed only %d API and %d shell routes", len(api), len(shell))
@@ -224,6 +229,7 @@ func TestServesEveryRouteOfTheRustRouterWithItsMethod(t *testing.T) {
 
 // Every API path the Svelte client calls is served.
 func TestServesEveryPathTheFrontendCalls(t *testing.T) {
+	t.Parallel()
 	source, err := os.ReadFile(filepath.Join("..", "..", "..", "web", "src", "lib", "api.ts"))
 	if err != nil {
 		t.Skipf("frontend source not present: %v", err)
@@ -254,6 +260,7 @@ func TestServesEveryPathTheFrontendCalls(t *testing.T) {
 }
 
 func TestServesTheShellAndCacheableAssets(t *testing.T) {
+	t.Parallel()
 	ts := newTestServer(t, &fakeEngine{})
 	shell := ts.do(http.MethodGet, "/app", nil, nil)
 	expect(t, shell, http.StatusOK, "")
@@ -292,12 +299,14 @@ func TestServesTheShellAndCacheableAssets(t *testing.T) {
 }
 
 func TestShellWithoutAssetsNamesTheBuildStep(t *testing.T) {
+	t.Parallel()
 	ts := newTestServer(t, &fakeEngine{}, func(cfg *Config) { cfg.Assets = nil })
 	expect(t, ts.do(http.MethodGet, "/app", nil, nil), http.StatusInternalServerError,
 		"Mini App assets are missing; run `just web-build`")
 }
 
 func TestCompressesWhenTheClientAcceptsGzip(t *testing.T) {
+	t.Parallel()
 	ts := newTestServer(t, &fakeEngine{})
 	compressed := ts.do(http.MethodGet, "/app/assets/index-abc123.js", nil, map[string]string{"Accept-Encoding": "gzip"})
 	if got := compressed.header.Get("Content-Encoding"); got != "gzip" {

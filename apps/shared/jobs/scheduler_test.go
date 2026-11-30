@@ -81,6 +81,7 @@ func outcomesOf(t *testing.T, home Home, job string) string {
 }
 
 func TestSchedulerRunsMissesAndRecoversOnceJobs(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	bin, _ := fakeZdx(t)
 	now := time.Now().UTC().Truncate(time.Second)
@@ -140,6 +141,7 @@ func TestSchedulerRunsMissesAndRecoversOnceJobs(t *testing.T) {
 }
 
 func TestSchedulerRecordsARecurringMissOnceAcrossRestarts(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	loc := time.FixedZone("", -3*3600)
 	now := time.Date(2026, 10, 20, 15, 0, 0, 0, time.UTC)
@@ -187,6 +189,7 @@ func TestSchedulerRecordsARecurringMissOnceAcrossRestarts(t *testing.T) {
 }
 
 func TestABusyMissedSummaryHoldsTheTickBack(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	loc := time.UTC
 	now := time.Date(2026, 10, 20, 15, 0, 0, 0, time.UTC)
@@ -208,6 +211,7 @@ func TestABusyMissedSummaryHoldsTheTickBack(t *testing.T) {
 }
 
 func TestAChildThatExitsWithoutAClaimIsRecordedFailedOrPlannedAgain(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	onceJob(t, home, "remind", "2030-01-02T09:00:00Z", "x")
 	job, _ := LoadByName(home, "remind")
@@ -232,6 +236,7 @@ func TestAChildThatExitsWithoutAClaimIsRecordedFailedOrPlannedAgain(t *testing.T
 }
 
 func TestAtMostThreeRunsAreLive(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	now := time.Date(2026, 10, 20, 15, 0, 30, 0, time.UTC)
 	for i := 0; i < 5; i++ {
@@ -258,6 +263,7 @@ func exists(path string) bool {
 }
 
 func TestTheSchedulerFilesRefuseASecondSchedulerAndAreRemovedOnRelease(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	root := t.TempDir()
 	files, err := AcquireScheduler(home, root, "/config/dir")

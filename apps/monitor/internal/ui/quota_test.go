@@ -53,6 +53,7 @@ func quotaFrame(t *testing.T, scenario fixture.Scenario, width int, answers ...q
 }
 
 func TestUnknownVersionShowsTheWholeFixWithoutTheService(t *testing.T) {
+	t.Parallel()
 	_, frame := quotaFrame(t, fixture.Down, 80, quotaAnswer{err: version.ErrUnknown})
 	got := frame()
 	if !strings.Contains(got, "Could not fetch quotas: zdx version unknown") || !strings.Contains(got, "pass --zdx-version") {
@@ -64,6 +65,7 @@ func TestUnknownVersionShowsTheWholeFixWithoutTheService(t *testing.T) {
 }
 
 func TestFailedQuotaRefreshKeepsStaleRows(t *testing.T) {
+	t.Parallel()
 	window := data.QuotaWindow{Label: "5h", UsedPercent: 42.5}
 	ok := quotaAnswer{subs: []data.Subscription{{Provider: "openai-codex", Name: "Codex", Windows: []data.QuotaWindow{window}}}}
 	m, frame := quotaFrame(t, fixture.Full, 100, ok, quotaAnswer{err: context.DeadlineExceeded})

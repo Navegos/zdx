@@ -94,6 +94,7 @@ func btwSetup(t *testing.T) (*Handler, *btwHook, *fakeTG, *fakeSvc, func()) {
 }
 
 func TestBtwQuestionSkipsTheBusyTopicQueue(t *testing.T) {
+	t.Parallel()
 	h, hook, _, svc, unblock := btwSetup(t)
 	defer unblock()
 	h.Dispatch(context.Background(), userMessage(t, 44, "side question"))
@@ -110,6 +111,7 @@ func TestBtwQuestionSkipsTheBusyTopicQueue(t *testing.T) {
 }
 
 func TestStaleBtwQuestionIsAnsweredNotRun(t *testing.T) {
+	t.Parallel()
 	h, hook, tg, svc, unblock := btwSetup(t)
 	defer unblock()
 	hook.mu.Lock()
@@ -130,6 +132,7 @@ func TestStaleBtwQuestionIsAnsweredNotRun(t *testing.T) {
 }
 
 func TestBtwCancelSkipsTheQueue(t *testing.T) {
+	t.Parallel()
 	h, hook, _, _, unblock := btwSetup(t)
 	defer unblock()
 	h.Dispatch(context.Background(), userMessage(t, 44, "/cancel"))
@@ -142,6 +145,7 @@ func TestBtwCancelSkipsTheQueue(t *testing.T) {
 // Older and synthetic messages keep their place in the queue and run in
 // order once it frees; neither is taken as the question.
 func TestOlderAndSyntheticMessagesAreNotTakenAsTheQuestion(t *testing.T) {
+	t.Parallel()
 	h, hook, _, svc, unblock := btwSetup(t)
 	older := userMessage(t, 42, "late album")
 	synthetic := userMessage(t, 45, "feedback")
@@ -171,6 +175,7 @@ func TestOlderAndSyntheticMessagesAreNotTakenAsTheQuestion(t *testing.T) {
 }
 
 func TestBlockedTopicRefusesTurnsAcrossRestarts(t *testing.T) {
+	t.Parallel()
 	dir := filepath.Join(t.TempDir(), "unsetup-topics")
 	first := &TopicBlocks{Dir: dir}
 	if err := first.BlockTopic(context.Background(), thread); err != nil {

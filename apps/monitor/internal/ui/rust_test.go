@@ -77,6 +77,7 @@ func find(th data.Thread, kind, id string) *data.Activity {
 // backend. Opt in with ZDX_MONITOR_TEST_ZDX and ZDX_MONITOR_TEST_GO (a
 // prebuilt zdx and zdx-go).
 func TestRealServiceTranscript(t *testing.T) {
+	t.Parallel()
 	bin := realsvc.Binary(t)
 	home, root := realsvc.Home(t), realsvc.Home(t)
 	t0 := time.Now().UTC().Add(-time.Minute)

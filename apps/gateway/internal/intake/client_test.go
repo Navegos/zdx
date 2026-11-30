@@ -59,6 +59,7 @@ func fakeBotAPI(t *testing.T) (*httptest.Server, func() int) {
 // holds the message when the server keeps failing, turns an oversized body
 // into a notice, and keeps the token out of results, errors and logs.
 func TestCollectThroughTelegramClient(t *testing.T) {
+	t.Parallel()
 	srv, getFiles := fakeBotAPI(t)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))

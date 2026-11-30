@@ -20,6 +20,7 @@ import (
 // `/`), and the renderer bridge delivers its answer to the topic. The same
 // body again is a duplicate and queues nothing.
 func TestRealRustFeedbackTurnRendersThroughTheBridge(t *testing.T) {
+	t.Parallel()
 	r := startRealRust(t, answer("FEEDBACK-ANSWER"))
 	ctx := context.Background()
 	if r.eng.Require(ctx, engine.CapFeedbackSubmit) != nil {

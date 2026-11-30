@@ -37,6 +37,7 @@ const voiceThread = "telegram--100-topic-7"
 //   - a text message afterwards is answered as usual, with no
 //     transcription request.
 func TestRealRustVoiceNoteEndToEnd(t *testing.T) {
+	t.Parallel()
 	var mu sync.Mutex
 	var stt []string
 	failSTT := false

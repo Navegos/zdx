@@ -13,6 +13,7 @@ import (
 // Thread content reaches the frame without its escape sequences or
 // controls, while the monitor's own styles stay.
 func TestTranscriptFrameCarriesNoForeignControls(t *testing.T) {
+	t.Parallel()
 	hostile := "\x1b[8mconcealed\x1b[0m \x1bPpass\x1b\\ \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\\nover\rwritten"
 	f := &fake{thread: func(_ context.Context, id string, _ *uint64) (data.Thread, error) {
 		return data.Thread{ID: id, Title: "t\x1b[2Jitle", Cursor: 2, Activity: []data.Activity{

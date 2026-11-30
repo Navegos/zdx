@@ -95,6 +95,7 @@ func selectRow(t *testing.T, m *Model, id string) {
 
 // Each mode is its own row, and the current workspace is shown first.
 func TestConfigShowsEveryModeAndTheWriteTarget(t *testing.T) {
+	t.Parallel()
 	m, _ := configModel(t)
 	got := plain(m)
 	for _, want := range []string{"2/2", "writes .zdx/config.toml", "├ fast", "└ deep", "█ max"} {
@@ -115,6 +116,7 @@ func TestConfigShowsEveryModeAndTheWriteTarget(t *testing.T) {
 // A model pick goes through the level, a dry run, then the write, to the
 // scope's own file.
 func TestConfigEditPicksAModelThenWritesAfterTheCheck(t *testing.T) {
+	t.Parallel()
 	m, f := configModel(t)
 	selectRow(t, m, "model")
 	press(m, special(tea.KeyEnter))
@@ -146,6 +148,7 @@ func TestConfigEditPicksAModelThenWritesAfterTheCheck(t *testing.T) {
 // A model without levels is picked directly; a mode row writes the whole
 // list with only its primary changed; esc cancels; x resets.
 func TestConfigEditModeToggleAndReset(t *testing.T) {
+	t.Parallel()
 	m, f := configModel(t)
 	selectRow(t, m, "model_modes#deep")
 	press(m, special(tea.KeyEnter))
@@ -187,6 +190,7 @@ func TestConfigEditModeToggleAndReset(t *testing.T) {
 // `/` opens the scope list; typing filters it by name, path, or `global`,
 // enter switches, esc keeps the shown scope; `[` `]` still step.
 func TestConfigScopePickerFiltersByTyping(t *testing.T) {
+	t.Parallel()
 	m, _ := configModel(t)
 	if m.config.scope().name != "proj" {
 		t.Fatalf("starts on %q", m.config.scope().name)
@@ -281,6 +285,7 @@ func startAsync(t *testing.T, f *stalledConfig, cmd tea.Cmd) (context.Context, <
 // config read) closes it and stops that read at once, instead of leaving
 // the child to its 60 s budget.
 func TestConfigEditEscStopsAStalledRead(t *testing.T) {
+	t.Parallel()
 	for _, row := range []string{"model", "subagents.enabled"} {
 		t.Run(row, func(t *testing.T) {
 			m, base := configModel(t)
@@ -316,6 +321,7 @@ func TestConfigEditEscStopsAStalledRead(t *testing.T) {
 
 // esc while a write runs closes the edit but never kills the write.
 func TestConfigEditEscKeepsARunningWrite(t *testing.T) {
+	t.Parallel()
 	m, base := configModel(t)
 	f := &stalledConfig{configFake: base, holdWrites: true, calls: make(chan context.Context, 1), release: make(chan struct{})}
 	m.backend = f

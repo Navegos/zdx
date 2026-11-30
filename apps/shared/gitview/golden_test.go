@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/tallesborges/zdx/apps/shared/sandbox"
@@ -180,22 +181,27 @@ func TestGoldenRustViews(t *testing.T) {
 		t.Fatalf("%s has %d cases (%d names), the test %d: recorded cases are fixed, test new behavior outside viewCases", goldenFile, len(g.Cases), len(recorded), len(viewCases))
 	}
 	w := newWorld(t)
-	ran := 0
-	for _, c := range viewCases {
-		t.Run(c.name, func(t *testing.T) {
-			rec, ok := recorded[c.name]
-			if !ok || rec.View != c.view || rec.Fallback != c.fallback {
-				t.Fatalf("case %s is not recorded as it is defined (recorded %+v)", c.name, rec)
-			}
-			want := w.normalize(t, rec.Reply)
-			got := w.normalize(t, w.runGo(t, c))
-			if !bytes.Equal(got, want) {
-				t.Fatalf("Go differs from the recorded Rust reply\n  go: %.2000s\nrust: %.2000s", got, want)
-			}
-			ran++
-		})
-	}
-	if ran != len(viewCases) {
-		t.Fatalf("ran %d of %d cases", ran, len(viewCases))
+	var ran atomic.Int64
+	// The views only read the world (GIT_OPTIONAL_LOCKS=0), so the cases run
+	// in parallel; the group returns once every case has finished.
+	t.Run("cases", func(t *testing.T) {
+		for _, c := range viewCases {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				rec, ok := recorded[c.name]
+				if !ok || rec.View != c.view || rec.Fallback != c.fallback {
+					t.Fatalf("case %s is not recorded as it is defined (recorded %+v)", c.name, rec)
+				}
+				want := w.normalize(t, rec.Reply)
+				got := w.normalize(t, w.runGo(t, c))
+				if !bytes.Equal(got, want) {
+					t.Fatalf("Go differs from the recorded Rust reply\n  go: %.2000s\nrust: %.2000s", got, want)
+				}
+				ran.Add(1)
+			})
+		}
+	})
+	if n := ran.Load(); n != int64(len(viewCases)) {
+		t.Fatalf("ran %d of %d cases", n, len(viewCases))
 	}
 }

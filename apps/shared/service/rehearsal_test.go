@@ -496,6 +496,7 @@ func parentOf(pid int) int {
 // older binaries and their plist by hand, and the older Rust engine service
 // answers the same thread, which holds every turn once, in order.
 func TestRehearseTheUpgradeFromTheRustEngineAndTheRollback(t *testing.T) {
+	t.Parallel()
 	zdx, zdxGo, oldZdx, oldZdxGo := rehearsalBinaries(t)
 	dir, err := os.MkdirTemp("", "r")
 	if err != nil {

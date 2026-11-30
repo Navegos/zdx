@@ -104,6 +104,7 @@ func (r *realRust) keptStates() []string {
 // message and cancel_worker are refused, nothing queued. Installing the
 // current runner again makes the next message run.
 func TestRealRustCoordinatorRefusesARunnerThatCannotRunItsWorkers(t *testing.T) {
+	t.Parallel()
 	old := sandbox.OldRunners(t)
 	current := sandbox.RustBinary(t)
 	release := make(chan struct{})
