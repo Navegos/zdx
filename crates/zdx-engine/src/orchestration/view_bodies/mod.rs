@@ -13,7 +13,7 @@ mod thread_root;
 mod threads;
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::sync::Mutex;
@@ -68,7 +68,7 @@ impl EngineViews {
     /// socket, or none when it is not running.
     #[must_use]
     pub fn client(root: PathBuf) -> Self {
-        Self::with_client(root, EngineClient::new())
+        Self::new(root, LiveWorkers::Client(EngineClient::new()))
     }
 
     /// Views built only from files on disk (`zdx views --local`): no live
@@ -87,12 +87,6 @@ impl EngineViews {
         Self::new(root, LiveWorkers::Provided(workers))
     }
 
-    /// Views that read live workers through `client`.
-    #[must_use]
-    pub fn with_client(root: PathBuf, client: EngineClient) -> Self {
-        Self::new(root, LiveWorkers::Client(client))
-    }
-
     fn new(root: PathBuf, workers: LiveWorkers) -> Self {
         Self {
             root,
@@ -101,12 +95,6 @@ impl EngineViews {
             image_permits: Arc::new(tokio::sync::Semaphore::new(artifacts::IMAGE_READS)),
             artifact_versions: Arc::new(artifacts::VersionCache::default()),
         }
-    }
-
-    /// The root these views were built for.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
     }
 }
 

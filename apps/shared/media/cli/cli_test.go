@@ -6,7 +6,6 @@ import (
 	"image"
 	"image/png"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -64,21 +63,8 @@ func TestFitRepliesWithTheResizedImageOrDecodability(t *testing.T) {
 	}
 }
 
-func TestPhotoCanonicalAndMarks(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "shot.png")
-	if err := os.WriteFile(path, pngBytes(t, 40, 20), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, reply := call(t, map[string]any{"protocol": 1, "op": "photo", "path": path, "policy": "telegram"})
-	photo, _ := reply["photo"].(map[string]any)
-	if photo["changed"] != true || photo["file_name"] != "shot.jpg" || photo["mime_type"] != "image/jpeg" || photo["data"] == nil {
-		t.Fatalf("%v", reply)
-	}
-	_, reply = call(t, map[string]any{"protocol": 1, "op": "photo", "path": path + ".missing", "policy": "telegram"})
-	if e, _ := reply["error"].(map[string]any); e["code"] != "not_found" {
-		t.Fatalf("%v", reply)
-	}
-	_, reply = call(t, map[string]any{"protocol": 1, "op": "canonical", "data": pngBytes(t, 40, 20), "max_pixels": 40_000_000, "max_decoded_bytes": 160_000_000})
+func TestCanonicalAndMarks(t *testing.T) {
+	_, reply := call(t, map[string]any{"protocol": 1, "op": "canonical", "data": pngBytes(t, 40, 20), "max_pixels": 40_000_000, "max_decoded_bytes": 160_000_000})
 	c, _ := reply["canonical"].(map[string]any)
 	if c["mime"] != "image/jpeg" || c["width"] != float64(40) || c["source_format"] != "PNG" || c["source_orientation"] != float64(1) {
 		t.Fatalf("%v", reply)

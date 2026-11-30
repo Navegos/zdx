@@ -34,11 +34,17 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/protocol"
 )
 
-const usage = `usage: zdx-go git [--root ROOT] [--zdx PATH] status [--thread ID]
-       zdx-go git [--root ROOT] [--zdx PATH] scope [--thread ID] [all|COMMIT]
-       zdx-go git [--root ROOT] [--zdx PATH] diff [--thread ID] --kind KIND [--commit COMMIT] PATH
+const usage = `usage: zdx git status [--thread ID]
+       zdx git scope [--thread ID] [all|COMMIT]
+       zdx git diff [--thread ID] --kind KIND [--commit COMMIT] PATH
 
-KIND is staged, unstaged, untracked, all, or commit (with --commit).`
+The Git views as JSON: branch state, uncommitted files, worktrees, and
+recent commits (status); the files a scope touches, all (the branch since
+the main branch, plus uncommitted and untracked files) or one commit
+(scope); one file's diff, at most 256 KiB (diff). --thread ID uses that
+thread's stored root (active: the latest Telegram thread); --root is the
+fallback. KIND is staged, unstaged, untracked, all, or commit (with
+--commit).`
 
 // Main runs `zdx-go git ARGS` and returns the exit code.
 func Main(args []string) int {

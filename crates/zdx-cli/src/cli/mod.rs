@@ -1,7 +1,7 @@
 //! CLI entry and dispatch.
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -334,23 +334,37 @@ enum Commands {
         #[command(subcommand)]
         command: BgCommands,
     },
-    /// Manage the long-lived `bot`, `scheduler`, and `engine` services under launchd (macOS)
+    /// Manage the long-lived `bot`, `scheduler`, and `engine` services under
+    /// launchd (macOS). Runs `zdx-go service`; `zdx service --help` lists
+    /// its commands and flags
+    #[command(disable_help_flag = true)]
     Service {
-        #[command(subcommand)]
-        command: ServiceCommands,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<OsString>,
     },
-    /// Show live subscription quota (session/weekly limits) for OAuth providers
+    /// Show live subscription quota (session/weekly limits) for OAuth
+    /// providers. Runs `zdx-go quota`; `zdx quota --help` lists its flags
+    #[command(disable_help_flag = true)]
     Quota {
-        /// Emit machine-readable JSON instead of a text summary
-        #[arg(long)]
-        json: bool,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<OsString>,
     },
     /// Search and index ZDX memory collections
     Memory {
         #[command(subcommand)]
         command: MemoryCommands,
     },
-    /// Manage jobs
+    /// Manage jobs. `list`, `validate`, `scheduler`, `runs`, `set-model`,
+    /// and `run` are the Go jobs program (`zdx-go jobs`): `zdx jobs <command>
+    /// --help` lists their flags
     Jobs {
         #[command(subcommand)]
         command: JobCommands,
@@ -472,10 +486,15 @@ enum Commands {
     Acp,
 
     /// Git views of a repository as JSON, the bodies of the Mini App Git
-    /// routes (starts `zdx-go git`)
+    /// routes. Runs `zdx-go git`; `zdx git --help` lists its commands
+    #[command(disable_help_flag = true)]
     Git {
-        #[command(subcommand)]
-        command: GitCommands,
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "ARGS"
+        )]
+        args: Vec<OsString>,
     },
 
     /// Manage git worktrees
@@ -721,175 +740,6 @@ enum BgCommands {
 }
 
 #[derive(clap::Subcommand)]
-enum GitCommands {
-    /// Branch state, uncommitted files, worktrees, and recent commits
-    Status {
-        #[command(flatten)]
-        thread: GitThread,
-    },
-    /// Files a history scope touches: `all` (the branch since the main
-    /// branch, plus uncommitted and untracked files) or one commit
-    Scope {
-        #[command(flatten)]
-        thread: GitThread,
-        /// `all` or a commit hash (7-40 hex characters)
-        #[arg(value_name = "SCOPE", default_value = "all")]
-        scope: String,
-    },
-    /// One file's diff (at most 256 KiB)
-    Diff {
-        #[command(flatten)]
-        thread: GitThread,
-        /// staged, unstaged, untracked, all, or commit (with --commit)
-        #[arg(long, value_name = "KIND")]
-        kind: String,
-        /// The commit of a `commit` diff
-        #[arg(long, value_name = "HASH")]
-        commit: Option<String>,
-        /// Repository-relative path
-        #[arg(value_name = "PATH")]
-        path: String,
-    },
-}
-
-#[derive(clap::Args)]
-struct GitThread {
-    /// Use this thread's stored root (`active`: the latest Telegram
-    /// thread); --root is the fallback (default: the repository at --root)
-    #[arg(long, value_name = "ID")]
-    thread: Option<String>,
-}
-
-#[derive(clap::Subcommand)]
-enum ServiceCommands {
-    /// Write the launchd plists and start the services
-    Install {
-        /// Service to install: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-
-        /// Binary launchd should run, for a single service (default:
-        /// ~/.local/bin/zdx-go for the bot, ~/.local/bin/zdx otherwise)
-        #[arg(long, value_name = "PATH")]
-        program: Option<std::path::PathBuf>,
-
-        /// With `engine`: the install root of generations the Go coordinator
-        /// runs from (default: the installed engine's, else ~/.local/lib/zdx;
-        /// see `zdx service generations`)
-        #[arg(long, value_name = "DIR")]
-        generations: Option<std::path::PathBuf>,
-
-        /// With `engine`: reinstall even when the running engine has
-        /// work in flight (that work is lost)
-        #[arg(long)]
-        force: bool,
-    },
-    /// The engine's generations on the Go coordinator: `stage --id ID --zdx
-    /// PATH --zdx-go PATH [--sign IDENTITY]`, `use ID`, `list [--json]`,
-    /// `check`, `prune ID`, after an optional `--generations DIR`
-    Generations {
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ARGS"
-        )]
-        args: Vec<OsString>,
-    },
-    /// Stop the services and remove their launchd plists
-    Uninstall {
-        /// Service to uninstall: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-    },
-    /// Start a stopped service
-    Start {
-        /// Service to start: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-    },
-    /// Stop a service until it is explicitly started again
-    Stop {
-        /// Service to stop: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-
-        /// Stop even when agent runs are active or the engine service
-        /// has work in flight (that work is lost)
-        #[arg(long)]
-        force: bool,
-    },
-    /// Restart a service, picking up the currently installed binary
-    Restart {
-        /// Service to restart: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-
-        /// Restart even when agent runs are active or the engine service
-        /// has work in flight (that work is lost)
-        #[arg(long, conflicts_with = "queue")]
-        force: bool,
-
-        /// Queue the restart: the bot performs it as soon as no agent run is
-        /// active (safe to call from inside an agent run)
-        #[arg(long)]
-        queue: bool,
-
-        /// With `--queue`: thread to announce the restart in (default:
-        /// `ZDX_THREAD_ID`)
-        #[arg(long, requires = "queue", value_name = "ID")]
-        thread: Option<String>,
-
-        /// With `--queue`: emit machine-readable JSON
-        #[arg(long, requires = "queue")]
-        json: bool,
-    },
-    /// Restart what the bot restarts before exiting itself (`/restart`): the
-    /// scheduler, plus the engine service when installed
-    RestartPeers {
-        /// Restart even when work would be lost
-        #[arg(long)]
-        force: bool,
-
-        /// Emit machine-readable JSON
-        #[arg(long)]
-        json: bool,
-    },
-    /// Perform the queued restart once nothing would be lost (run by the bot
-    /// service while its own queues are empty). Restarts scheduler and
-    /// engine targets; reports `restart_bot` instead of restarting the
-    /// bot, which must exit with code 42 itself.
-    RunQueuedRestart {
-        /// Emit machine-readable JSON instead of a text summary
-        #[arg(long)]
-        json: bool,
-    },
-    /// Show launchd registration and live process status
-    Status {
-        /// Emit machine-readable JSON instead of a text summary
-        #[arg(long)]
-        json: bool,
-        /// Change nothing: report a stale PID file as stopped and leave it
-        /// in place (the monitor's polling read)
-        #[arg(long)]
-        observe: bool,
-    },
-    /// Show the tail of a service's captured output
-    Logs {
-        /// Service to inspect: bot, scheduler, engine, or all
-        #[arg(value_name = "SERVICE", default_value = "all")]
-        target: String,
-
-        /// Number of trailing lines to show
-        #[arg(long, default_value_t = 40)]
-        lines: usize,
-
-        /// Show stderr instead of stdout
-        #[arg(long)]
-        err: bool,
-    },
-}
-
-#[derive(clap::Subcommand)]
 enum ThreadCommands {
     /// Lists saved threads
     List {
@@ -1114,57 +964,6 @@ enum MemoryCommands {
 
 #[derive(clap::Subcommand)]
 enum JobCommands {
-    /// List jobs with their schedule, status, next run, and last outcome
-    List {
-        /// Output JSON with schedule, status, and declared and resolved
-        /// root/model per job
-        #[arg(long)]
-        json: bool,
-        /// Resolve settings the way the scheduler does (its root and
-        /// config), instead of for this process's --root
-        #[arg(long, conflicts_with = "archived")]
-        scheduler: bool,
-        /// List archived once jobs (`$ZDX_HOME/jobs/archive`) with their
-        /// final outcome, newest first
-        #[arg(long)]
-        archived: bool,
-        /// With `--scheduler`: change nothing while finding the scheduler,
-        /// so a stale scheduler PID file is reported as stopped and left in
-        /// place (the monitor's polling read)
-        #[arg(long, requires = "scheduler")]
-        observe: bool,
-    },
-    /// Validate job files
-    Validate,
-    /// Run the jobs scheduler
-    Scheduler {
-        /// Longest wait between checks, in seconds (minimum 1). The scheduler
-        /// also wakes when a job becomes due.
-        #[arg(long, default_value_t = 30)]
-        poll_interval_secs: u64,
-    },
-    /// Show job run history (from JSONL log)
-    Runs {
-        /// Optional job name (file stem)
-        #[arg(value_name = "NAME")]
-        name: Option<String>,
-
-        /// Filter by finished date (YYYY-MM-DD)
-        #[arg(long, value_name = "YYYY-MM-DD")]
-        date: Option<String>,
-
-        /// Filter finished date on/after (YYYY-MM-DD)
-        #[arg(long = "date-start", value_name = "YYYY-MM-DD")]
-        date_start: Option<String>,
-
-        /// Filter finished date on/before (YYYY-MM-DD)
-        #[arg(long = "date-end", value_name = "YYYY-MM-DD")]
-        date_end: Option<String>,
-
-        /// Output JSON
-        #[arg(long)]
-        json: bool,
-    },
     /// Show a job's recent runs, newest first: retries grouped into one
     /// run, with each run's thread and what it posted to chats. This is the
     /// list a job run gets in its runtime context
@@ -1180,36 +979,6 @@ enum JobCommands {
         /// Output JSON
         #[arg(long)]
         json: bool,
-    },
-    /// Set or clear the `model` of one job file (other keys, comments,
-    /// and the prompt stay unchanged)
-    SetModel {
-        /// Job name (file stem)
-        #[arg(value_name = "NAME")]
-        name: String,
-
-        /// Model spec (`provider[@account]:model[@thinking][@fast]`)
-        #[arg(
-            value_name = "SPEC",
-            required_unless_present = "clear",
-            conflicts_with = "clear"
-        )]
-        spec: Option<String>,
-
-        /// Remove the model override so the job inherits it
-        #[arg(long)]
-        clear: bool,
-    },
-    /// Run one job by name (file stem). A once job is consumed: it does not
-    /// run again at `run_at`, and its file is archived
-    Run {
-        /// Job name (file stem)
-        #[arg(value_name = "NAME")]
-        name: String,
-
-        /// Run a once job as a test: its scheduled run stays pending
-        #[arg(long)]
-        keep: bool,
     },
     /// Internal: run one attempt's agent for the jobs program (`zdx-go jobs`),
     /// with the job on stdin
@@ -1239,6 +1008,9 @@ enum JobCommands {
         #[arg(long, requires = "scheduler", conflicts_with = "prepare")]
         observe: bool,
     },
+    /// Any other subcommand, with its arguments: the Go jobs program
+    #[command(external_subcommand)]
+    Program(Vec<OsString>),
 }
 
 #[derive(clap::Subcommand)]
@@ -1406,12 +1178,6 @@ enum TelegramCommands {
     /// Print, as JSON, an incoming image made ready for a turn (inline copy,
     /// or why the model cannot see it)
     PrepareImage {
-        #[arg(value_name = "FILE")]
-        path: PathBuf,
-    },
-    /// Print, as JSON, a file made ready for Telegram `sendPhoto` (cropped,
-    /// resized, or re-encoded; base64 `data` only when it changed)
-    PreparePhoto {
         #[arg(value_name = "FILE")]
         path: PathBuf,
     },
@@ -1608,8 +1374,8 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let root = resolve_root(&cli.root, cli.worktree.as_deref())?;
             return commands::monitor::run(&root, monitor_args);
         }
-        Some(Commands::Service { command }) => {
-            return dispatch_service(command, &cli.root, cli.worktree.as_deref());
+        Some(Commands::Service { args }) => {
+            return dispatch_service(args, &cli.root, cli.worktree.as_deref());
         }
         Some(Commands::Engine {
             command: EngineCommands::Launch { generations },
@@ -1660,17 +1426,16 @@ async fn dispatch(cli: Cli) -> Result<()> {
     Box::pin(dispatch_command(command, &context)).await
 }
 
-/// Job listings, run history, and the scheduler's settings read job files,
-/// run records, and the scheduler's own config, never the caller's. The
-/// monitor runs them from its own working directory, whose config may not
-/// load. `views` and `helper` load the config of the root a request names,
+/// The Go jobs program, run history, and the scheduler's settings read job
+/// files, run records, and the scheduler's own config, never the caller's
+/// (the Go program asks `zdx jobs resolve` itself). The monitor runs them
+/// from its own working directory, whose config may not load. `views` and `helper` load the config of the root a request names,
 /// never the caller's.
 fn reads_no_caller_config(command: &Commands) -> bool {
     matches!(
         command,
         Commands::Jobs {
-            command: JobCommands::List { .. }
-                | JobCommands::Runs { .. }
+            command: JobCommands::Program(_)
                 | JobCommands::History { .. }
                 | JobCommands::Resolve {
                     scheduler: true,
@@ -1934,14 +1699,12 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
         }
         Commands::Threads { command } => dispatch_threads(command, context).await,
         Commands::Stats { days, json } => commands::stats::run(context.config, days, json),
-        Commands::Quota { json } => {
+        Commands::Quota { args } => {
             let root = resolve_root(context.root, context.worktree_id)?;
-            commands::quota::run(&root, json)
+            commands::quota::run(&root, args)
         }
         Commands::Bg { command } => dispatch_bg(command).await,
-        Commands::Service { command } => {
-            dispatch_service(&command, context.root, context.worktree_id)
-        }
+        Commands::Service { args } => dispatch_service(&args, context.root, context.worktree_id),
         Commands::Imagine {
             prompt,
             out,
@@ -2089,7 +1852,10 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
             let root = resolve_root(context.root, context.worktree_id)?;
             commands::acp::run(&root)
         }
-        Commands::Git { command } => dispatch_git(command, context),
+        Commands::Git { args } => {
+            let root = resolve_root(context.root, context.worktree_id)?;
+            commands::git::run(&root, args)
+        }
         Commands::Telegram { command } => dispatch_telegram(command, context).await,
         Commands::Helper { file, local } => commands::telegram::helper(&file, local).await,
         Commands::Views { file, local } => {
@@ -2160,85 +1926,14 @@ async fn dispatch_bg(command: BgCommands) -> Result<()> {
 /// flag. Only `install` reads the root (and so the worktree); the others get
 /// `/`, which always resolves, so a `--root` that does not exist never blocks
 /// them.
-fn dispatch_service(
-    command: &ServiceCommands,
-    root: &str,
-    worktree_id: Option<&str>,
-) -> Result<()> {
-    let flag = |on: bool, name: &str| on.then(|| OsString::from(name));
-    let value = |name: &str, value: Option<OsString>| {
-        value
-            .map(|value| [OsString::from(name), value])
-            .into_iter()
-            .flatten()
+fn dispatch_service(args: &[OsString], root: &str, worktree_id: Option<&str>) -> Result<()> {
+    // Only `install` reads the root (the services it installs run there).
+    let root = if args.first().is_some_and(|command| command == "install") {
+        resolve_root(root, worktree_id)?
+    } else {
+        PathBuf::from("/")
     };
-    let with_target = |name: &str, flags: Vec<OsString>, target: &str| {
-        std::iter::once(OsString::from(name))
-            .chain(flags)
-            .chain([OsString::from("--"), OsString::from(target)])
-            .collect::<Vec<_>>()
-    };
-    let args: Vec<OsString> = match command {
-        ServiceCommands::Install {
-            target,
-            program,
-            generations,
-            force,
-        } => {
-            let flags = value("--program", program.clone().map(OsString::from))
-                .chain(value(
-                    "--generations",
-                    generations.clone().map(OsString::from),
-                ))
-                .chain(flag(*force, "--force"))
-                .collect();
-            let root = resolve_root(root, worktree_id)?;
-            return commands::service::delegate(&root, with_target("install", flags, target));
-        }
-        ServiceCommands::Generations { args } => std::iter::once("generations".into())
-            .chain(args.iter().cloned())
-            .collect(),
-        ServiceCommands::Uninstall { target } => with_target("uninstall", Vec::new(), target),
-        ServiceCommands::Start { target } => with_target("start", Vec::new(), target),
-        ServiceCommands::Stop { target, force } => with_target(
-            "stop",
-            flag(*force, "--force").into_iter().collect(),
-            target,
-        ),
-        ServiceCommands::Restart {
-            target,
-            force,
-            queue,
-            thread,
-            json,
-        } => {
-            let flags = flag(*force, "--force")
-                .into_iter()
-                .chain(flag(*queue, "--queue"))
-                .chain(value("--thread", thread.clone().map(OsString::from)))
-                .chain(flag(*json, "--json"))
-                .collect();
-            with_target("restart", flags, target)
-        }
-        ServiceCommands::RestartPeers { force, json } => std::iter::once("restart-peers".into())
-            .chain(flag(*force, "--force"))
-            .chain(flag(*json, "--json"))
-            .collect(),
-        ServiceCommands::RunQueuedRestart { json } => std::iter::once("run-queued-restart".into())
-            .chain(flag(*json, "--json"))
-            .collect(),
-        ServiceCommands::Status { json, observe } => std::iter::once("status".into())
-            .chain(flag(*json, "--json"))
-            .chain(flag(*observe, "--observe"))
-            .collect(),
-        ServiceCommands::Logs { target, lines, err } => {
-            let flags = value("--lines", Some(lines.to_string().into()))
-                .chain(flag(*err, "--err"))
-                .collect();
-            with_target("logs", flags, target)
-        }
-    };
-    commands::service::delegate(Path::new("/"), args)
+    commands::service::delegate(&root, args)
 }
 
 async fn dispatch_threads(command: ThreadCommands, context: &DispatchContext<'_>) -> Result<()> {
@@ -2471,10 +2166,9 @@ async fn dispatch_jobs(command: JobCommands, context: &DispatchContext<'_>) -> R
         config: context.config,
         system_prompt_override: context.system_prompt,
     };
-    let flag = |on: bool, name: &str| on.then(|| OsString::from(name));
-    let args: Vec<OsString> = match command {
+    match command {
         JobCommands::Attempt { result, lock_fd } => {
-            return Box::pin(commands::jobs::attempt(&caller, &result, lock_fd)).await;
+            Box::pin(commands::jobs::attempt(&caller, &result, lock_fd)).await
         }
         JobCommands::Resolve {
             scheduler,
@@ -2484,68 +2178,19 @@ async fn dispatch_jobs(command: JobCommands, context: &DispatchContext<'_>) -> R
             if observe {
                 zdx_engine::observe::enable();
             }
-            return commands::jobs::resolve(&caller, scheduler, prepare);
+            commands::jobs::resolve(&caller, scheduler, prepare)
         }
-        JobCommands::History { name, limit, json } => {
-            return commands::jobs::history(&name, limit, json);
-        }
-        JobCommands::List {
-            json,
-            scheduler,
-            archived,
-            observe,
-        } => std::iter::once("list".into())
-            .chain(flag(json, "--json"))
-            .chain(flag(scheduler, "--scheduler"))
-            .chain(flag(archived, "--archived"))
-            .chain(flag(observe, "--observe"))
-            .collect(),
-        JobCommands::Validate => vec!["validate".into()],
-        JobCommands::Scheduler { poll_interval_secs } => vec![
-            "scheduler".into(),
-            "--poll-interval-secs".into(),
-            poll_interval_secs.to_string().into(),
-        ],
-        JobCommands::Runs {
-            name,
-            date,
-            date_start,
-            date_end,
-            json,
-        } => {
-            let mut args: Vec<OsString> = vec!["runs".into()];
-            args.extend(name.map(OsString::from));
-            for (flag, value) in [
-                ("--date", date),
-                ("--date-start", date_start),
-                ("--date-end", date_end),
-            ] {
-                if let Some(value) = value {
-                    args.extend([flag.into(), value.into()]);
-                }
-            }
-            args.extend(flag(json, "--json"));
-            args
-        }
-        JobCommands::SetModel { name, spec, clear } => std::iter::once("set-model".into())
-            .chain([OsString::from(name)])
-            .chain(spec.map(OsString::from))
-            .chain(flag(clear, "--clear"))
-            .collect(),
-        JobCommands::Run { name, keep } => std::iter::once("run".into())
-            .chain([OsString::from(name)])
-            .chain(flag(keep, "--keep"))
-            .collect(),
-    };
-    commands::jobs::delegate(
-        &commands::jobs::Delegated {
-            root: &root_path,
-            system_prompt: context.system_prompt,
-            no_thread: context.thread_args.no_save,
-            thread: context.thread_args.thread.as_deref(),
-        },
-        args,
-    )
+        JobCommands::History { name, limit, json } => commands::jobs::history(&name, limit, json),
+        JobCommands::Program(args) => commands::jobs::delegate(
+            &commands::jobs::Delegated {
+                root: &root_path,
+                system_prompt: context.system_prompt,
+                no_thread: context.thread_args.no_save,
+                thread: context.thread_args.thread.as_deref(),
+            },
+            args,
+        ),
+    }
 }
 
 fn dispatch_config(command: &ConfigCommands) -> Result<()> {
@@ -2614,7 +2259,6 @@ async fn dispatch_telegram(command: TelegramCommands, context: &DispatchContext<
     match command {
         TelegramCommands::ComposeText { file } => commands::telegram::compose_text(&file),
         TelegramCommands::PrepareImage { path } => commands::telegram::prepare_image(&path),
-        TelegramCommands::PreparePhoto { path } => commands::telegram::prepare_photo(&path),
         TelegramCommands::TranscribeAudio {
             path,
             file_name,
@@ -2681,31 +2325,6 @@ async fn dispatch_telegram(command: TelegramCommands, context: &DispatchContext<
 fn dispatch_monitor(args: &[String], context: &DispatchContext<'_>) -> Result<()> {
     let root_path = resolve_root(context.root, context.worktree_id)?;
     commands::monitor::run(&root_path, args)
-}
-
-fn dispatch_git(command: GitCommands, context: &DispatchContext<'_>) -> Result<()> {
-    let root_path = resolve_root(context.root, context.worktree_id)?;
-    let (thread, mut args): (GitThread, Vec<OsString>) = match command {
-        GitCommands::Status { thread } => (thread, vec!["status".into()]),
-        GitCommands::Scope { thread, scope } => (thread, vec!["scope".into(), scope.into()]),
-        GitCommands::Diff {
-            thread,
-            kind,
-            commit,
-            path,
-        } => {
-            let mut args: Vec<OsString> = vec!["diff".into(), "--kind".into(), kind.into()];
-            if let Some(commit) = commit {
-                args.extend(["--commit".into(), commit.into()]);
-            }
-            args.extend(["--".into(), path.into()]);
-            (thread, args)
-        }
-    };
-    if let Some(id) = thread.thread {
-        args.splice(1..1, ["--thread".into(), id.into()]);
-    }
-    commands::git::run(&root_path, args)
 }
 
 fn dispatch_worktree(command: WorktreeCommands, context: &DispatchContext<'_>) -> Result<()> {

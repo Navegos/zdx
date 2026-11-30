@@ -33,8 +33,7 @@ fn thread_op(home: &TempDir, root: &TempDir, line: &str) -> serde_json::Value {
 }
 
 /// A missing image is `not_found`, a file that is no image is saved only,
-/// a missing reply photo is `not_found`, and audio with no transcription
-/// configured has no transcript (no provider is called).
+/// and audio with no transcription configured has no transcript (no provider is called).
 #[test]
 fn test_thread_op_answers_the_media_operations() {
     let home = TempDir::new().unwrap();
@@ -61,17 +60,6 @@ fn test_thread_op_answers_the_media_operations() {
     );
     assert_eq!(reply["reply"], "prepared_image", "{reply}");
     assert_eq!(reply["delivery"]["type"], "saved_only", "{reply}");
-
-    let reply = thread_op(
-        &home,
-        &root,
-        &serde_json::json!({"op": "prepare_photo", "path": missing}).to_string(),
-    );
-    assert_eq!(
-        (reply["reply"].as_str(), reply["code"].as_str()),
-        (Some("error"), Some("not_found")),
-        "{reply}"
-    );
 
     let audio = root.path().join("voice.ogg");
     std::fs::write(&audio, "OggS synthetic").unwrap();

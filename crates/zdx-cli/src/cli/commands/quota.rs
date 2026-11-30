@@ -5,6 +5,7 @@
 //! starts it in its own place (see `go_program`). The reader never runs
 //! `zdx`, so there is no recursion.
 
+use std::ffi::OsString;
 use std::path::Path;
 
 use anyhow::Result;
@@ -17,19 +18,17 @@ pub const QUOTA: GoProgram = GoProgram {
     why: "`zdx quota` runs the Go quota reader",
 };
 
-/// `zdx quota [--json]`: replaces this process with the Go quota reader, as
-/// `zdx-go quota --root ROOT --zdx-version VERSION [--json]`. The version is
+/// `zdx quota ARGS`: replaces this process with the Go quota reader, as
+/// `zdx-go quota --root ROOT --zdx-version VERSION ARGS`. The version is
 /// this binary's, sent as the `zdx/<version>` user agent where the
 /// providers expect it.
 ///
 /// # Errors
 /// Returns an error, before anything runs, when the reader is missing, is
 /// not an absolute path, or is this binary; or when the exec fails.
-pub fn run(root: &Path, json: bool) -> Result<()> {
+pub fn run(root: &Path, args: Vec<OsString>) -> Result<()> {
     let (mut command, program) = QUOTA.command(root)?;
     command.args(["--zdx-version", env!("CARGO_PKG_VERSION")]);
-    if json {
-        command.arg("--json");
-    }
+    command.args(args);
     go_program::exec(command, &program)
 }

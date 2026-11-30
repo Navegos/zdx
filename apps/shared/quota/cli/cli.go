@@ -13,6 +13,7 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -25,6 +26,13 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/version"
 )
 
+const usage = `usage: zdx quota [--json]
+
+Show the live subscription quota (session and weekly limits) of every
+stored OAuth provider account.
+
+  --json   Emit machine-readable JSON instead of a text summary`
+
 // Main runs `zdx-go quota ARGS` and returns the exit code.
 func Main(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -36,11 +44,15 @@ func Main(args []string) int {
 // (home, environment, HTTP, endpoints); the version comes from the flags.
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, base quota.Options) int {
 	fs := flag.NewFlagSet("zdx-go quota", flag.ContinueOnError)
-	fs.SetOutput(stderr)
+	fs.SetOutput(io.Discard)
 	fs.String("root", "", "project root (accepted from zdx; unused)")
 	zdxVersion := fs.String("zdx-version", "", "zdx version for the provider user agent (default: the build-time version)")
 	asJSON := fs.Bool("json", false, "emit machine-readable JSON instead of a text summary")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(args); errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	} else if err != nil {
+		fmt.Fprintf(stderr, "zdx-go quota: %v\n%s\n", err, usage)
 		return 2
 	}
 	if fs.NArg() > 0 {

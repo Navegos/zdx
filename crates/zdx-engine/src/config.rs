@@ -1119,30 +1119,6 @@ impl Config {
         Ok(())
     }
 
-    /// The concrete spec (thinking inline) a selection runs with this config:
-    /// a mode resolves to its primary. `None` for a mode it does not define.
-    #[must_use]
-    pub fn selection_spec(&self, selection: &str) -> Option<String> {
-        let mut probe = self.clone();
-        probe.apply_model_selection(selection).ok()?;
-        Some(crate::models::format_model_thinking(
-            &probe.model,
-            probe.thinking_level,
-        ))
-    }
-
-    /// Checks that a selection can run with this config without applying it:
-    /// a `mode:<name>` must name a configured mode; a spec always passes.
-    ///
-    /// # Errors
-    /// Returns [`UnknownModeError`] for a reference to an undefined mode.
-    pub fn check_model_selection(&self, model: &str) -> Result<(), UnknownModeError> {
-        match self.find_mode(model) {
-            Some(Err(_)) => Err(self.unknown_mode(model)),
-            _ => Ok(()),
-        }
-    }
-
     fn unknown_mode(&self, selection: &str) -> UnknownModeError {
         UnknownModeError {
             selection: selection.trim().to_string(),

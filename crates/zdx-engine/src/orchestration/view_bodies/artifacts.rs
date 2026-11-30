@@ -143,32 +143,6 @@ impl EngineViews {
         })?
     }
 
-    /// One listed artifact's bytes, with its file.
-    ///
-    /// # Errors
-    /// As [`Self::resolve_artifact`]; `ArtifactNotFound` also when the file
-    /// cannot be read.
-    pub async fn read_artifact(
-        &self,
-        id: String,
-        path: String,
-    ) -> Result<(Vec<u8>, ArtifactFile), ViewError> {
-        let effective = artifact_target(id, &path)?;
-        tokio::task::spawn_blocking(move || {
-            let file = resolve_file(&effective, &path)?;
-            let bytes = std::fs::read(&file.path).map_err(|error| {
-                tracing::warn!(path = %file.path.display(), error = %format!("{error:#}"), "Failed to read Mini App artifact");
-                artifact_not_found()
-            })?;
-            Ok((bytes, file))
-        })
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, "Mini App artifact read task failed");
-            internal("Artifact read failed")
-        })?
-    }
-
     /// The SHA-256, size, and modified time of one listed artifact. Hashes
     /// are cached per path while length and modified time stay the same.
     ///

@@ -2,8 +2,8 @@
 //! Unix socket at `$ZDX_HOME/run/engine.sock`.
 //!
 //! A connection carries one [`Request`]. Most requests get one [`Reply`] and
-//! the connection closes. `Submit` with a [`Follow`] mode and `Subscribe`
-//! keep the connection open and stream [`Reply::Event`] lines.
+//! the connection closes. `Submit` with a [`Follow`] mode keeps the
+//! connection open and streams [`Reply::Event`] lines.
 
 use std::path::PathBuf;
 
@@ -144,35 +144,13 @@ pub enum Request {
         #[serde(default)]
         force: bool,
     },
-    /// Streams every event, or with `thread_id` (capability
-    /// `subscribe_thread`) only that thread's. A `renderer` (the bot) holds
-    /// Telegram-routed threads after each turn until it releases them; only
-    /// one renderer may be subscribed. `replay`: give this renderer the holds
-    /// whose owner went away before it started delivering.
-    Subscribe {
-        #[serde(default)]
-        renderer: bool,
-        #[serde(default)]
-        replay: bool,
-        #[serde(default)]
-        thread_id: Option<String>,
-    },
     /// Managed workers, all or of one owner.
     Workers {
         #[serde(default)]
         owner_thread_id: Option<String>,
     },
-    /// One managed worker.
-    Worker {
-        thread_id: String,
-    },
     CancelWorker {
         thread_id: String,
-    },
-    /// A message typed in a worker's legacy mirror topic.
-    EnqueueFromTopic {
-        worker_thread_id: String,
-        prompt: String,
     },
     /// Changes thread metadata ([`super::thread_ops::update_thread`]).
     UpdateThread(super::thread_ops::UpdateThread),
@@ -227,10 +205,6 @@ pub enum Request {
     PrepareImage {
         path: PathBuf,
     },
-    /// A file made ready for `sendPhoto` ([`crate::telegram::photo`]).
-    PreparePhoto {
-        path: PathBuf,
-    },
     /// An incoming audio file transcribed with the transcription config of
     /// `root` (the chat's root). `transcript` is `None` when no provider is
     /// configured.
@@ -271,10 +245,6 @@ pub enum Reply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holder: Option<String>,
     },
-    /// A renderer subscription; `holder` is the token of its holds.
-    Subscribed {
-        holder: String,
-    },
     Status {
         report: StatusReport,
     },
@@ -285,9 +255,6 @@ pub enum Reply {
     },
     Workers {
         workers: Vec<WorkerSnapshot>,
-    },
-    Worker {
-        worker: Option<WorkerSnapshot>,
     },
     Ok,
     Event {
@@ -320,15 +287,6 @@ pub enum Reply {
     },
     ChatModel {
         selection: String,
-    },
-    /// `data` (base64) is present only when `changed`: otherwise upload the
-    /// file as it is.
-    PreparedPhoto {
-        changed: bool,
-        file_name: String,
-        mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        data: Option<String>,
     },
 }
 

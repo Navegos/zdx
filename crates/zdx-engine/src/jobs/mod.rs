@@ -69,13 +69,6 @@ impl SettingOrigin {
             Self::Scheduler => "scheduler",
         }
     }
-
-    /// Whether the value was inherited rather than set for this job
-    /// or its subagent.
-    #[must_use]
-    pub const fn is_inherited(self) -> bool {
-        matches!(self, Self::Config | Self::Caller | Self::Scheduler)
-    }
 }
 
 /// The working root a job runs in.
@@ -439,7 +432,6 @@ mod tests {
         assert_eq!(inherited.model.model, "claude-sonnet-5");
         assert_eq!(inherited.model.thinking, "high");
         assert_eq!(inherited.model.origin, SettingOrigin::Config);
-        assert!(inherited.model.origin.is_inherited());
 
         let suffixless = resolve_run_settings(
             &config,

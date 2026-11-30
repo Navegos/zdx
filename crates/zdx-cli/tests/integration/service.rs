@@ -1,5 +1,5 @@
 //! `zdx service` starts the Go lifecycle in its own place (exec): `zdx-go
-//! service --root ROOT <subcommand> [TARGET] FLAGS`, with this `ZDX_HOME`
+//! service --root ROOT ARGS`, with the arguments unchanged, this `ZDX_HOME`
 //! and this binary as `ZDX_BIN`; its exit status is the command's. The
 //! first tests use a fake program. The rest are opt-in: with
 //! `ZDX_GO_TEST_BIN` naming a built `zdx-go`, they run the real lifecycle
@@ -62,8 +62,9 @@ fn fake_go(dir: &Path, code: i32) -> (PathBuf, PathBuf) {
     (program, out)
 }
 
-/// Every subcommand execs `zdx-go service --root ROOT` with its target and
-/// flags, and keeps the program's exit status. Nothing loads config first.
+/// Every subcommand execs `zdx-go service --root ROOT` with its arguments
+/// unchanged, and keeps the program's exit status. Nothing loads config
+/// first.
 #[cfg(unix)]
 #[test]
 fn test_service_subcommands_exec_the_go_lifecycle() {
@@ -73,45 +74,22 @@ fn test_service_subcommands_exec_the_go_lifecycle() {
     std::fs::create_dir_all(&root).unwrap();
     let (program, out) = fake_go(&base, 0);
     let root_s = root.to_str().unwrap();
-    let cases: [(&[&str], &[&str]); 12] = [
-        (&["status"], &["status"]),
-        (
-            &["status", "--json", "--observe"],
-            &["status", "--json", "--observe"],
-        ),
-        (&["install"], &["install", "--", "all"]),
-        (
-            &["install", "bot", "--program", "/x/zdx-go"],
-            &["install", "--program", "/x/zdx-go", "--", "bot"],
-        ),
-        (&["uninstall", "engine"], &["uninstall", "--", "engine"]),
-        (&["start"], &["start", "--", "all"]),
-        (
-            &["stop", "scheduler", "--force"],
-            &["stop", "--force", "--", "scheduler"],
-        ),
+    let cases: [&[&str]; 11] = [
+        &["status"],
+        &["status", "--json", "--observe"],
+        &["install"],
+        &["install", "bot", "--program", "/x/zdx-go"],
+        &["uninstall", "engine"],
+        &["stop", "scheduler", "--force"],
         // A target that looks like a flag stays a target.
-        (&["stop", "--", "--force"], &["stop", "--", "--force"]),
-        (
-            &["restart", "--queue", "--thread", "t-1", "--json"],
-            &[
-                "restart", "--queue", "--thread", "t-1", "--json", "--", "all",
-            ],
-        ),
-        (
-            &["restart-peers", "--force", "--json"],
-            &["restart-peers", "--force", "--json"],
-        ),
-        (
-            &["run-queued-restart", "--json"],
-            &["run-queued-restart", "--json"],
-        ),
-        (
-            &["logs", "bot", "--err"],
-            &["logs", "--lines", "40", "--err", "--", "bot"],
-        ),
+        &["stop", "--", "--force"],
+        &["restart", "--queue", "--thread", "t-1", "--json"],
+        &["restart-peers", "--force", "--json"],
+        &["logs", "bot", "--err"],
+        // Help is the Go program's.
+        &["restart", "--help"],
     ];
-    for (args, expected) in cases {
+    for args in cases {
         crate::fixtures::zdx_cmd()
             .env("ZDX_HOME", base.join("zdx-home"))
             .env("HOME", &base)
@@ -133,7 +111,7 @@ fn test_service_subcommands_exec_the_go_lifecycle() {
             "/"
         };
         let mut want = vec!["service", "--root", root_arg];
-        want.extend(expected);
+        want.extend(args);
         assert_eq!(got, want, "{args:?}");
         assert!(
             recorded.contains(&format!("home={}\n", base.join("zdx-home").display())),
@@ -238,7 +216,11 @@ fn test_service_restart_requires_install() {
 
 #[test]
 fn test_service_restart_help_lists_force_flag() {
-    crate::fixtures::zdx_cmd()
+    let Some(bin) = go_bin() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "--help"])
         .assert()
         .success()
@@ -329,10 +311,17 @@ fn test_service_restart_queue_requires_running_bot() {
 
 #[test]
 fn test_service_restart_queue_rejects_force() {
-    crate::fixtures::zdx_cmd()
+    let Some(bin) = go_bin() else {
+        return;
+    };
+    let dir = tempdir().unwrap();
+    zdx_service(&bin, dir.path())
         .args(["service", "restart", "--queue", "--force"])
         .assert()
-        .failure();
+        .code(2)
+        .stderr(predicate::str::contains(
+            "--force cannot be used with --queue",
+        ));
 }
 
 /// `--queue` records one request for the bot to perform, merges a second

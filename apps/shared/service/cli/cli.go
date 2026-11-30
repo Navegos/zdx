@@ -1,6 +1,7 @@
 // Package cli is `zdx-go service`, the launchd lifecycle every `zdx
-// service` subcommand execs (crates/zdx-cli/src/cli/commands/service.rs,
-// GoProgram contract):
+// service` subcommand execs with its arguments unchanged
+// (crates/zdx-cli/src/cli/commands/service.rs, GoProgram contract), so the
+// flags and their help (usage) are defined here only:
 //
 //	zdx-go service --root ROOT <command> ARGS
 //
@@ -25,10 +26,9 @@
 // `generations` manages that install root (service.Stage, Use, Prune).
 //
 // TARGET is bot, scheduler, engine, or all (the default). After `--` every
-// argument is positional, so a target is never read as a flag (zdx passes
-// `FLAGS -- TARGET`). Output is what
-// the Rust commands printed. It never runs zdx itself; the bot's preflight
-// runs the bot program.
+// argument is positional, so a target is never read as a flag. Output is
+// what the Rust commands printed. It never runs zdx itself; the bot's
+// preflight runs the bot program.
 package cli
 
 import (
@@ -43,6 +43,61 @@ import (
 
 	"github.com/tallesborges/zdx/apps/shared/service"
 )
+
+const usage = `usage: zdx service <command> [ARGS]
+
+TARGET is bot, scheduler, engine, or all (the default).
+
+  install [TARGET] [--program PATH] [--generations DIR] [--force]
+      Write the launchd plists and start the services. --program: the
+      binary launchd runs, for one service (default ~/.local/bin/zdx-go for
+      the bot, ~/.local/bin/zdx otherwise). With engine: --generations is
+      the install root of generations the Go coordinator runs from (default:
+      the installed engine's, else ~/.local/lib/zdx), and --force reinstalls
+      even when the running engine has work in flight (that work is lost).
+  uninstall [TARGET]
+      Stop the services and remove their launchd plists.
+  start [TARGET]
+      Start a stopped service.
+  stop [TARGET] [--force]
+      Stop a service until it is started again. --force stops even when
+      agent runs are active or the engine has work in flight (lost).
+  restart [TARGET] [--force | --queue [--thread ID] [--json]]
+      Restart a service on the installed binary. --force restarts even when
+      work would be lost. --queue lets the bot restart as soon as no agent
+      run is active (safe from inside an agent run); --thread names the
+      thread to announce it in (default ZDX_THREAD_ID).
+  restart-peers [--force] [--json]
+      Restart what the bot restarts before exiting itself (/restart): the
+      scheduler, plus the engine when installed.
+  run-queued-restart [--json]
+      Perform the queued restart once nothing would be lost (run by the bot).
+  status [--json] [--observe]
+      Show launchd registration and live process status. --observe changes
+      nothing: a stale PID file is reported as stopped and left in place.
+  logs [TARGET] [--lines N] [--err]
+      Show the last N lines (default 40) of a service's stdout, or stderr
+      with --err.
+  generations [--generations DIR] stage --id ID --zdx PATH --zdx-go PATH [--sign IDENTITY]
+  generations [--generations DIR] use ID | list [--json] | check | prune ID
+      Manage the engine's install root of generations.`
+
+// wantsHelp reports whether args ask for help: -h or --help before any
+// "--", or the command "help".
+func wantsHelp(args []string) bool {
+	if len(args) > 0 && args[0] == "help" {
+		return true
+	}
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "--help":
+			return true
+		}
+	}
+	return false
+}
 
 // Main runs `zdx-go service ARGS` and returns the exit code.
 func Main(args []string) int {
@@ -125,6 +180,10 @@ func Run(h *service.Host, args []string, stdout, stderr io.Writer) int {
 			value, args = args[1], args[1:]
 		}
 		root, args = value, args[1:]
+	}
+	if wantsHelp(args) {
+		fmt.Fprintln(stdout, usage)
+		return 0
 	}
 	if len(args) == 0 {
 		fmt.Fprintln(stderr, "zdx-go service: missing command (install, uninstall, start, stop, restart, restart-peers, run-queued-restart, status, logs)")

@@ -12,7 +12,6 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::{TempDir, tempdir};
 
@@ -178,13 +177,18 @@ fn test_quota_fails_closed_without_a_usable_reader() {
     );
 }
 
+/// Opt-in: the help is the Go reader's.
 #[test]
 fn test_quota_help_lists_json_flag() {
-    crate::fixtures::zdx_cmd()
-        .args(["quota", "--help"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("--json"));
+    let Some(bin) = crate::fixtures::go_test_bin() else {
+        return;
+    };
+    let sb = sandbox();
+    let output = zdx_quota(&sb, Some(Path::new(&bin)), &["--help"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("--json"));
 }
 
 /// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, an empty

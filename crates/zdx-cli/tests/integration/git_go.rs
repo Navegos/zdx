@@ -76,9 +76,10 @@ fn test_git_execs_zdx_go_with_the_command_and_its_flags() {
     .unwrap();
     std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
     let root = sb.root.to_str().unwrap();
-    let cases: [(&[&str], &[&str]); 4] = [
+    let cases: [(&[&str], &[&str]); 5] = [
         (&["status"], &["status"]),
-        (&["scope"], &["scope", "all"]),
+        (&["scope"], &["scope"]),
+        (&["--help"], &["--help"]),
         (
             &["scope", "--thread", "t1", "abc1234"],
             &["scope", "--thread", "t1", "abc1234"],

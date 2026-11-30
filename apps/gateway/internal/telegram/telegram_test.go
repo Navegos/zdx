@@ -1,12 +1,9 @@
 package telegram
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
-	"image"
-	"image/jpeg"
 	"io"
 	"log/slog"
 	"net/http"
@@ -476,26 +473,6 @@ func TestReadUploadNamesAndTypes(t *testing.T) {
 	}
 	if _, err := ReadUpload(filepath.Join(dir, "none"), MethodDocument); err == nil {
 		t.Error("a missing file is an error")
-	}
-}
-
-func TestCheckPhotoAcceptsOnlyWhatTelegramTakesAsIs(t *testing.T) {
-	jpegOf := func(w, h int) Upload {
-		var buf bytes.Buffer
-		jpeg.Encode(&buf, image.NewGray(image.Rect(0, 0, w, h)), nil)
-		return Upload{Data: buf.Bytes(), MimeType: "image/jpeg"}
-	}
-	if err := CheckPhoto(jpegOf(800, 600)); err != nil {
-		t.Fatalf("a small JPEG passes: %v", err)
-	}
-	for name, u := range map[string]Upload{
-		"too long": jpegOf(1921, 100),
-		"too thin": jpegOf(1000, 49),
-		"png":      {Data: []byte("x"), MimeType: "image/png"},
-	} {
-		if err := CheckPhoto(u); !errors.Is(err, ErrPhotoNeedsPreparation) {
-			t.Errorf("%s: want ErrPhotoNeedsPreparation, got %v", name, err)
-		}
 	}
 }
 

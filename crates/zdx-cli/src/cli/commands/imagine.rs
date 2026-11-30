@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use zdx_engine::config;
-use zdx_engine::images::path_mime;
 use zdx_engine::providers::alibaba::{
     AlibabaImageClient, AlibabaImageGenerationOptions, AlibabaImageInput,
 };
@@ -18,6 +17,7 @@ use zdx_engine::providers::openai::{
     OpenAIImagesResponse,
 };
 use zdx_engine::providers::{ProviderKind, ProviderSelection, resolve_provider};
+use zdx_engine::tools::{mime_type_for_extension, normalize_input_path};
 
 const DEFAULT_IMAGINE_MODEL: &str = "gemini:gemini-3.1-flash-image-preview";
 /// The only model name the Codex subscription Images endpoint was probed with.
@@ -406,8 +406,8 @@ fn load_source_images(source: &[String]) -> Result<Vec<LoadedSourceImage>> {
 }
 
 fn load_image(path_str: &str) -> Result<LoadedSourceImage> {
-    let path = path_mime::normalize_input_path(path_str);
-    let mime_type = path_mime::mime_type_for_extension(path_str)
+    let path = normalize_input_path(path_str);
+    let mime_type = mime_type_for_extension(path_str)
         .context(format!("unsupported image format: {path_str}"))?;
     let data =
         fs::read(&path).with_context(|| format!("read source image '{}'", path.display()))?;
@@ -460,6 +460,18 @@ fn resolve_output_path(
     }
 
     let ts = Utc::now().format("%Y%m%d-%H%M%S");
-    let ext = path_mime::extension_for_mime_type(&image.mime_type).unwrap_or("bin");
+    let ext = extension_for_mime_type(&image.mime_type).unwrap_or("bin");
     default_dir.join(format!("image-{ts}.{ext}"))
+}
+
+/// File extension for a generated image's MIME type.
+fn extension_for_mime_type(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("png"),
+        "image/jpeg" => Some("jpg"),
+        "image/gif" => Some("gif"),
+        "image/webp" => Some("webp"),
+        "image/svg+xml" => Some("svg"),
+        _ => None,
+    }
 }

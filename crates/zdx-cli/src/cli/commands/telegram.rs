@@ -198,16 +198,6 @@ pub fn prepare_image(path: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// `zdx telegram prepare-photo`: the CLI twin of `prepare_photo`.
-///
-/// # Errors
-/// Returns an error when the file cannot be read or prepared.
-pub fn prepare_photo(path: &std::path::Path) -> Result<()> {
-    let reply = zdx_engine::orchestration::media::prepare_photo(path)?;
-    println!("{}", serde_json::to_string(&reply)?);
-    Ok(())
-}
-
 /// `zdx helper`: the CLI twin of `generate`, `btw_seed`, and `topic_start`.
 /// They hold no service state, so this runs them here.
 ///

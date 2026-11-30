@@ -239,9 +239,6 @@ pub async fn thread_op(
         Ok(Request::PrepareImage { path }) => {
             zdx_engine::orchestration::media::prepare_image_reply(path).await
         }
-        Ok(Request::PreparePhoto { path }) => {
-            zdx_engine::orchestration::media::prepare_photo_reply(path).await
-        }
         Ok(Request::TranscribeAudio {
             path,
             file_name,
@@ -266,7 +263,7 @@ pub async fn thread_op(
             ErrorCode::Invalid,
             "thread-op answers catalog, update_thread, reset_thread, set_chat_model, \
              topic_start, btw_seed, generate, the thread views, thread_root, resolve_thread, \
-             compose_user_text, reply_parts, prepare_image, prepare_photo, transcribe_audio, \
+             compose_user_text, reply_parts, prepare_image, transcribe_audio, \
              and record_delivery only"
                 .to_string(),
         ),
@@ -308,7 +305,6 @@ pub const THREAD_OP_ANSWERS: &[&str] = &[
     "compose_user_text",
     "reply_parts",
     "prepare_image",
-    "prepare_photo",
     "transcribe_audio",
     "record_delivery",
     "coordinator_feedback_prepare",

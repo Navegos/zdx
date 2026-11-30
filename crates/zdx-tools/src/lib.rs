@@ -662,7 +662,7 @@ pub(crate) fn resolve_search_path(
 }
 
 // ============================================================================
-// Image path helpers (moved from zdx-core images::path_mime)
+// Image path helpers
 // ============================================================================
 
 /// Normalizes user-provided file paths.

@@ -4,10 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"image"
-	"image/jpeg"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
@@ -17,16 +14,8 @@ import (
 	"strings"
 )
 
-// Bot API upload limits.
-const (
-	MaxDocumentBytes = 50 << 20
-	MaxPhotoBytes    = 10 << 20
-	// MaxPhotoLongEdge and MaxPhotoAspectRatio are the bot's photo
-	// policy (crates/zdx-bot/src/telegram/mod.rs): larger photos are
-	// resized, more extreme ones cropped.
-	MaxPhotoLongEdge    = 1920
-	MaxPhotoAspectRatio = 20
-)
+// MaxDocumentBytes is the Bot API upload limit.
+const MaxDocumentBytes = 50 << 20
 
 // FileMethod is how a file is sent.
 type FileMethod struct {
@@ -66,11 +55,6 @@ type MediaSend struct {
 	MessageThreadID  *int64
 	ReplyParameters  *ReplyParameters
 }
-
-// ErrPhotoNeedsPreparation means a photo is outside Telegram's photo
-// limits or not JPEG, so it must be re-encoded before sendPhoto. Nothing
-// was sent.
-var ErrPhotoNeedsPreparation = errors.New("photo needs resizing or re-encoding before Telegram accepts it")
 
 // ReadUpload reads a file for upload. Files over the document limit are
 // refused before they are read.
@@ -113,30 +97,6 @@ func sniffMime(data []byte, fallback string) string {
 		return fallback
 	}
 	return mime
-}
-
-// CheckPhoto passes a photo Telegram accepts as is: JPEG, at most
-// MaxPhotoBytes, long edge at most MaxPhotoLongEdge, aspect ratio at most
-// MaxPhotoAspectRatio. Anything else is ErrPhotoNeedsPreparation. The
-// resize and re-encode itself is not done in Go.
-func CheckPhoto(u Upload) error {
-	if u.MimeType != "image/jpeg" || len(u.Data) > MaxPhotoBytes {
-		return ErrPhotoNeedsPreparation
-	}
-	cfg, err := jpeg.DecodeConfig(bytes.NewReader(u.Data))
-	if err != nil {
-		return ErrPhotoNeedsPreparation
-	}
-	return checkDimensions(cfg)
-}
-
-func checkDimensions(cfg image.Config) error {
-	w, h := cfg.Width, cfg.Height
-	short, long := min(w, h), max(w, h)
-	if short == 0 || long > MaxPhotoLongEdge || long > short*MaxPhotoAspectRatio {
-		return ErrPhotoNeedsPreparation
-	}
-	return nil
 }
 
 // SendFile uploads a file. With a caption it sends HTML and, on a parse

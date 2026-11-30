@@ -348,9 +348,18 @@ func TestRunExitsBusyWhileTheJobIsLocked(t *testing.T) {
 	}
 }
 
+func TestHelpPrintsUsage(t *testing.T) {
+	home := t.TempDir()
+	for _, args := range [][]string{{"--help"}, {"list", "--help"}, {"--root", "/r", "run", "daily", "-h"}, {"help"}} {
+		if r := zdxJobs(t, home, args...); r.code != 0 || !strings.Contains(r.stdout, "set-model NAME (SPEC | --clear)") {
+			t.Errorf("%v: %+v", args, r)
+		}
+	}
+}
+
 func TestUsageErrors(t *testing.T) {
 	home := t.TempDir()
-	for _, args := range [][]string{{}, {"nope"}, {"--bogus", "list"}, {"list", "--bogus"}, {"run"}, {"run", "a", "--occurrence", "k"}} {
+	for _, args := range [][]string{{}, {"nope"}, {"--bogus", "list"}, {"list", "--bogus"}, {"run"}, {"run", "a", "--occurrence", "k"}, {"list", "--observe"}, {"list", "--scheduler", "--archived"}, {"set-model", "a"}, {"set-model", "a", "x", "--clear"}} {
 		if r := zdxJobs(t, home, args...); r.code != 2 {
 			t.Errorf("%v: %+v", args, r)
 		}

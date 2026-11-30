@@ -518,11 +518,11 @@ func TestRealRustProfileTopic(t *testing.T) {
 }
 
 // Real reply_parts on a reply with media: a document is uploaded with its
-// Open artifact link, a missing file fails, and photos go through Rust
-// prepare_photo (capability prepare_photo): a valid JPEG and a file whose
-// size Rust cannot read are uploaded as they are, a PNG over the long-edge
-// limit is uploaded as Rust's JPEG, and a PNG that must change but cannot
-// be decoded fails (no document fallback, as in the Rust bot). The final
+// Open artifact link, a missing file fails, and photos are prepared by the
+// gateway (the shared media package): a valid JPEG and a file whose size
+// cannot be read are uploaded as they are, a PNG over the long-edge limit
+// is uploaded as a JPEG, and a PNG that must change but cannot be decoded
+// fails (no document fallback). The final
 // record's summary (Rust's text) is posted once.
 func TestRealRustReplyWithFiles(t *testing.T) {
 	dir := t.TempDir()
