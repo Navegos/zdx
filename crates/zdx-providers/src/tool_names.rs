@@ -11,6 +11,10 @@ use std::collections::HashMap;
 
 use zdx_types::{ProviderError, StreamEvent, ToolDefinition};
 
+/// Test fixture text: a literal tool reference outside `Bash`.
+#[cfg(test)]
+pub(crate) const LITERAL_REF_TEXT: &str = "Runs the literal {{tool:edit}} subagent.";
+
 /// Longest tool name the Responses API accepts.
 const MAX_WIRE_NAME_LEN: usize = 64;
 
@@ -67,7 +71,9 @@ impl ToolNames {
     }
 
     /// Test fixture: `Bash`, whose description references `edit` and
-    /// `apply_patch`, declared next to both tools.
+    /// `apply_patch`, declared next to both tools, and a subagent tool whose
+    /// user-written description quotes a reference literally
+    /// ([`LITERAL_REF_TEXT`], which must reach the wire unchanged).
     #[cfg(test)]
     pub(crate) fn tool_ref_fixture() -> Vec<ToolDefinition> {
         let tool = |name: &str, description: String| ToolDefinition {
@@ -86,6 +92,7 @@ impl ToolNames {
             ),
             tool("Edit", "Edit a file.".to_string()),
             tool("Apply_Patch", "Apply a patch.".to_string()),
+            tool("Invoke_Subagent", LITERAL_REF_TEXT.to_string()),
         ]
     }
 

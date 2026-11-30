@@ -29,12 +29,14 @@ impl ToolDefinition {
     }
 
     /// The description with each [`tool_ref`] replaced by `wire(name)`, the
-    /// name the provider declares that tool under. Text without references
-    /// is returned unchanged.
+    /// name the provider declares that tool under. Only the `Bash`
+    /// description carries references (its file-tool hints); every other
+    /// description, which may hold user-written text such as a subagent
+    /// summary, is returned unchanged.
     #[must_use]
     pub fn description_for_wire(&self, wire: impl Fn(&str) -> String) -> Cow<'_, str> {
         let text = self.description.as_str();
-        if !text.contains(TOOL_REF_OPEN) {
+        if !self.name.eq_ignore_ascii_case("bash") || !text.contains(TOOL_REF_OPEN) {
             return Cow::Borrowed(text);
         }
         let mut out = String::with_capacity(text.len());
@@ -281,12 +283,23 @@ mod tests {
         // Text without references, and `{{` that is not one, stay as they are.
         let plain = ToolDefinition {
             description: "Run {{x}} commands".to_string(),
-            ..def
+            ..def.clone()
         };
         assert_eq!(
             plain.description_for_wire(|_| unreachable!()),
             "Run {{x}} commands"
         );
+
+        // Another tool's description, such as a subagent summary that quotes
+        // a reference literally, is sent byte for byte.
+        let literal = "Documents the literal {{tool:edit}} marker.";
+        let other = ToolDefinition {
+            name: "Invoke_Subagent".to_string(),
+            description: literal.to_string(),
+            ..def
+        };
+        let rendered = other.description_for_wire(|_| unreachable!());
+        assert!(matches!(rendered, std::borrow::Cow::Borrowed(text) if text == literal));
     }
 
     #[test]

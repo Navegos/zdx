@@ -425,6 +425,7 @@ mod tests {
         assert_eq!(defs[2]["name"], "Apply_Patch");
         assert_eq!(defs[0]["description"], "Use Edit or Apply_Patch.");
         assert_eq!(defs[1]["description"], "Edit a file.");
+        assert_eq!(defs[3]["description"], crate::tool_names::LITERAL_REF_TEXT);
     }
 
     /// GitHub Copilot names Claude models with dots (`claude-haiku-4.5`);

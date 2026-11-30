@@ -1089,6 +1089,10 @@ mod tests {
             declared[0]["function"]["description"],
             "Use edit or apply_patch."
         );
+        assert_eq!(
+            declared[3]["function"]["description"],
+            crate::tool_names::LITERAL_REF_TEXT
+        );
     }
 
     #[test]

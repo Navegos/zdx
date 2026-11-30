@@ -2070,6 +2070,10 @@ mod integration_tests {
         assert_eq!(declared[1]["name"], "edit");
         assert_eq!(declared[2]["name"], "apply_patch");
         assert_eq!(declared[0]["description"], "Use edit or apply_patch.");
+        assert_eq!(
+            declared[3]["description"],
+            crate::tool_names::LITERAL_REF_TEXT
+        );
     }
 
     #[test]

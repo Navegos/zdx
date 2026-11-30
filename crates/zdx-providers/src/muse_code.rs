@@ -294,6 +294,10 @@ mod tests {
             body["tools"][0]["description"],
             "Use _edit or _apply_patch."
         );
+        assert_eq!(
+            body["tools"][3]["description"],
+            crate::tool_names::LITERAL_REF_TEXT
+        );
     }
 
     #[test]

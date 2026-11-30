@@ -330,6 +330,10 @@ mod tests {
         assert_eq!(body["tools"][1]["name"], "edit");
         assert_eq!(body["tools"][2]["name"], "apply_patch");
         assert_eq!(body["tools"][0]["description"], "Use edit or apply_patch.");
+        assert_eq!(
+            body["tools"][3]["description"],
+            crate::tool_names::LITERAL_REF_TEXT
+        );
     }
 
     #[test]
