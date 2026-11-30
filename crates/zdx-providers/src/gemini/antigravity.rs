@@ -3,7 +3,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_types::ToolDefinition;
 use zdx_types::config::ThinkingLevel;
@@ -13,7 +13,6 @@ use super::shared::{
 };
 use super::sse::GeminiSseParser;
 use crate::debug_metrics::maybe_wrap_with_metrics;
-use crate::oauth::google_antigravity as oauth_antigravity;
 use crate::shared::{classify_reqwest_error, merge_system_prompt};
 use crate::{ChatMessage, ProviderStream};
 
@@ -46,40 +45,28 @@ impl AntigravityConfig {
     }
 }
 
+/// The account's access token and Cloud Code project.
+pub struct AntigravityCredentials {
+    pub access: String,
+    pub project_id: String,
+}
+
 /// # Errors
 ///
 /// Returns an error if credentials cannot be loaded or refreshed.
-pub async fn resolve_credentials(
-    account: Option<&str>,
-) -> Result<oauth_antigravity::AntigravityCredentials> {
-    let creds = oauth_antigravity::load_credentials(account)?.ok_or_else(|| {
-        anyhow::anyhow!(
-            "No Google Antigravity OAuth credentials found. Run 'zdx login --antigravity' to authenticate."
-        )
-    })?;
-
+pub async fn resolve_credentials(account: Option<&str>) -> Result<AntigravityCredentials> {
+    let creds = crate::oauth::fresh_credentials(
+        "google-antigravity",
+        account,
+        "Google Antigravity",
+        "antigravity",
+    )
+    .await?;
     let project_id = creds
         .account_id
-        .clone()
         .ok_or_else(|| anyhow::anyhow!("Missing project ID in credentials"))?;
-
-    let creds = if creds.is_expired() {
-        let project_id = project_id.clone();
-        crate::oauth::refresh_locked(
-            oauth_antigravity::PROVIDER_KEY,
-            account,
-            |refresh| async move { oauth_antigravity::refresh_token(&refresh, &project_id).await },
-        )
-        .await
-        .context("Failed to refresh Google Antigravity OAuth token")?
-    } else {
-        creds
-    };
-
-    Ok(oauth_antigravity::AntigravityCredentials {
+    Ok(AntigravityCredentials {
         access: creds.access,
-        refresh: creds.refresh,
-        expires: creds.expires,
         project_id,
     })
 }

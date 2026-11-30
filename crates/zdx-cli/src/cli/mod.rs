@@ -1810,31 +1810,8 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
             muse_code,
             github_copilot,
             account,
-        } => {
-            dispatch_login(
-                [
-                    (anthropic, AuthProvider::Anthropic),
-                    (claude_cli, AuthProvider::ClaudeCli),
-                    (openai_codex, AuthProvider::OpenaiCodex),
-                    (antigravity, AuthProvider::Antigravity),
-                    (grok_build, AuthProvider::GrokBuild),
-                    (muse_code, AuthProvider::MuseCode),
-                    (github_copilot, AuthProvider::GithubCopilot),
-                ],
-                account.as_deref(),
-            )
-            .await
-        }
-        Commands::Logout {
-            anthropic,
-            claude_cli,
-            openai_codex,
-            antigravity,
-            grok_build,
-            muse_code,
-            github_copilot,
-            account,
-        } => dispatch_logout(
+        } => dispatch_auth(
+            "login",
             [
                 (anthropic, AuthProvider::Anthropic),
                 (claude_cli, AuthProvider::ClaudeCli),
@@ -1845,6 +1822,30 @@ async fn dispatch_command(command: Commands, context: &DispatchContext<'_>) -> R
                 (github_copilot, AuthProvider::GithubCopilot),
             ],
             account.as_deref(),
+            context,
+        ),
+        Commands::Logout {
+            anthropic,
+            claude_cli,
+            openai_codex,
+            antigravity,
+            grok_build,
+            muse_code,
+            github_copilot,
+            account,
+        } => dispatch_auth(
+            "logout",
+            [
+                (anthropic, AuthProvider::Anthropic),
+                (claude_cli, AuthProvider::ClaudeCli),
+                (openai_codex, AuthProvider::OpenaiCodex),
+                (antigravity, AuthProvider::Antigravity),
+                (grok_build, AuthProvider::GrokBuild),
+                (muse_code, AuthProvider::MuseCode),
+                (github_copilot, AuthProvider::GithubCopilot),
+            ],
+            account.as_deref(),
+            context,
         ),
         Commands::Models { command } => dispatch_models(command, context).await,
         Commands::Monitor { monitor_args } => dispatch_monitor(&monitor_args, context),
@@ -2233,14 +2234,15 @@ fn dispatch_config(command: &ConfigCommands) -> Result<()> {
     }
 }
 
-async fn dispatch_login(flags: [(bool, AuthProvider); 7], account: Option<&str>) -> Result<()> {
+fn dispatch_auth(
+    action: &str,
+    flags: [(bool, AuthProvider); 7],
+    account: Option<&str>,
+    context: &DispatchContext<'_>,
+) -> Result<()> {
     let provider = select_auth_provider(flags)?;
-    login_provider(provider, account).await
-}
-
-fn dispatch_logout(flags: [(bool, AuthProvider); 7], account: Option<&str>) -> Result<()> {
-    let provider = select_auth_provider(flags)?;
-    logout_provider(provider, account)
+    let root = resolve_root(context.root, context.worktree_id)?;
+    commands::auth::run(&root, action, provider.key(), account)
 }
 
 async fn dispatch_models(command: ModelsCommands, context: &DispatchContext<'_>) -> Result<()> {
@@ -2345,6 +2347,21 @@ enum AuthProvider {
     GithubCopilot,
 }
 
+impl AuthProvider {
+    /// The provider key `zdx-go auth` takes.
+    fn key(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::ClaudeCli => "claude-cli",
+            Self::OpenaiCodex => "openai-codex",
+            Self::Antigravity => "google-antigravity",
+            Self::GrokBuild => "grok-build",
+            Self::MuseCode => "muse-code",
+            Self::GithubCopilot => "github-copilot",
+        }
+    }
+}
+
 /// The one provider whose flag is set.
 fn select_auth_provider(flags: [(bool, AuthProvider); 7]) -> Result<AuthProvider> {
     let mut selected = flags
@@ -2355,33 +2372,6 @@ fn select_auth_provider(flags: [(bool, AuthProvider); 7]) -> Result<AuthProvider
         _ => anyhow::bail!(
             "Please specify a provider: --anthropic, --claude-cli, --openai-codex, --antigravity, --grok-build, --muse-code, or --github-copilot"
         ),
-    }
-}
-
-async fn login_provider(provider: AuthProvider, account: Option<&str>) -> Result<()> {
-    match provider {
-        AuthProvider::Anthropic => commands::auth::login_anthropic().await,
-        AuthProvider::ClaudeCli => commands::auth::login_claude_cli(account).await,
-        AuthProvider::OpenaiCodex => commands::auth::login_openai_codex(account).await,
-        AuthProvider::Antigravity => commands::auth::login_antigravity(account).await,
-        AuthProvider::GrokBuild => commands::auth::login_grok_build(account).await,
-        AuthProvider::MuseCode => commands::auth::login_muse_code(account).await,
-        AuthProvider::GithubCopilot => commands::auth::login_github_copilot(account).await,
-    }
-}
-
-fn logout_provider(provider: AuthProvider, account: Option<&str>) -> Result<()> {
-    match provider {
-        AuthProvider::Anthropic => {
-            commands::auth::logout_anthropic();
-            Ok(())
-        }
-        AuthProvider::ClaudeCli => commands::auth::logout_claude_cli(account),
-        AuthProvider::OpenaiCodex => commands::auth::logout_openai_codex(account),
-        AuthProvider::Antigravity => commands::auth::logout_antigravity(account),
-        AuthProvider::GrokBuild => commands::auth::logout_grok_build(account),
-        AuthProvider::MuseCode => commands::auth::logout_muse_code(account),
-        AuthProvider::GithubCopilot => commands::auth::logout_github_copilot(account),
     }
 }
 

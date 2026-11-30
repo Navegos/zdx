@@ -240,11 +240,12 @@ fn receipt(reply: Value) -> Result<SentMessage> {
 }
 
 async fn call(token: &str, command: &str, request: Value) -> Result<Value> {
-    let program =
-        zdx_tools::go_helper::program("sending to Telegram").map_err(|message| OutboundError {
+    let program = zdx_tools::go_helper::program("sending to Telegram needs it").map_err(|err| {
+        OutboundError {
             class: "not_sent".to_string(),
-            message,
-        })?;
+            message: err.message(),
+        }
+    })?;
     call_at(&program, token, command, request).await
 }
 

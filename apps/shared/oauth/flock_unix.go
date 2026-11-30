@@ -1,6 +1,6 @@
 //go:build unix
 
-package quota
+package oauth
 
 import (
 	"errors"
