@@ -176,9 +176,14 @@ fn test_bot_help_shows_init_subcommand() {
         .stdout(predicate::str::contains("profile"));
 }
 
+/// Opt-in: the help is the Go jobs program's.
 #[test]
 fn test_scheduler_help_shows_poll_interval() {
+    let Some(bin) = crate::fixtures::go_test_bin() else {
+        return;
+    };
     crate::fixtures::zdx_cmd()
+        .env("ZDX_GO", bin)
         .args(["jobs", "scheduler", "--help"])
         .assert()
         .success()
