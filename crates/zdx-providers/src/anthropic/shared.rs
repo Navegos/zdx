@@ -411,7 +411,7 @@ fn sanitize_tool_use_ids(api_messages: &mut [ApiMessage]) {
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::shared::{ChatContentBlock, MessageContent, ReasoningBlock, ReplayToken};
@@ -457,373 +457,190 @@ mod tests {
         );
     }
 
+    /// Thinking and effort per model. Claude 4.6 and later (and unknown future
+    /// models) use adaptive thinking with an explicit `summarized` display:
+    /// Opus 4.7 changed the default to `omitted`, which returns empty thinking
+    /// text (see docs/SPEC.md). Older models keep a token budget. Effort is sent
+    /// with thinking off, and never to a model without effort support. A
+    /// provider prefix keeps the model's branch.
     #[test]
-    fn thinking_and_effort_opus_46_uses_adaptive_and_allows_max() {
-        let (thinking, output_config) =
-            build_thinking_and_output_config("claude-opus-4-6", true, 4096, Some(EffortLevel::Max))
-                .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "max"})
-        );
+    #[allow(clippy::too_many_lines)] // one row per model and effort
+    fn thinking_and_effort_per_model() {
+        let adaptive = json!({"type": "adaptive", "display": "summarized"});
+        let cases = [
+            (
+                "claude-opus-4-5",
+                true,
+                2048,
+                EffortLevel::High,
+                json!({"type": "enabled", "budget_tokens": 2048}),
+                json!({"effort": "high"}),
+            ),
+            (
+                "claude-sonnet-4-5",
+                true,
+                1024,
+                EffortLevel::Medium,
+                json!({"type": "enabled", "budget_tokens": 1024}),
+                Value::Null,
+            ),
+            (
+                "claude-opus-4-6",
+                true,
+                4096,
+                EffortLevel::Max,
+                adaptive.clone(),
+                json!({"effort": "max"}),
+            ),
+            (
+                "claude-opus-4-6",
+                false,
+                4096,
+                EffortLevel::High,
+                Value::Null,
+                json!({"effort": "high"}),
+            ),
+            (
+                "claude-cli:claude-opus-4-6",
+                true,
+                4096,
+                EffortLevel::High,
+                adaptive.clone(),
+                json!({"effort": "high"}),
+            ),
+            (
+                "claude-sonnet-4-6",
+                true,
+                4096,
+                EffortLevel::High,
+                adaptive.clone(),
+                json!({"effort": "high"}),
+            ),
+            (
+                "claude-sonnet-4-6",
+                true,
+                4096,
+                EffortLevel::Max,
+                adaptive.clone(),
+                json!({"effort": "max"}),
+            ),
+            (
+                "claude-opus-4-7",
+                true,
+                4096,
+                EffortLevel::High,
+                adaptive.clone(),
+                json!({"effort": "high"}),
+            ),
+            (
+                "claude-opus-4-7",
+                true,
+                4096,
+                EffortLevel::XHigh,
+                adaptive.clone(),
+                json!({"effort": "xhigh"}),
+            ),
+            (
+                "claude-opus-4-7",
+                true,
+                4096,
+                EffortLevel::Max,
+                adaptive.clone(),
+                json!({"effort": "max"}),
+            ),
+            (
+                "claude-opus-4-8",
+                true,
+                4096,
+                EffortLevel::XHigh,
+                adaptive.clone(),
+                json!({"effort": "xhigh"}),
+            ),
+            (
+                "claude-fable-5",
+                true,
+                4096,
+                EffortLevel::XHigh,
+                adaptive.clone(),
+                json!({"effort": "xhigh"}),
+            ),
+            (
+                "claude-fable-5",
+                true,
+                4096,
+                EffortLevel::Max,
+                adaptive.clone(),
+                json!({"effort": "max"}),
+            ),
+            (
+                "claude-opus-5",
+                true,
+                4096,
+                EffortLevel::XHigh,
+                adaptive.clone(),
+                json!({"effort": "xhigh"}),
+            ),
+            (
+                "claude-opus-5",
+                true,
+                4096,
+                EffortLevel::Max,
+                adaptive,
+                json!({"effort": "max"}),
+            ),
+        ];
+        for (model, enabled, budget, effort, thinking, output) in cases {
+            let (got_thinking, got_output) =
+                build_thinking_and_output_config(model, enabled, budget, Some(effort)).unwrap();
+            assert_eq!(
+                serde_json::to_value(got_thinking).unwrap(),
+                thinking,
+                "{model} {effort:?}"
+            );
+            assert_eq!(
+                serde_json::to_value(got_output).unwrap(),
+                output,
+                "{model} {effort:?}"
+            );
+        }
     }
 
     #[test]
-    fn thinking_and_effort_opus_45_keeps_enabled_budget_and_high_effort() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-opus-4-5",
-            true,
-            2048,
-            Some(EffortLevel::High),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "enabled", "budget_tokens": 2048})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "high"})
-        );
+    fn efforts_a_model_lacks_are_refused() {
+        for (model, effort, name) in [
+            ("claude-opus-4-5", EffortLevel::Max, "max"),
+            ("claude-opus-4-5", EffortLevel::XHigh, "xhigh"),
+            ("claude-opus-4-6", EffortLevel::XHigh, "xhigh"),
+            ("claude-sonnet-4-6", EffortLevel::XHigh, "xhigh"),
+        ] {
+            let err =
+                build_thinking_and_output_config(model, true, 1024, Some(effort)).expect_err(model);
+            assert!(
+                err.to_string()
+                    .contains(&format!("does not support output_config.effort=\"{name}\"")),
+                "{model}: {err}"
+            );
+        }
     }
 
+    /// The interleaved-thinking beta is for Claude 4 models before 4.6, with
+    /// thinking on.
     #[test]
-    fn effort_is_sent_when_thinking_is_disabled() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-opus-4-6",
-            false,
-            4096,
-            Some(EffortLevel::High),
-        )
-        .unwrap();
-
-        assert!(thinking.is_none());
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "high"})
-        );
-    }
-
-    #[test]
-    fn effort_is_not_sent_for_models_without_effort_support() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-sonnet-4-5",
-            true,
-            1024,
-            Some(EffortLevel::Medium),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "enabled", "budget_tokens": 1024})
-        );
-        assert!(output_config.is_none());
-    }
-
-    #[test]
-    fn max_effort_errors_on_non_opus_46() {
-        let err =
-            build_thinking_and_output_config("claude-opus-4-5", true, 1024, Some(EffortLevel::Max))
-                .expect_err("max effort should fail on opus 4.5");
-
-        assert!(
-            err.to_string()
-                .contains("does not support output_config.effort=\"max\""),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn xhigh_effort_errors_on_opus_45() {
-        let err = build_thinking_and_output_config(
-            "claude-opus-4-5",
-            true,
-            1024,
-            Some(EffortLevel::XHigh),
-        )
-        .expect_err("xhigh effort should fail on opus 4.5");
-
-        assert!(
-            err.to_string()
-                .contains("does not support output_config.effort=\"xhigh\""),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn xhigh_effort_errors_on_opus_46() {
-        let err = build_thinking_and_output_config(
-            "claude-opus-4-6",
-            true,
-            1024,
-            Some(EffortLevel::XHigh),
-        )
-        .expect_err("xhigh effort should fail on opus 4.6");
-
-        assert!(
-            err.to_string()
-                .contains("does not support output_config.effort=\"xhigh\""),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn xhigh_effort_errors_on_sonnet_46() {
-        let err = build_thinking_and_output_config(
-            "claude-sonnet-4-6",
-            true,
-            1024,
-            Some(EffortLevel::XHigh),
-        )
-        .expect_err("xhigh effort should fail on sonnet 4.6");
-
-        assert!(
-            err.to_string()
-                .contains("does not support output_config.effort=\"xhigh\""),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn thinking_and_effort_opus_47_uses_adaptive_and_xhigh_effort() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-opus-4-7",
-            true,
-            4096,
-            Some(EffortLevel::XHigh),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "xhigh"})
-        );
-    }
-
-    #[test]
-    fn thinking_and_effort_opus_48_uses_adaptive_and_xhigh_effort() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-opus-4-8",
-            true,
-            4096,
-            Some(EffortLevel::XHigh),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "xhigh"})
-        );
-    }
-
-    #[test]
-    fn thinking_and_effort_fable_5_uses_adaptive_and_full_effort() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-fable-5",
-            true,
-            4096,
-            Some(EffortLevel::XHigh),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "xhigh"})
-        );
-
-        let (_, output_config) =
-            build_thinking_and_output_config("claude-fable-5", true, 4096, Some(EffortLevel::Max))
-                .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "max"})
-        );
-    }
-
-    #[test]
-    fn unknown_future_model_defaults_to_adaptive_and_full_effort() {
-        let (thinking, output_config) =
-            build_thinking_and_output_config("claude-opus-5", true, 4096, Some(EffortLevel::XHigh))
-                .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "xhigh"})
-        );
-
-        let (_, output_config) =
-            build_thinking_and_output_config("claude-opus-5", true, 4096, Some(EffortLevel::Max))
-                .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "max"})
-        );
-    }
-
-    #[test]
-    fn max_effort_allowed_on_opus_47() {
-        let (_, output_config) =
-            build_thinking_and_output_config("claude-opus-4-7", true, 4096, Some(EffortLevel::Max))
-                .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "max"})
-        );
-    }
-
-    #[test]
-    fn interleaved_beta_disabled_for_opus_47() {
-        assert!(!should_enable_interleaved_thinking_beta(
-            "claude-opus-4-7",
-            true
-        ));
-    }
-
-    #[test]
-    fn opus_47_adaptive_thinking_explicitly_requests_summarized_display() {
-        // Anthropic Opus 4.7 silently changed the default `thinking.display`
-        // from "summarized" to "omitted" — without this explicit opt-in,
-        // the API would return thinking blocks with empty `thinking` text
-        // and only a signature, leaving the UI blank.
-        // See: docs/SPEC.md and Anthropic adaptive-thinking#summarized-thinking.
-        let (thinking, _) = build_thinking_and_output_config(
-            "claude-opus-4-7",
-            true,
-            4096,
-            Some(EffortLevel::High),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-    }
-
-    #[test]
-    fn provider_prefixed_model_ids_are_normalized() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-cli:claude-opus-4-6",
-            true,
-            4096,
-            Some(EffortLevel::High),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "high"})
-        );
-    }
-
-    #[test]
-    fn interleaved_beta_enabled_for_legacy_claude_4_with_thinking() {
-        assert!(should_enable_interleaved_thinking_beta(
-            "claude-opus-4-5",
-            true
-        ));
-        assert!(should_enable_interleaved_thinking_beta(
-            "claude-sonnet-4-5",
-            true
-        ));
-    }
-
-    #[test]
-    fn interleaved_beta_disabled_for_opus_46_or_thinking_off() {
-        assert!(!should_enable_interleaved_thinking_beta(
-            "claude-opus-4-6",
-            true
-        ));
-        assert!(!should_enable_interleaved_thinking_beta(
-            "claude-opus-4-5",
-            false
-        ));
-    }
-
-    #[test]
-    fn thinking_and_effort_sonnet_46_uses_adaptive_and_high_effort() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-sonnet-4-6",
-            true,
-            4096,
-            Some(EffortLevel::High),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "high"})
-        );
-    }
-
-    #[test]
-    fn max_effort_allowed_on_sonnet_46() {
-        let (thinking, output_config) = build_thinking_and_output_config(
-            "claude-sonnet-4-6",
-            true,
-            4096,
-            Some(EffortLevel::Max),
-        )
-        .unwrap();
-
-        assert_eq!(
-            serde_json::to_value(thinking.unwrap()).unwrap(),
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(
-            serde_json::to_value(output_config.unwrap()).unwrap(),
-            json!({"effort": "max"})
-        );
-    }
-
-    #[test]
-    fn interleaved_beta_disabled_for_sonnet_46() {
-        assert!(!should_enable_interleaved_thinking_beta(
-            "claude-sonnet-4-6",
-            true
-        ));
-    }
-
-    #[test]
-    fn interleaved_beta_enabled_for_sonnet_45_with_thinking() {
-        assert!(should_enable_interleaved_thinking_beta(
-            "claude-sonnet-4-5",
-            true
-        ));
+    fn interleaved_beta_only_for_legacy_claude_4_with_thinking() {
+        for (model, thinking, expected) in [
+            ("claude-opus-4-5", true, true),
+            ("claude-sonnet-4-5", true, true),
+            ("claude-opus-4-5", false, false),
+            ("claude-opus-4-6", true, false),
+            ("claude-sonnet-4-6", true, false),
+            ("claude-opus-4-7", true, false),
+        ] {
+            assert_eq!(
+                should_enable_interleaved_thinking_beta(model, thinking),
+                expected,
+                "{model} thinking={thinking}"
+            );
+        }
     }
 
     #[test]

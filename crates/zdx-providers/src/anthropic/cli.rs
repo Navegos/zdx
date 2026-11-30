@@ -305,31 +305,6 @@ mod tests {
     }
 
     #[test]
-    fn build_request_for_opus_46_uses_adaptive_thinking() {
-        let config = ClaudeCliConfig::new(
-            "claude-opus-4-6".to_string(),
-            4096,
-            Some("http://mock-server"),
-            true,
-            2048,
-            Some(EffortLevel::High),
-            None,
-        );
-        let client = ClaudeCliClient::new(config);
-
-        let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
-            .unwrap();
-
-        let payload = serde_json::to_value(&request).unwrap();
-        assert_eq!(
-            payload["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(payload["output_config"], json!({"effort": "high"}));
-    }
-
-    #[test]
     fn build_request_for_legacy_model_keeps_budget_thinking() {
         let config = ClaudeCliConfig::new(
             "claude-opus-4-5".to_string(),

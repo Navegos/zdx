@@ -471,136 +471,55 @@ fn api_tool_result_block(block: &ToolResultBlock) -> ApiToolResultBlock {
 mod tests {
     use super::*;
 
+    /// Thinking level to effort per model: 4.7 and later (and unknown future
+    /// models) map one to one; 4.6 has no `xhigh`, so `XHigh` becomes `max`
+    /// and `High` stays `high`. A provider prefix keeps the model's branch.
     #[test]
-    fn effort_opus_47_uses_shared_names_one_to_one() {
-        let m = "claude-opus-4-7";
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Off, m),
-            None
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Low, m),
-            Some(EffortLevel::Low)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Medium, m),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, m),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::XHigh, m),
-            Some(EffortLevel::XHigh)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Max, m),
-            Some(EffortLevel::Max)
-        );
-    }
-
-    #[test]
-    fn effort_opus_48_uses_shared_names_one_to_one() {
-        let m = "claude-opus-4-8";
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, m),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::XHigh, m),
-            Some(EffortLevel::XHigh)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Max, m),
-            Some(EffortLevel::Max)
-        );
-    }
-
-    #[test]
-    fn effort_fable_5_uses_opus_48_mapping() {
-        let m = "claude-fable-5";
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Low, m),
-            Some(EffortLevel::Low)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Medium, m),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, m),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::XHigh, m),
-            Some(EffortLevel::XHigh)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Max, m),
-            Some(EffortLevel::Max)
-        );
-    }
-
-    #[test]
-    fn effort_unknown_future_model_defaults_to_five_levels() {
-        let m = "claude-opus-5";
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Low, m),
-            Some(EffortLevel::Low)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, m),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::XHigh, m),
-            Some(EffortLevel::XHigh)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Max, m),
-            Some(EffortLevel::Max)
-        );
-    }
-
-    #[test]
-    fn effort_opus_46_skips_xhigh() {
-        let m = "claude-opus-4-6";
-        // 4.6 has no `xhigh`; High must stay at `high` (not be promoted).
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Low, m),
-            Some(EffortLevel::Low)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Medium, m),
-            Some(EffortLevel::Medium)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, m),
-            Some(EffortLevel::High)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::XHigh, m),
-            Some(EffortLevel::Max)
-        );
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::Max, m),
-            Some(EffortLevel::Max)
-        );
-    }
-
-    #[test]
-    fn effort_normalizes_provider_prefixed_model_id() {
-        // claude-cli:claude-opus-4-7 should still hit the 4.7 branch.
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, "claude-cli:claude-opus-4-7"),
-            Some(EffortLevel::High)
-        );
-        // And 4.6 should still keep High → high under the cli prefix.
-        assert_eq!(
-            EffortLevel::from_thinking_level(ThinkingLevel::High, "claude-cli:claude-opus-4-6"),
-            Some(EffortLevel::High)
-        );
+    fn effort_follows_each_models_levels() {
+        use EffortLevel as E;
+        use ThinkingLevel as T;
+        let one_to_one = [
+            (T::Off, None),
+            (T::Low, Some(E::Low)),
+            (T::Medium, Some(E::Medium)),
+            (T::High, Some(E::High)),
+            (T::XHigh, Some(E::XHigh)),
+            (T::Max, Some(E::Max)),
+        ];
+        let opus_46 = [
+            (T::Off, None),
+            (T::Low, Some(E::Low)),
+            (T::Medium, Some(E::Medium)),
+            (T::High, Some(E::High)),
+            (T::XHigh, Some(E::Max)),
+            (T::Max, Some(E::Max)),
+        ];
+        for (models, table) in [
+            (
+                &[
+                    "claude-opus-4-7",
+                    "claude-opus-4-8",
+                    "claude-fable-5",
+                    "claude-opus-5",
+                    "claude-cli:claude-opus-4-7",
+                ][..],
+                &one_to_one,
+            ),
+            (
+                &["claude-opus-4-6", "claude-cli:claude-opus-4-6"][..],
+                &opus_46,
+            ),
+        ] {
+            for model in models {
+                for (level, effort) in table {
+                    assert_eq!(
+                        &E::from_thinking_level(*level, model),
+                        effort,
+                        "{model} {level:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

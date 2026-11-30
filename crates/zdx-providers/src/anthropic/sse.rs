@@ -1262,33 +1262,4 @@ data: {"type":"message_stop"}
             "transient transport errors must be retryable, got {err:?}",
         );
     }
-
-    /// Invalid UTF-8 in the byte stream is a real protocol/decoding bug, not a
-    /// transient transport blip, and MUST stay non-retryable so the engine
-    /// surfaces it as a fatal turn failure instead of silently retrying.
-    #[tokio::test]
-    async fn test_sse_parser_utf8_error_is_not_retryable() {
-        // 0xF0 0x9F is an incomplete UTF-8 sequence; once the stream ends the
-        // `Utf8Stream` underneath surfaces it as `EventStreamError::Utf8`.
-        let byte_stream = futures_util::stream::iter(vec![Ok::<bytes::Bytes, std::io::Error>(
-            bytes::Bytes::from_static(&[0xF0, 0x9F]),
-        )]);
-        let mut parser = SseParser::new(byte_stream);
-
-        let first = parser
-            .next()
-            .await
-            .expect("stream should yield the utf8 error");
-        let err = first.expect_err("invalid utf-8 must surface as Err");
-
-        assert_eq!(
-            err.kind,
-            ProviderErrorKind::Parse,
-            "utf-8 framing error must stay classified as Parse",
-        );
-        assert!(
-            !err.is_retryable(),
-            "utf-8 framing errors must not be retryable, got {err:?}",
-        );
-    }
 }

@@ -438,34 +438,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn build_request_for_opus_46_uses_adaptive_thinking() {
-        let config = AnthropicConfig {
-            api_key: "test-key".to_string(),
-            base_url: "http://mock-server".to_string(),
-            model: "claude-opus-4-6".to_string(),
-            max_tokens: 4096,
-            thinking_enabled: true,
-            thinking_budget_tokens: 2048,
-            thinking_effort: Some(EffortLevel::High),
-            explicit_thinking_off: false,
-            extra_headers: HeaderMap::new(),
-            thinking_replay_identity: None,
-        };
-        let client = AnthropicClient::new(config);
-
-        let request = client
-            .build_streaming_request(&[ChatMessage::user("hi")], &[], None, None)
-            .unwrap();
-
-        let payload = serde_json::to_value(&request).unwrap();
-        assert_eq!(
-            payload["thinking"],
-            json!({"type": "adaptive", "display": "summarized"})
-        );
-        assert_eq!(payload["output_config"], json!({"effort": "high"}));
-    }
-
-    #[test]
     fn build_request_for_legacy_model_keeps_budget_thinking() {
         let config = AnthropicConfig {
             api_key: "test-key".to_string(),

@@ -707,180 +707,104 @@ pub fn build_cloud_code_assist_request(
 mod tests {
     use super::*;
 
-    /// Gemini 3 Pro: maps to thinkingLevel. No `minimal`; `medium` is supported.
+    /// Thinking level to the config each Gemini model accepts. Gemini 3 and
+    /// later take `thinkingLevel` strings and clamp to the levels the model
+    /// supports (Pro and Gemini 4 have no `minimal`, so Off is `low`; the
+    /// image models allow only `minimal`/`high` or `high`; Gemini 3 has no
+    /// `xhigh`). Gemini 2.5 takes a `thinkingBudget` in tokens.
     #[test]
-    fn test_thinking_config_gemini_3_pro() {
-        // Off -> low (lowest supported for Pro is "low")
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Off, "gemini-3-pro-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "low"));
-
-        // Low -> low
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-3-pro-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "low"));
-
-        // Medium -> medium (Gemini 3 Pro supports medium per Vertex docs)
-        let config = GeminiThinkingConfig::from_thinking_level(
-            ThinkingLevel::Medium,
-            "gemini-3-pro-preview",
-        );
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "medium"));
-
-        // High -> high
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::High, "gemini-3-pro-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "high"));
-    }
-
-    /// Gemini 3.1 Pro: same capabilities as 3.0 Pro (low/medium/high).
-    #[test]
-    fn test_thinking_config_gemini_31_pro() {
-        let config = GeminiThinkingConfig::from_thinking_level(
-            ThinkingLevel::Medium,
-            "gemini-3.1-pro-preview",
-        );
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "medium"));
-
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-3.1-pro-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "low"));
-    }
-
-    /// Gemini 4 Argon: thinkingLevel with low/medium/high only. The API
-    /// rejects `minimal` with a 400, so Off clamps up to `low`.
-    #[test]
-    fn test_thinking_config_gemini_4_argon() {
-        let model = "gemini-4-argon";
-        for (level, expected) in [
-            (ThinkingLevel::Off, "low"),
-            (ThinkingLevel::Low, "low"),
-            (ThinkingLevel::Medium, "medium"),
-            (ThinkingLevel::High, "high"),
-            (ThinkingLevel::Max, "high"),
-        ] {
-            let config = GeminiThinkingConfig::from_thinking_level(level, model);
-            assert!(
-                matches!(config, GeminiThinkingConfig::Level(ref l) if l == expected),
-                "expected '{expected}' for {level:?} on Argon, got {config:?}"
-            );
-        }
-    }
-
-    /// Gemini 4 Hydrogen and Neon: low/medium/high plus `xhigh`, which `XHigh`
-    /// and `Max` reach. No `minimal`, so Off clamps up to `low`.
-    #[test]
-    fn test_thinking_config_gemini_4_xhigh_models() {
-        for model in ["gemini-4-hydrogen", "gemini-4-neon"] {
-            for (level, expected) in [
-                (ThinkingLevel::Off, "low"),
-                (ThinkingLevel::Low, "low"),
-                (ThinkingLevel::Medium, "medium"),
-                (ThinkingLevel::High, "high"),
-                (ThinkingLevel::XHigh, "xhigh"),
-                (ThinkingLevel::Max, "xhigh"),
-            ] {
-                let config = GeminiThinkingConfig::from_thinking_level(level, model);
-                assert!(
-                    matches!(config, GeminiThinkingConfig::Level(ref l) if l == expected),
-                    "expected '{expected}' for {level:?} on {model}, got {config:?}"
-                );
+    fn test_thinking_config_per_model() {
+        use ThinkingLevel::{High, Low, Max, Medium, Off, XHigh};
+        type Levels<'a> = &'a [(ThinkingLevel, &'a str)];
+        let describe = |config: &GeminiThinkingConfig| match config {
+            GeminiThinkingConfig::Level(level) => level.clone(),
+            GeminiThinkingConfig::Budget(tokens) => tokens.to_string(),
+        };
+        let cases: &[(&[&str], Levels)] = &[
+            (
+                &["gemini-3-pro-preview", "gemini-3.1-pro-preview"],
+                &[
+                    (Off, "low"),
+                    (Low, "low"),
+                    (Medium, "medium"),
+                    (High, "high"),
+                    (XHigh, "high"),
+                ],
+            ),
+            (
+                &["gemini-3-flash-preview"],
+                &[
+                    (Off, "minimal"),
+                    (Low, "low"),
+                    (Medium, "medium"),
+                    (XHigh, "high"),
+                ],
+            ),
+            (
+                &["gemini-4-argon"],
+                &[
+                    (Off, "low"),
+                    (Low, "low"),
+                    (Medium, "medium"),
+                    (High, "high"),
+                    (Max, "high"),
+                ],
+            ),
+            (
+                &["gemini-4-hydrogen", "gemini-4-neon"],
+                &[
+                    (Off, "low"),
+                    (Low, "low"),
+                    (Medium, "medium"),
+                    (High, "high"),
+                    (XHigh, "xhigh"),
+                    (Max, "xhigh"),
+                ],
+            ),
+            (
+                &["gemini-3.1-flash-image-preview"],
+                &[
+                    (Off, "minimal"),
+                    (Low, "minimal"),
+                    (Medium, "high"),
+                    (High, "high"),
+                ],
+            ),
+            (
+                &["gemini-3-pro-image-preview"],
+                &[
+                    (Off, "high"),
+                    (Low, "high"),
+                    (Medium, "high"),
+                    (High, "high"),
+                    (XHigh, "high"),
+                    (Max, "high"),
+                ],
+            ),
+            (
+                &["gemini-2.5-flash"],
+                &[
+                    (Off, "0"),
+                    (Low, "2048"),
+                    (Medium, "8192"),
+                    (XHigh, "24576"),
+                ],
+            ),
+            (&["gemini-2.5-flash-lite"], &[(Low, "2048")]),
+            (&["gemini-2.5-pro"], &[(Off, "128"), (XHigh, "32768")]),
+        ];
+        for (models, levels) in cases {
+            for model in *models {
+                for (level, expected) in *levels {
+                    let config = GeminiThinkingConfig::from_thinking_level(*level, model);
+                    assert_eq!(
+                        describe(&config),
+                        *expected,
+                        "{model} {level:?}: {config:?}"
+                    );
+                }
             }
         }
-    }
-
-    /// Gemini 3.1 Flash Image Preview: only `minimal` and `high` are valid.
-    /// Intermediate Low/Medium clamp to the nearest supported level:
-    /// Low -> minimal (clamp down), Medium -> high (clamp up).
-    #[test]
-    fn test_thinking_config_gemini_31_flash_image_preview() {
-        let model = "gemini-3.1-flash-image-preview";
-
-        let config = GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Off, model);
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "minimal"));
-
-        let config = GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, model);
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "minimal"));
-
-        let config = GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Medium, model);
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "high"));
-
-        let config = GeminiThinkingConfig::from_thinking_level(ThinkingLevel::High, model);
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "high"));
-    }
-
-    /// Gemini 3 Pro Image: only `high` is supported — everything clamps up.
-    #[test]
-    fn test_thinking_config_gemini_3_pro_image() {
-        let model = "gemini-3-pro-image-preview";
-
-        for level in [
-            ThinkingLevel::Off,
-            ThinkingLevel::Low,
-            ThinkingLevel::Medium,
-            ThinkingLevel::High,
-            ThinkingLevel::XHigh,
-            ThinkingLevel::Max,
-        ] {
-            let config = GeminiThinkingConfig::from_thinking_level(level, model);
-            assert!(
-                matches!(config, GeminiThinkingConfig::Level(ref l) if l == "high"),
-                "expected 'high' for {level:?} on Pro Image, got {config:?}"
-            );
-        }
-    }
-
-    /// Gemini 3 Flash: maps to thinkingLevel with full support.
-    #[test]
-    fn test_thinking_config_gemini_3_flash() {
-        // Off -> minimal (Flash can use minimal)
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Off, "gemini-3-flash-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "minimal"));
-
-        // Low -> low
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-3-flash-preview");
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "low"));
-
-        // Medium -> medium (Flash supports medium)
-        let config = GeminiThinkingConfig::from_thinking_level(
-            ThinkingLevel::Medium,
-            "gemini-3-flash-preview",
-        );
-        assert!(matches!(config, GeminiThinkingConfig::Level(ref l) if l == "medium"));
-    }
-
-    /// Gemini 2.5 Flash: maps to thinkingBudget tokens.
-    #[test]
-    fn test_thinking_config_gemini_25_flash() {
-        // Off -> 0 (can disable)
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Off, "gemini-2.5-flash");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(0)));
-
-        // Low -> 2048
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-2.5-flash");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(2048)));
-
-        // Medium -> 8192
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Medium, "gemini-2.5-flash");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(8192)));
-
-        // XHigh -> 24576 (max for flash)
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::XHigh, "gemini-2.5-flash");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(24576)));
-    }
-
-    /// Gemini 2.5 Flash Lite uses the shared low budget.
-    #[test]
-    fn test_thinking_config_gemini_25_flash_lite() {
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-2.5-flash-lite");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(2048)));
     }
 
     /// `GeminiThinkingConfig::to_json` produces correct format.
@@ -2180,44 +2104,5 @@ mod integration_tests {
             gen_config.get("thinkingConfig").is_none(),
             "thinkingConfig should NOT be present when None"
         );
-    }
-
-    /// Gemini 2.5 Pro: Off maps to minimum budget (128)
-    #[test]
-    fn test_thinking_config_gemini_25_pro_off() {
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Off, "gemini-2.5-pro");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(128)));
-    }
-
-    /// Gemini 2.5 Pro: `XHigh` maps to max budget (32768)
-    #[test]
-    fn test_thinking_config_gemini_25_pro_xhigh() {
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::XHigh, "gemini-2.5-pro");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(32768)));
-    }
-
-    /// Non-flash-lite Gemini 2.5: Low maps to 2048
-    #[test]
-    fn test_thinking_config_gemini_25_flash_low() {
-        let config =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::Low, "gemini-2.5-flash");
-        assert!(matches!(config, GeminiThinkingConfig::Budget(2048)));
-    }
-
-    /// Gemini 3 `XHigh` maps to high (since `XHigh` isn't a Gemini level)
-    #[test]
-    fn test_thinking_config_gemini_3_xhigh() {
-        // Both Pro and Flash should map XHigh to "high"
-        let config_pro =
-            GeminiThinkingConfig::from_thinking_level(ThinkingLevel::XHigh, "gemini-3-pro-preview");
-        assert!(matches!(config_pro, GeminiThinkingConfig::Level(ref l) if l == "high"));
-
-        let config_flash = GeminiThinkingConfig::from_thinking_level(
-            ThinkingLevel::XHigh,
-            "gemini-3-flash-preview",
-        );
-        assert!(matches!(config_flash, GeminiThinkingConfig::Level(ref l) if l == "high"));
     }
 }
