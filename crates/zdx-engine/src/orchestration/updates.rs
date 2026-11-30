@@ -239,7 +239,9 @@ impl InputImage {
             .with_context(|| {
                 format!("{} is not a PNG, JPEG, GIF, or WebP image", path.display())
             })?;
-        if !crate::images::is_decodable_image(&bytes) {
+        if !zdx_tools::media::decodable(&bytes)
+            .with_context(|| format!("check {}", path.display()))?
+        {
             anyhow::bail!(
                 "{} is invalid: its bytes do not decode as an image",
                 path.display()
@@ -332,30 +334,20 @@ mod tests {
 
     #[test]
     fn from_file_rejects_images_that_do_not_decode() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corrupt.png");
         // Valid PNG header, no pixel data.
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
-        let mut bytes = Vec::new();
-        img.write_to(
-            &mut std::io::Cursor::new(&mut bytes),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        bytes.truncate(33);
+        let mut bytes = zdx_tools::test_images::png_black(4, 4);
+        bytes.truncate(41);
         std::fs::write(&path, &bytes).unwrap();
         let err = InputImage::from_file(&path).expect_err("corrupt image must fail");
         assert!(format!("{err:#}").contains("do not decode"), "{err:#}");
 
         let valid = dir.path().join("valid.png");
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(4, 4));
-        let mut bytes = Vec::new();
-        img.write_to(
-            &mut std::io::Cursor::new(&mut bytes),
-            image::ImageFormat::Png,
-        )
-        .unwrap();
-        std::fs::write(&valid, &bytes).unwrap();
+        std::fs::write(&valid, zdx_tools::test_images::png_black(4, 4)).unwrap();
         assert_eq!(
             InputImage::from_file(&valid).unwrap().mime_type,
             "image/png"

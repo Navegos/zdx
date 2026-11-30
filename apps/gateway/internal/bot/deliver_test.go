@@ -6,6 +6,7 @@ import (
 	"errors"
 	"image"
 	"image/jpeg"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
@@ -126,16 +127,36 @@ func TestShortTextAndOnePhotoGoAsOneCaptionedMessage(t *testing.T) {
 	}
 }
 
-func TestAPhotoNeedingPreparationFailsAndTheTextStillGoesOut(t *testing.T) {
+func TestAPNGPhotoIsSentAsAJPEG(t *testing.T) {
 	tg := newFakeTG(t)
 	store := &memStore{}
-	png := writeFile(t, "shot.png", []byte("\x89PNG\r\n\x1a\n0000"))
-	deliver(t, tg, store, plan(render.Reply{HTML: "look", Files: []render.File{{Path: png, Method: render.MethodPhoto}}}))
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 30, 10))); err != nil {
+		t.Fatal(err)
+	}
+	shot := writeFile(t, "shot.png", buf.Bytes())
+	deliver(t, tg, store, plan(render.Reply{HTML: "look", Files: []render.File{{Path: shot, Method: render.MethodPhoto}}}))
+	photos := tg.of("sendPhoto")
+	if len(photos) != 1 || photos[0].body["photo"] != "shot.jpg|image/jpeg" {
+		t.Fatalf("calls %+v", tg.calls)
+	}
+}
+
+func TestAPhotoThatCannotBePreparedFailsAndTheTextStillGoesOut(t *testing.T) {
+	tg := newFakeTG(t)
+	store := &memStore{}
+	// A PNG must become a JPEG; this one's header reads, its pixels do not.
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, image.NewGray(image.Rect(0, 0, 30, 10))); err != nil {
+		t.Fatal(err)
+	}
+	broken := writeFile(t, "shot.png", buf.Bytes()[:buf.Len()-20])
+	deliver(t, tg, store, plan(render.Reply{HTML: "look", Files: []render.File{{Path: broken, Method: render.MethodPhoto}}}))
 	if len(tg.of("sendPhoto")) != 0 || len(tg.of("sendMessage")) != 1 {
 		t.Fatalf("nothing may be uploaded; the text goes alone: %+v", tg.calls)
 	}
 	f := store.final()
-	if got := statuses(f); got[0] != "sent" || got[1] != "failed" || !strings.Contains(*f.Items[1].Error, "needs resizing") {
+	if got := statuses(f); got[0] != "sent" || got[1] != "failed" || !strings.Contains(*f.Items[1].Error, "decode photo") {
 		t.Fatalf("unexpected record %+v", f.Items)
 	}
 }

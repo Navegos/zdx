@@ -63,7 +63,7 @@ All common tasks are available via `just` (see `justfile`). Run `just` to list a
 - `just lint` (format + clippy)
 - `just fmt` (nightly rustfmt)
 - `just clippy` (lint only)
-- `just test` (workspace tests; skips doctests, which are empty and cost ~15s to build, and skips the tests that need `ZDX_GO_TEST_BIN`) / `just test-go` (the same plus those tests, on this checkout's `apps/bin/zdx-go`, built once without the Mini App; with `ZDX_GO_TEST_REQUIRED=1` a missing binary fails them)
+- `just test` (workspace tests; skips doctests, which are empty and cost ~15s to build, and skips the tests that need `ZDX_GO_TEST_BIN`) / `just test-go` (the same plus those tests, on this checkout's `apps/bin/zdx-go`, built once without the Mini App; with `ZDX_GO_TEST_REQUIRED=1` a missing binary fails them. Tests that need image pixel work (the Go media helper) run when `ZDX_GO` names a built `zdx-go`, which `just test-go` sets to the same binary; without it they return early, and with `ZDX_GO_TEST_REQUIRED=1` they fail)
 - `just install-hooks` (enable pre-commit formatting and change-aware pre-push Clippy)
 - `just update-defaults` (maintainer: refresh both default_models.toml + default_config.toml)
 - `just update-models` (maintainer: refresh default_models.toml)

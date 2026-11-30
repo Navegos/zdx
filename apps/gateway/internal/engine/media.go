@@ -2,7 +2,6 @@ package engine
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 )
@@ -11,48 +10,7 @@ import (
 const (
 	ReplyPreparedImage = "prepared_image"
 	ReplyTranscript    = "transcript"
-	ReplyPreparedPhoto = "prepared_photo"
 )
-
-// PreparePhoto asks Rust to make a reply photo ready for sendPhoto
-// (capability prepare_photo; zdx_engine::telegram::photo).
-type PreparePhoto struct {
-	Path string `json:"path"`
-}
-
-func (PreparePhoto) op() string { return "prepare_photo" }
-
-// PreparedPhoto is the answer to prepare_photo. Without Changed the file
-// is uploaded as it is, under FileName and MimeType; with it, Data.
-type PreparedPhoto struct {
-	Changed  bool
-	FileName string
-	MimeType string
-	Data     []byte
-}
-
-// PreparePhoto prepares a reply photo. A missing file is a *ServiceError
-// with code not_found; a photo that cannot be prepared (undecodable where
-// it must change, or still too large) is a *ServiceError without a code.
-func (c *Client) PreparePhoto(ctx context.Context, path string) (PreparedPhoto, error) {
-	if err := c.Require(ctx, CapPreparePhoto); err != nil {
-		return PreparedPhoto{}, err
-	}
-	reply, err := c.CallOK(ctx, PreparePhoto{Path: path})
-	if err != nil {
-		return PreparedPhoto{}, err
-	}
-	if reply.Kind != ReplyPreparedPhoto || reply.FileName == "" || reply.MimeType == "" || reply.Changed != (reply.Data != nil) {
-		return PreparedPhoto{}, fmt.Errorf("unexpected reply %q to prepare_photo", reply.Kind)
-	}
-	out := PreparedPhoto{Changed: reply.Changed, FileName: reply.FileName, MimeType: reply.MimeType}
-	if reply.Changed {
-		if out.Data, err = base64.StdEncoding.DecodeString(*reply.Data); err != nil {
-			return PreparedPhoto{}, fmt.Errorf("decode prepare_photo data: %w", err)
-		}
-	}
-	return out, nil
-}
 
 // PrepareImage asks Rust how a saved incoming image reaches the model
 // (capability prepare_image): an inline copy fitted to the model limits, or

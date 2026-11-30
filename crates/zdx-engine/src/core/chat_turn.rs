@@ -247,48 +247,49 @@ pub struct PreparedImage {
 /// Shrinks an image to the inline limits, or explains why the model cannot
 /// see it. Image data that does not fully decode is never sent inline: a
 /// corrupt image in a request fails the whole turn, so it stays saved-only.
+/// The pixel work is the Go media helper's (`zdx_tools::media`); without it
+/// the image stays saved-only and the reason says so.
 #[must_use]
 pub fn prepare_inline_image(local_path: &Path, bytes: &[u8]) -> PreparedImage {
     use base64::Engine as _;
     let encode = |data: &[u8]| base64::engine::general_purpose::STANDARD.encode(data);
-    if let Some((resized, mime_type)) =
-        crate::images::downscale_to_fit(bytes, INLINE_IMAGE_EDGE, INLINE_IMAGE_BYTES)
-    {
-        return PreparedImage {
-            delivery: ImageDelivery::Inline { downscaled: true },
-            image: Some(crate::orchestration::updates::InputImage {
-                mime_type: mime_type.to_string(),
-                data: encode(&resized),
-            }),
-        };
-    }
+    let inline = |downscaled: bool, mime_type: &str, data: &[u8]| PreparedImage {
+        delivery: ImageDelivery::Inline { downscaled },
+        image: Some(crate::orchestration::updates::InputImage {
+            mime_type: mime_type.to_string(),
+            data: encode(data),
+        }),
+    };
 
     let detected = infer::get(bytes).map(|kind| kind.mime_type());
     let reason = match detected {
         Some(mime) if SUPPORTED_IMAGE_MIMES.contains(&mime) => {
-            if !crate::images::is_decodable_image(bytes) {
-                return PreparedImage {
-                    delivery: ImageDelivery::SavedOnly {
-                        reason: "its image data is invalid and does not decode".to_string(),
-                        ask_media: false,
-                    },
-                    image: None,
-                };
+            match zdx_tools::media::fit(bytes, INLINE_IMAGE_EDGE, INLINE_IMAGE_BYTES) {
+                Ok(fitted) => match fitted.resized {
+                    Some((resized, mime_type)) => return inline(true, &mime_type, &resized),
+                    None if !fitted.decodable => {
+                        return PreparedImage {
+                            delivery: ImageDelivery::SavedOnly {
+                                reason: "its image data is invalid and does not decode".to_string(),
+                                ask_media: false,
+                            },
+                            image: None,
+                        };
+                    }
+                    None if bytes.len() <= INLINE_IMAGE_BYTES => {
+                        return inline(false, mime, bytes);
+                    }
+                    None => format!(
+                        "it is {} and could not be shrunk below the {} inline limit",
+                        format_mib(bytes.len() as u64),
+                        format_mib(INLINE_IMAGE_BYTES as u64)
+                    ),
+                },
+                Err(err) => {
+                    tracing::warn!(error = %err, "Image kept saved-only: the media helper is unavailable");
+                    format!("local image processing is unavailable ({err})")
+                }
             }
-            if bytes.len() <= INLINE_IMAGE_BYTES {
-                return PreparedImage {
-                    delivery: ImageDelivery::Inline { downscaled: false },
-                    image: Some(crate::orchestration::updates::InputImage {
-                        mime_type: mime.to_string(),
-                        data: encode(bytes),
-                    }),
-                };
-            }
-            format!(
-                "it is {} and could not be shrunk below the {} inline limit",
-                format_mib(bytes.len() as u64),
-                format_mib(INLINE_IMAGE_BYTES as u64)
-            )
         }
         Some(mime) => format!("the model cannot take {mime} images directly"),
         None => "its image format was not recognized".to_string(),
@@ -535,14 +536,9 @@ mod tests {
     }
 
     fn png(width: u32, height: u32) -> Vec<u8> {
-        let img = image::RgbImage::from_fn(width, height, |x, y| {
-            image::Rgb([(x % 256) as u8, (y % 256) as u8, 128])
-        });
-        let mut buf = Vec::new();
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
-            .unwrap();
-        buf
+        zdx_tools::test_images::png_rgb(width, height, |x, y| {
+            [(x % 256) as u8, (y % 256) as u8, 128]
+        })
     }
 
     fn prompt_for(path: &Path, delivery: ImageDelivery) -> String {
@@ -559,6 +555,9 @@ mod tests {
     #[test]
     fn a_large_image_is_sent_downscaled_with_its_aspect_ratio() {
         use base64::Engine as _;
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         // Small in pixels on purpose: image work is slow in a debug build.
         let path = Path::new("/tmp/screen.png");
         let prepared = prepare_inline_image(path, &png(3200, 100));
@@ -570,13 +569,16 @@ mod tests {
             .decode(&prepared.image.unwrap().data)
             .unwrap();
         assert!(sent.len() <= INLINE_IMAGE_BYTES);
-        let copy = image::load_from_memory(&sent).unwrap();
-        assert_eq!((copy.width(), copy.height()), (INLINE_IMAGE_EDGE, 49));
+        let copy = zdx_tools::media::probe(&sent).unwrap().unwrap();
+        assert_eq!((copy.width, copy.height), (INLINE_IMAGE_EDGE, 49));
         assert!(prompt_for(path, prepared.delivery).contains("You see a downscaled copy"));
     }
 
     #[test]
     fn corrupt_images_are_never_sent_inline() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let mut corrupt = png(8, 8);
         corrupt.truncate(33);
         let path = Path::new("/tmp/corrupt.png");

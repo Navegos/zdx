@@ -145,6 +145,8 @@ pub async fn start_engine_service(
     let mut command = tokio::process::Command::new(go_bin);
     command
         .env("ZDX_HOME", zdx_home)
+        // The runners' image work uses this build's media helper.
+        .env("ZDX_GO", go_bin)
         .current_dir(root)
         .args(["coordinator", "--root", root.to_str().unwrap(), "serve"])
         .args(["--runner", env!("CARGO_BIN_EXE_zdx")])

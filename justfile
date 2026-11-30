@@ -81,7 +81,7 @@ test:
 
 # `test` with the tests that run a Go program, on this checkout's zdx-go (built once, without the Mini App); a missing binary fails them instead of skipping
 test-go: go-build-dev
-    ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests
+    ZDX_GO="{{go_bin}}" ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests
 
 # ─── Xtask ────────────────────────────────────────
 

@@ -16,7 +16,6 @@ base64.workspace = true
 globset.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
-image.workspace = true
 regex.workspace = true
 ignore.workspace = true
 reqwest.workspace = true
@@ -27,6 +26,10 @@ tokio-util.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 zdx-types.workspace = true
+
+[features]
+# Exposes `test_images` (synthetic PNGs and a JPEG) to other crates' tests.
+testing = []
 
 [dev-dependencies]
 tempfile.workspace = true

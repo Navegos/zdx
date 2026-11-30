@@ -21,7 +21,6 @@ globset.workspace = true
 grep-regex.workspace = true
 grep-searcher.workspace = true
 ignore.workspace = true
-image.workspace = true
 minijinja.workspace = true
 infer = { workspace = true }
 reqwest = { workspace = true, features = ["multipart"] }
@@ -55,6 +54,7 @@ libc.workspace = true
 testing = []
 
 [dev-dependencies]
+zdx-tools = { workspace = true, features = ["testing"] }
 bytes.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
