@@ -140,7 +140,8 @@ fn call_at(program: &std::path::Path, mut request: Value) -> Result<Value, Media
     let reply: Option<Value> = serde_json::from_slice(&output.stdout).ok();
     let Some(reply) = reply.filter(|reply| reply["protocol"] == json!(PROTOCOL)) else {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
+        // The first line: an older zdx-go follows its error with its usage.
+        let detail = stderr.trim().lines().next().unwrap_or_default();
         let detail = if detail.is_empty() {
             match written {
                 Ok(Err(err)) => format!("writing the request failed: {err}"),
