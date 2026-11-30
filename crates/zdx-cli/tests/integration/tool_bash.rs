@@ -295,7 +295,9 @@ async fn test_bash_does_not_inherit_open_stdin() {
     let mut child = cmd.spawn().expect("spawn zdx with open stdin");
     let _stdin_guard = child.stdin.take().expect("keep stdin pipe open");
 
-    let status = if let Ok(result) = timeout(Duration::from_secs(5), child.wait()).await {
+    // A hang bound, not a speed check: two turns and a bash call take ~3s
+    // and much longer on a loaded machine.
+    let status = if let Ok(result) = timeout(Duration::from_secs(30), child.wait()).await {
         result.expect("wait for zdx")
     } else {
         child.kill().await.expect("kill timed out zdx process");

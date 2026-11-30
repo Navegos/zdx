@@ -23,10 +23,18 @@ pub fn sandbox_home() -> &'static Path {
     SANDBOX_HOME.path()
 }
 
-/// The `zdx` binary, pointed at a throwaway `ZDX_HOME`.
+/// Throwaway `HOME` shared by this test binary, so the developer's user-level
+/// skills, `AGENTS.md`, and config (`~/.claude`, `~/.agents`, `~/.codex`) do
+/// not reach the spawned `zdx`: they make each run slower and its prompt
+/// depend on the machine.
+static SANDBOX_USER_HOME: LazyLock<TempDir> =
+    LazyLock::new(|| TempDir::new().expect("create sandbox HOME"));
+
+/// The `zdx` binary, pointed at a throwaway `ZDX_HOME` and `HOME`.
 pub fn zdx_cmd() -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("zdx");
-    cmd.env("ZDX_HOME", sandbox_home());
+    cmd.env("ZDX_HOME", sandbox_home())
+        .env("HOME", SANDBOX_USER_HOME.path());
     cmd
 }
 
