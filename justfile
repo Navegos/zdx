@@ -76,6 +76,15 @@ clippy:
 
 # Run tests (skips doctests: there are none, and building them costs ~15s)
 test:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    # Image tests need the Go media helper; without Go they return early.
+    if command -v go >/dev/null; then
+        apps/build.sh --no-web >/dev/null
+        export ZDX_GO="$PWD/apps/bin/zdx-go"
+    else
+        echo "go not found: image tests are skipped"
+    fi
     cargo test --workspace --lib --bins --tests
 
 # ─── Xtask ────────────────────────────────────────

@@ -12,11 +12,13 @@ pub mod fetch_webpage;
 pub mod file_lock;
 pub mod glob;
 pub mod grep;
-pub mod image_downscale;
+pub mod media;
 mod parallel;
 #[cfg(unix)]
 pub mod process_supervisor;
 pub mod read;
+#[cfg(any(test, feature = "testing"))]
+pub mod test_images;
 mod walk;
 pub mod web_search;
 pub mod write;

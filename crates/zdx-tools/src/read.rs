@@ -173,15 +173,24 @@ fn read_image(display_path: &str, path: &Path, mime_type: &str) -> ToolOutput {
     // An oversized `tool_result` image is rejected outright rather than
     // downscaled by the provider, which fails the whole turn. Downscale here
     // instead, so a large screenshot still yields a viewable image.
-    let (data, mime_type) = match crate::image_downscale::downscale_for_provider(&data) {
-        Some((resized, resized_mime)) => (resized, resized_mime),
-        None => (data, mime_type),
+    let fitted = match crate::media::fit_for_provider(&data) {
+        Ok(fitted) => fitted,
+        Err(err) => {
+            return ToolOutput::failure(
+                "image_unavailable",
+                format!(
+                    "Image file '{}' cannot be prepared for the model",
+                    path.display()
+                ),
+                Some(err.to_string()),
+            );
+        }
     };
 
     // Fail closed: magic bytes and a valid header do not prove the pixel
     // data decodes, and an undecodable image in a tool result fails the whole
     // provider turn. Never put such bytes into a request.
-    if !crate::image_downscale::is_decodable_image(&data) {
+    if !fitted.decodable {
         return ToolOutput::failure(
             "image_invalid",
             format!(
@@ -191,7 +200,11 @@ fn read_image(display_path: &str, path: &Path, mime_type: &str) -> ToolOutput {
             None,
         );
     }
-    if data.len() > crate::image_downscale::MAX_PROVIDER_IMAGE_BYTES {
+    let (data, mime_type) = match fitted.resized {
+        Some((resized, resized_mime)) => (resized, resized_mime),
+        None => (data, mime_type.to_string()),
+    };
+    if data.len() > crate::media::MAX_PROVIDER_IMAGE_BYTES {
         return ToolOutput::failure(
             "image_too_large",
             format!("Image file '{}' is too large", path.display()),
@@ -205,7 +218,7 @@ fn read_image(display_path: &str, path: &Path, mime_type: &str) -> ToolOutput {
     let base64_data = BASE64.encode(&data);
 
     let image = ImageContent {
-        mime_type: mime_type.to_string(),
+        mime_type: mime_type.clone(),
         data: base64_data,
     };
 
@@ -214,10 +227,7 @@ fn read_image(display_path: &str, path: &Path, mime_type: &str) -> ToolOutput {
             let mut data = serde_json::Map::new();
             insert_file_path_fields(&mut data, display_path, Some(path));
             data.insert("type".to_string(), Value::String("image".to_string()));
-            data.insert(
-                "mime_type".to_string(),
-                Value::String(mime_type.to_string()),
-            );
+            data.insert("mime_type".to_string(), Value::String(mime_type.clone()));
             data.insert("bytes".to_string(), Value::from(file_size));
             Value::Object(data)
         },
@@ -398,14 +408,8 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-
-    fn encode_test_image(width: u32, height: u32, format: image::ImageFormat) -> Vec<u8> {
-        let img = image::DynamicImage::ImageRgb8(image::RgbImage::new(width, height));
-        let mut buf = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut buf), format)
-            .unwrap();
-        buf
-    }
+    use crate::media::helper_for_tests;
+    use crate::test_images;
 
     #[test]
     fn test_read_file_success() {
@@ -877,10 +881,13 @@ mod tests {
 
     #[test]
     fn test_read_image_returns_base64() {
+        if !helper_for_tests() {
+            return;
+        }
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("test.png");
 
-        let png_bytes = encode_test_image(4, 4, image::ImageFormat::Png);
+        let png_bytes = test_images::png_black(4, 4);
         fs::write(&path, &png_bytes).unwrap();
 
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
@@ -906,12 +913,14 @@ mod tests {
 
     #[test]
     fn test_read_image_sniffs_mismatched_extension() {
+        if !helper_for_tests() {
+            return;
+        }
         // A `.png` file that actually holds JPEG bytes must be served as
         // image/jpeg so the provider does not reject the tool_result.
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("actually_jpeg.png");
-        let jpeg_bytes = encode_test_image(4, 4, image::ImageFormat::Jpeg);
-        fs::write(&path, &jpeg_bytes).unwrap();
+        fs::write(&path, test_images::JPEG_4X4).unwrap();
 
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
         let input = json!({"file_path": "actually_jpeg.png"});
@@ -927,19 +936,15 @@ mod tests {
 
     #[test]
     fn test_read_image_downscales_oversized_dimensions() {
+        if !helper_for_tests() {
+            return;
+        }
         // A tall screenshot compresses to a tiny file but blows the provider's
         // pixel cap, which rejects an oversized tool_result image instead of
         // downscaling it.
-        use std::io::Cursor;
-
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("tall.png");
-
-        let tall = image::DynamicImage::ImageRgb8(image::RgbImage::new(500, 6000));
-        let mut png = Vec::new();
-        tall.write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
-        fs::write(&path, &png).unwrap();
+        fs::write(&path, test_images::png_black(100, 3000)).unwrap();
 
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
         let input = json!({"file_path": "tall.png"});
@@ -949,23 +954,20 @@ mod tests {
 
         let image = result.image().expect("should have image content");
         let decoded = BASE64.decode(&image.data).expect("should be valid base64");
-        let (width, height) = image::ImageReader::new(Cursor::new(&decoded))
-            .with_guessed_format()
-            .unwrap()
-            .into_dimensions()
-            .unwrap();
+        let header = crate::media::probe(&decoded).unwrap().unwrap();
 
-        assert_eq!(height, crate::image_downscale::MAX_PROVIDER_IMAGE_EDGE);
-        assert!(width < 500);
+        assert_eq!(header.height, crate::media::MAX_PROVIDER_IMAGE_EDGE);
+        assert!(header.width < 100);
     }
 
     #[test]
     fn test_read_image_returns_correct_metadata() {
+        if !helper_for_tests() {
+            return;
+        }
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("test.jpg");
-
-        let jpeg_bytes = encode_test_image(4, 4, image::ImageFormat::Jpeg);
-        fs::write(&path, &jpeg_bytes).unwrap();
+        fs::write(&path, test_images::JPEG_4X4).unwrap();
 
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
         let input = json!({"file_path": "test.jpg"});
@@ -977,29 +979,21 @@ mod tests {
         let data = result.data().expect("should have data");
         assert_eq!(data["type"], "image");
         assert_eq!(data["mime_type"], "image/jpeg");
-        assert_eq!(data["bytes"], jpeg_bytes.len());
+        assert_eq!(data["bytes"], test_images::JPEG_4X4.len());
     }
 
     #[test]
     fn test_read_image_oversized_is_downscaled_not_rejected() {
-        use std::io::Cursor;
-
+        if !helper_for_tests() {
+            return;
+        }
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("large.png");
 
         // Noise does not compress, so this valid PNG exceeds the byte budget.
-        let mut img = image::RgbImage::new(1600, 1000);
-        let mut seed: u32 = 42;
-        for pixel in img.pixels_mut() {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *pixel = image::Rgb([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8]);
-        }
-        let mut source = Vec::new();
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(&mut Cursor::new(&mut source), image::ImageFormat::Png)
-            .unwrap();
+        let source = test_images::png_noise(1600, 1000, 42);
         assert!(
-            source.len() > crate::image_downscale::MAX_PROVIDER_IMAGE_BYTES,
+            source.len() > crate::media::MAX_PROVIDER_IMAGE_BYTES,
             "fixture must exceed the budget"
         );
         fs::write(&path, &source).unwrap();
@@ -1012,25 +1006,24 @@ mod tests {
 
         let image = result.image().expect("should have image content");
         let decoded = BASE64.decode(&image.data).expect("should be valid base64");
-        assert!(decoded.len() <= crate::image_downscale::MAX_PROVIDER_IMAGE_BYTES);
-        assert!(crate::image_downscale::is_decodable_image(&decoded));
-        let (width, height) = image::ImageReader::new(Cursor::new(&decoded))
-            .with_guessed_format()
-            .unwrap()
-            .into_dimensions()
-            .unwrap();
-        assert!(width <= crate::image_downscale::MAX_PROVIDER_IMAGE_EDGE);
-        assert!(height <= crate::image_downscale::MAX_PROVIDER_IMAGE_EDGE);
+        assert!(decoded.len() <= crate::media::MAX_PROVIDER_IMAGE_BYTES);
+        assert!(crate::media::decodable(&decoded).unwrap());
+        let header = crate::media::probe(&decoded).unwrap().unwrap();
+        assert!(header.width <= crate::media::MAX_PROVIDER_IMAGE_EDGE);
+        assert!(header.height <= crate::media::MAX_PROVIDER_IMAGE_EDGE);
     }
 
     #[test]
     fn test_read_image_corrupt_returns_image_invalid_with_no_image() {
+        if !helper_for_tests() {
+            return;
+        }
         let temp = TempDir::new().unwrap();
         let path = temp.path().join("corrupt.png");
 
         // A valid header with no pixel data: magic bytes pass, decode does not.
-        let mut corrupt = encode_test_image(4, 4, image::ImageFormat::Png);
-        corrupt.truncate(33);
+        let mut corrupt = test_images::png_black(4, 4);
+        corrupt.truncate(41);
         fs::write(&path, &corrupt).unwrap();
 
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);

@@ -55,6 +55,7 @@ libc.workspace = true
 testing = []
 
 [dev-dependencies]
+zdx-tools = { workspace = true, features = ["testing"] }
 bytes.workspace = true
 futures-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
