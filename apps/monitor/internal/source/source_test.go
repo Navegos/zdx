@@ -143,17 +143,25 @@ const localThreads = `{"reply":"view","body":{"threads":[{"id":"t-1","title":"On
 // `zdx --root ROOT views --local` with the request on stdin.
 func TestAStoppedServiceReadsViewsLocally(t *testing.T) {
 	home, root := tempDir(t, "h"), tempDir(t, "r")
-	bin, record := fakeZdx(t, localThreads, 0)
+	// "At once": the view goes local without waiting for a status probe.
+	// Timed without a zdx binary, so the local read fails before it starts
+	// a process: a loaded machine can take seconds to start one.
 	started := time.Now()
+	_, origin, err := source.New(source.Config{Root: root, Home: home}).Threads(context.Background(), "workers")
+	if d := time.Since(started); d >= wire.ProbeTimeout {
+		t.Fatalf("going local took %v, a status probe is %v", d, wire.ProbeTimeout)
+	}
+	if origin != source.OriginLocal || err == nil || !strings.Contains(err.Error(), "no zdx binary") {
+		t.Fatalf("without a zdx binary: %v %v", origin, err)
+	}
+
+	bin, record := fakeZdx(t, localThreads, 0)
 	list, origin, err := source.New(source.Config{Root: root, Home: home, Zdx: bin}).Threads(context.Background(), "workers")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if origin != source.OriginLocal || len(list.Threads) != 1 || list.Threads[0].Title != "One" {
 		t.Fatalf("got %v %+v", origin, list)
-	}
-	if d := time.Since(started); d > 3*time.Second {
-		t.Fatalf("took %v", d)
 	}
 	rec := readRecord(t, record)
 	for _, want := range []string{"args: --root " + root + " views --local --file -", `"op":"threads_list"`, `"kind":"workers"`, "home: " + home} {
@@ -202,22 +210,26 @@ func stalledSocket(t *testing.T, home string) {
 func TestAStalledSocketReadsViewsLocallyAfterOneProbe(t *testing.T) {
 	home := tempDir(t, "h")
 	stalledSocket(t, home)
+	// Timed without a zdx binary, so the local read fails before it starts
+	// a process: a loaded machine can take seconds to start one.
+	s := source.New(source.Config{Root: home, Home: home})
+	local := func(what string, bound time.Duration) {
+		t.Helper()
+		started := time.Now()
+		_, origin, err := s.Threads(context.Background(), "all")
+		if d := time.Since(started); d > bound {
+			t.Fatalf("%s took %v", what, d)
+		}
+		if origin != source.OriginLocal || err == nil || !strings.Contains(err.Error(), "no zdx binary") {
+			t.Fatalf("%s: %v %v", what, origin, err)
+		}
+	}
+	local("the first view", wire.ProbeTimeout+3*time.Second)
+	local("a view while the socket is known down", time.Second)
+
 	bin, _ := fakeZdx(t, localThreads, 0)
-	s := source.New(source.Config{Root: home, Home: home, Zdx: bin})
-	started := time.Now()
-	_, origin, err := s.Threads(context.Background(), "all")
-	if err != nil || origin != source.OriginLocal {
+	if _, origin, err := source.New(source.Config{Root: home, Home: home, Zdx: bin}).Threads(context.Background(), "all"); err != nil || origin != source.OriginLocal {
 		t.Fatalf("got %v %v", origin, err)
-	}
-	if d := time.Since(started); d > wire.ProbeTimeout+3*time.Second {
-		t.Fatalf("first view took %v", d)
-	}
-	started = time.Now()
-	if _, origin, err := s.Threads(context.Background(), "all"); err != nil || origin != source.OriginLocal {
-		t.Fatalf("again: %v %v", origin, err)
-	}
-	if d := time.Since(started); d > time.Second {
-		t.Fatalf("a known-down socket must be skipped, took %v", d)
 	}
 	if _, err := s.Status(context.Background()); !errors.Is(err, socket.ErrNoAnswer) {
 		t.Fatalf("status: %v", err)

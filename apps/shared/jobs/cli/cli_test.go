@@ -17,7 +17,13 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/sandbox"
 )
 
-func TestMain(m *testing.M) { os.Exit(sandbox.Main(m.Run)) }
+func TestMain(m *testing.M) {
+	// A fake lookup answers at once, but a loaded machine can take over
+	// the production 5s to start its shell. Tests of the bound itself set
+	// it with shortLookups.
+	schedulerResolveTimeout = 30 * time.Second
+	os.Exit(sandbox.Main(m.Run))
+}
 
 func write(t *testing.T, path, content string, mode os.FileMode) {
 	t.Helper()
@@ -215,6 +221,7 @@ func TestListSchedulerStartsNoSecondLookupWhileOneLives(t *testing.T) {
 	for alive(holder) && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}
+	schedulerResolveTimeout = 30 * time.Second
 	healthy, _ := fakeResolve(t, `{"scheduler":{"status":"available","context":{"source":"running","root":"/scheduler","config_dir":"/scheduler","pid":1,"started_at":null,"note":null}},"results":[{"settings":`+settings+`,"error":null}]}`)
 	third := zdxJobs(t, home, "--zdx", healthy, "list", "--scheduler", "--json")
 	if third.code != 0 || !strings.Contains(third.stdout, `"status": "available"`) || strings.Contains(third.stdout, "has not exited") {
