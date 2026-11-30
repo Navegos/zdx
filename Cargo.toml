@@ -78,8 +78,11 @@ debug = "line-tables-only"
 split-debuginfo = "unpacked"
 codegen-units = 256
 
+# Dependencies (not workspace crates) build at opt-level 1 in dev and test:
+# about half the test CPU time, paid once by a slower cold dependency build.
 [profile.dev.package."*"]
 debug = 0
+opt-level = 1
 
 # No thin-local LTO: it ran inside every crate's release codegen. Measured
 # cost: cold `zdx stats` +2-4%, binary +9%; reindex and search unchanged.
