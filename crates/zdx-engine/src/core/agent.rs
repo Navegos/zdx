@@ -2106,6 +2106,7 @@ fn build_run_turn_setup(
         account: selection.account.as_deref(),
         cache_ttl,
         replay_thinking: config.claude_thinking_replay,
+        fallback_system_prompt: crate::prompts::identity_prompt(),
     };
     let client = provider.build_client(&provider_ctx)?;
     let tool_ctx = turn_tool_context(

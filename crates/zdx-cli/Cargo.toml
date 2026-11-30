@@ -14,6 +14,7 @@ name = "zdx"
 path = "src/main.rs"
 
 [dependencies]
+zdx-assets.workspace = true
 zdx-engine = { path = "../zdx-engine" }
 
 anyhow.workspace = true

@@ -4,8 +4,8 @@ Scope: embedded asset content (prompts, instruction layers, default TOMLs, bundl
 
 ## Where things are
 
-- `src/lib.rs`: `&'static str` / `&'static [u8]` constants + `bundled_skill_assets()` / `bundled_command_assets()` accessors
-- `build.rs`: generates the bundled-skill and bundled-command asset manifests from `bundled_skills/` and `bundled_commands/`
+- `src/lib.rs`: `&'static str` constants + `BUNDLED_SKILL_FILES` / `BUNDLED_COMMAND_FILES` (`(relative path, bytes)` slices)
+- `build.rs`: generates the bundled-skill and bundled-command file slices from `bundled_skills/` and `bundled_commands/`
 - `prompts/`: shared prompt templates (identity, system, handoff, thread title, read_thread)
 - `prompts/partials/*.md`: named MiniJinja partials (`project_instructions`, `runtime_layers`, `safety_rules`) registered by the engine renderer and pulled into templates with `{% include "<name>" %}`. The default system prompt and `prompts/non_interactive_subagent_suffix.md` (appended to a subagent prompt when a job runs it) both use them, so edit these blocks only in the partials. Register a new partial in `PROMPT_PARTIALS` in `src/lib.rs`.
 - `instruction_layers/job_instruction_layer.md`: job-specific rules, applied on top of the exec layer (keep shared one-shot rules in the exec layer only)
@@ -28,7 +28,7 @@ Scope: embedded asset content (prompts, instruction layers, default TOMLs, bundl
 
 - This crate must not depend on any other local crate.
 - Keep this crate free of runtime logic, I/O, config parsing, and providers/tools dependencies.
-- New bundled skills or prompts go here; runtime crates reference them via `zdx_assets::...` constants.
+- New bundled skills or prompts go here. Only the `zdx` binary depends on this crate: it registers the content with `zdx_engine::bundled_assets!(zdx_assets)`, so an asset edit does not rebuild the engine or providers. A new constant the engine reads needs a field in `zdx-engine/src/assets.rs` (`BundledAssets` and the `bundled_assets!` macro).
 
 ## Checks
 

@@ -14,7 +14,6 @@ use tokio_util::sync::CancellationToken;
 use crate::config::ThinkingLevel;
 use crate::core::subagent::{ExecSubagentOptions, run_exec_subagent_with_cancel};
 use crate::core::thread_persistence as tp;
-use crate::prompts::HANDOFF_PROMPT_TEMPLATE;
 use crate::zdx_context::build_zdx_context;
 
 /// Timeout for handoff generation subagent (2 minutes).
@@ -163,7 +162,8 @@ pub fn seed_title_text(message: &str) -> &str {
 
 /// Builds the prompt for handoff generation.
 fn build_handoff_prompt(thread_content: &str, next_message: &str, zdx_context: &str) -> String {
-    HANDOFF_PROMPT_TEMPLATE
+    crate::assets::bundled()
+        .handoff_prompt_template
         .replace("{{ZDX_CONTEXT}}", zdx_context)
         .replace("{{THREAD_CONTENT}}", thread_content)
         .replace("{{NEXT_MESSAGE}}", next_message)

@@ -16,10 +16,8 @@ use zdx_engine::core::events::{AgentEvent, TurnStatus};
 use zdx_engine::core::thread_persistence::{self, Thread, ThreadEvent};
 use zdx_engine::providers::ChatMessage;
 
-const EXEC_INSTRUCTION_LAYER: &str = zdx_engine::prompts::EXEC_INSTRUCTION_LAYER;
-
 fn exec_instruction_layers() -> Vec<&'static str> {
-    let trimmed_instruction_layer = EXEC_INSTRUCTION_LAYER.trim();
+    let trimmed_instruction_layer = zdx_engine::assets::bundled().exec_instruction_layer.trim();
     (!trimmed_instruction_layer.is_empty())
         .then_some(trimmed_instruction_layer)
         .into_iter()

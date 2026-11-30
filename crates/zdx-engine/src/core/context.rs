@@ -864,7 +864,7 @@ fn render_prompt_template(
 ) -> std::result::Result<Option<String>, String> {
     let mut env = Environment::new();
     env.set_undefined_behavior(UndefinedBehavior::Strict);
-    for (name, source) in zdx_assets::PROMPT_PARTIALS {
+    for (name, source) in crate::assets::bundled().prompt_partials {
         env.add_template(name, source)
             .map_err(|error| error.to_string())?;
     }
@@ -1061,7 +1061,7 @@ fn render_standalone_inner(
         .filter_map(Result::transpose)
         .collect::<Result<_>>()?;
     let suffix = render_prompt_template(
-        zdx_assets::NON_INTERACTIVE_SUBAGENT_SUFFIX_TEMPLATE,
+        crate::assets::bundled().non_interactive_subagent_suffix_template,
         &suffix_vars,
     )
     .map_err(|error| anyhow::anyhow!("render non-interactive subagent suffix: {error}"))?

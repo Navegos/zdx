@@ -2,7 +2,6 @@
 
 use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
-use zdx_assets::IDENTITY_PROMPT_TEMPLATE;
 use zdx_types::{TextVerbosity, ToolDefinition};
 
 use crate::openai::responses::{ResponsesConfig, send_responses_stream};
@@ -84,13 +83,17 @@ pub async fn resolve_credentials(account: Option<&str>) -> Result<OpenAICodexCre
 
 pub struct OpenAICodexClient {
     config: OpenAICodexConfig,
+    fallback_system_prompt: String,
     http: reqwest::Client,
 }
 
 impl OpenAICodexClient {
-    pub fn new(config: OpenAICodexConfig) -> Self {
+    /// `fallback_system_prompt` is sent when a request has no system prompt:
+    /// the Codex backend needs one.
+    pub fn new(config: OpenAICodexConfig, fallback_system_prompt: String) -> Self {
         Self {
             config,
+            fallback_system_prompt,
             http: crate::shared::streaming_http_client(),
         }
     }
@@ -111,7 +114,7 @@ impl OpenAICodexClient {
             self.config.prompt_cache_key.as_deref(),
         )?;
         let config = codex_request_config(&self.config, &creds.account_id);
-        let system = codex_system_prompt(system);
+        let system = codex_system_prompt(system, &self.fallback_system_prompt);
 
         // GPT-6.2+ appends top-level `instructions` after `input`, outside the
         // cacheable prefix, so the system prompt goes in as the leading
@@ -129,11 +132,11 @@ impl OpenAICodexClient {
     }
 }
 
-fn codex_system_prompt(system: Option<&str>) -> String {
+fn codex_system_prompt(system: Option<&str>, fallback: &str) -> String {
     system
         .map(str::trim)
         .filter(|prompt| !prompt.is_empty())
-        .unwrap_or_else(|| IDENTITY_PROMPT_TEMPLATE.trim())
+        .unwrap_or_else(|| fallback.trim())
         .to_string()
 }
 
@@ -224,19 +227,21 @@ pub(super) fn build_json_headers(account_id: &str, access_token: &str) -> Result
 pub fn build(
     ctx: &crate::ProviderBuildContext<'_>,
 ) -> anyhow::Result<Box<dyn crate::StreamingProvider>> {
-    Ok(Box::new(OpenAICodexClient::new(OpenAICodexConfig::new(
-        ctx.model.to_string(),
-        super::responses_reasoning_effort(ctx.thinking_level, ctx.model).map(str::to_owned),
-        ctx.text_verbosity.or(ctx.provider_text_verbosity),
-        ctx.cache_key.clone(),
-        ctx.service_tier.clone(),
-        ctx.account.map(ToString::to_string),
-    ))))
+    Ok(Box::new(OpenAICodexClient::new(
+        OpenAICodexConfig::new(
+            ctx.model.to_string(),
+            super::responses_reasoning_effort(ctx.thinking_level, ctx.model).map(str::to_owned),
+            ctx.text_verbosity.or(ctx.provider_text_verbosity),
+            ctx.cache_key.clone(),
+            ctx.service_tier.clone(),
+            ctx.account.map(ToString::to_string),
+        ),
+        ctx.fallback_system_prompt.to_string(),
+    )))
 }
 
 #[cfg(test)]
 mod tests {
-    use zdx_assets::IDENTITY_PROMPT_TEMPLATE;
     use zdx_types::TextVerbosity;
 
     use super::{
@@ -318,18 +323,15 @@ mod tests {
     }
 
     #[test]
-    fn codex_system_prompt_falls_back_to_identity_prompt() {
-        assert_eq!(codex_system_prompt(None), IDENTITY_PROMPT_TEMPLATE.trim());
-        assert_eq!(
-            codex_system_prompt(Some("   ")),
-            IDENTITY_PROMPT_TEMPLATE.trim()
-        );
+    fn codex_system_prompt_falls_back_when_missing_or_blank() {
+        assert_eq!(codex_system_prompt(None, " fallback \n"), "fallback");
+        assert_eq!(codex_system_prompt(Some("   "), "fallback"), "fallback");
     }
 
     #[test]
     fn codex_system_prompt_prefers_explicit_system_prompt() {
         assert_eq!(
-            codex_system_prompt(Some(" custom system ")),
+            codex_system_prompt(Some(" custom system "), "fallback"),
             "custom system"
         );
     }
@@ -341,7 +343,7 @@ mod tests {
     fn codex_request_sends_system_prompt_as_leading_developer_item() {
         let config =
             OpenAICodexConfig::new("gpt-6.2-sol".to_string(), None, None, None, None, None);
-        let system = codex_system_prompt(Some("custom system"));
+        let system = codex_system_prompt(Some("custom system"), "fallback");
         let body = build_request_body(
             &codex_responses_config(&config),
             &[ChatMessage::user("hello")],

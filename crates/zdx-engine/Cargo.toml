@@ -38,11 +38,11 @@ tracing-subscriber.workspace = true
 tracing-appender.workspace = true
 url.workspace = true
 uuid.workspace = true
-zdx-assets.workspace = true
 zdx-providers.workspace = true
 zdx-tools.workspace = true
 zdx-types.workspace = true
 rusqlite = { version = "0.40.1", features = ["bundled"] }
+zdx-assets = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -51,9 +51,14 @@ libc.workspace = true
 # Exposes `test_support` (isolated ZDX_HOME guard) to other crates.
 # Without it, a test that reaches thread listing runs against the developer's
 # real ~/.zdx and can rebuild their live thread index.
-testing = []
+# Also registers the `zdx-assets` content on first use (`assets::bundled`), so
+# other crates' tests need no startup call. Only test builds pull that crate
+# in: the binary registers the assets itself, which keeps asset edits from
+# rebuilding this crate.
+testing = ["dep:zdx-assets"]
 
 [dev-dependencies]
+zdx-assets.workspace = true
 zdx-tools = { workspace = true, features = ["testing"] }
 bytes.workspace = true
 futures-util.workspace = true

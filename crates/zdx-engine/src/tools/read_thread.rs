@@ -9,7 +9,6 @@ use super::{ToolContext, ToolDefinition};
 use crate::core::events::ToolOutput;
 use crate::core::subagent::{ExecSubagentOptions, run_exec_subagent_with_cancel};
 use crate::core::thread_persistence as tp;
-use crate::prompts::READ_THREAD_PROMPT_TEMPLATE;
 use crate::zdx_context::build_zdx_context;
 
 /// Returns the tool definition for the read thread tool.
@@ -109,7 +108,8 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
 }
 
 fn build_read_thread_prompt(thread_content: &str, goal: &str, zdx_context: &str) -> String {
-    READ_THREAD_PROMPT_TEMPLATE
+    crate::assets::bundled()
+        .read_thread_prompt_template
         .replace("{{ZDX_CONTEXT}}", zdx_context)
         .replace("{{THREAD_CONTENT}}", thread_content)
         .replace("{{GOAL}}", goal)

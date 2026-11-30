@@ -21,8 +21,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
-use zdx_assets::BundledCommandAsset;
 
+use crate::assets::BundledFile;
 use crate::config::paths;
 
 /// Source location for a custom command.
@@ -106,7 +106,7 @@ pub fn load_custom_commands(cwd: &Path, builtin_names: &[&str]) -> LoadCustomCom
     for project_dir in command_dirs_for_cwd(cwd) {
         scan_dir(&project_dir, CustomCommandSource::Project, &mut state);
     }
-    load_bundled_commands(zdx_assets::bundled_command_assets(), &mut state);
+    load_bundled_commands(crate::assets::bundled().bundled_commands, &mut state);
 
     LoadCustomCommandsResult {
         commands: state.commands,
@@ -216,14 +216,14 @@ fn scan_dir(dir: &Path, source: CustomCommandSource, state: &mut LoadState) {
 /// silently (no warning) — bundled is the fallback layer. A bundled command
 /// that collides with a built-in name is also skipped silently because that
 /// would be a build-time mistake in this crate, not a user-facing condition.
-fn load_bundled_commands(assets: &[BundledCommandAsset], state: &mut LoadState) {
-    for asset in assets {
-        load_bundled_command(asset, state);
+fn load_bundled_commands(assets: &[BundledFile], state: &mut LoadState) {
+    for &(relative_path, bytes) in assets {
+        load_bundled_command(relative_path, bytes, state);
     }
 }
 
-fn load_bundled_command(asset: &BundledCommandAsset, state: &mut LoadState) {
-    let synthetic_path = PathBuf::from(format!("<bundled>/{}", asset.relative_path));
+fn load_bundled_command(relative_path: &str, bytes: &[u8], state: &mut LoadState) {
+    let synthetic_path = PathBuf::from(format!("<bundled>/{relative_path}"));
     let Some(name) = command_name_from_path(&synthetic_path) else {
         return;
     };
@@ -248,7 +248,7 @@ fn load_bundled_command(asset: &BundledCommandAsset, state: &mut LoadState) {
     }
     state.command_indices.insert(key, state.commands.len());
 
-    let raw = if let Ok(s) = std::str::from_utf8(asset.bytes) {
+    let raw = if let Ok(s) = std::str::from_utf8(bytes) {
         s.to_string()
     } else {
         state.warn(
@@ -802,15 +802,12 @@ mod tests {
 
     #[test]
     fn test_load_bundled_commands_appends_to_state() {
-        let assets: &[BundledCommandAsset] = &[
-            BundledCommandAsset {
-                relative_path: "ship.md",
-                bytes: b"---\ndescription: Ship it\n---\nDo the thing.\n",
-            },
-            BundledCommandAsset {
-                relative_path: "raw.md",
-                bytes: b"raw body without frontmatter",
-            },
+        let assets: &[BundledFile] = &[
+            (
+                "ship.md",
+                b"---\ndescription: Ship it\n---\nDo the thing.\n",
+            ),
+            ("raw.md", b"raw body without frontmatter"),
         ];
 
         let mut state = LoadState {
@@ -843,10 +840,7 @@ mod tests {
 
     #[test]
     fn test_load_bundled_commands_user_shadows_silently() {
-        let assets: &[BundledCommandAsset] = &[BundledCommandAsset {
-            relative_path: "plan.md",
-            bytes: b"bundled body",
-        }];
+        let assets: &[BundledFile] = &[("plan.md", b"bundled body")];
 
         let user = tempdir().unwrap();
         write_md(user.path(), "plan", "user body");
@@ -868,10 +862,7 @@ mod tests {
 
     #[test]
     fn test_load_bundled_commands_skips_builtin_collision_silently() {
-        let assets: &[BundledCommandAsset] = &[BundledCommandAsset {
-            relative_path: "quit.md",
-            bytes: b"bundled body",
-        }];
+        let assets: &[BundledFile] = &[("quit.md", b"bundled body")];
 
         let mut state = LoadState {
             commands: Vec::new(),
@@ -897,7 +888,7 @@ mod tests {
             command_indices: HashMap::new(),
             builtin_names: BUILTINS,
         };
-        load_bundled_commands(zdx_assets::bundled_command_assets(), &mut state);
+        load_bundled_commands(crate::assets::bundled().bundled_commands, &mut state);
 
         let names: HashSet<String> = state.commands.iter().map(|c| c.name.clone()).collect();
         for expected in ["plan", "investigate", "execute-plan", "review-loop"] {

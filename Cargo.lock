@@ -2605,6 +2605,7 @@ dependencies = [
  "toml_edit",
  "tracing",
  "wiremock",
+ "zdx-assets",
  "zdx-engine",
 ]
 
@@ -2670,7 +2671,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "zdx-assets",
  "zdx-tools",
  "zdx-types",
 ]

@@ -4,7 +4,7 @@ Scope: CLI argument parsing/router, subcommands, and interactive/exec mode entry
 
 ## Where things are
 
-- `src/main.rs`: binary entrypoint
+- `src/main.rs`: binary entrypoint; registers the `zdx-assets` content with the engine (`zdx_engine::assets::register`) first. It is the only crate that depends on `zdx-assets`, so an asset edit rebuilds only that crate and this one
 - `build.rs`: compile-time CLI version/build metadata
 - `src/cli/`: argument structs + command dispatch
 - `src/cli/commands/ask_media.rs`: one-shot media understanding (`zdx ask-media`) over `zdx_engine::media`

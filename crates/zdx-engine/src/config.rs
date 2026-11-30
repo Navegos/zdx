@@ -285,7 +285,7 @@ where
 /// This is embedded from `default_config.toml` at compile time.
 /// To update, edit `default_config.toml` directly.
 fn default_config_template() -> &'static str {
-    zdx_assets::DEFAULT_CONFIG_TOML
+    crate::assets::bundled().default_config_toml
 }
 
 /// Rejects the removed thinking keys with a message pointing at the model spec.
@@ -2820,7 +2820,7 @@ fn shipped_audio_table() -> &'static std::collections::BTreeMap<String, Provider
     static TABLE: std::sync::OnceLock<std::collections::BTreeMap<String, ProviderAudioConfig>> =
         std::sync::OnceLock::new();
     TABLE.get_or_init(|| {
-        toml::from_str(zdx_assets::AUDIO_PROVIDERS_TOML).unwrap_or_else(|err| {
+        toml::from_str(crate::assets::bundled().audio_providers_toml).unwrap_or_else(|err| {
             tracing::error!(%err, "Failed to parse embedded audio_providers.toml");
             std::collections::BTreeMap::new()
         })
