@@ -83,19 +83,6 @@ impl Thread {
         Self::new_with_root_path_and_source(root_path, None)
     }
 
-    /// Creates a new thread with a root path and handoff source.
-    ///
-    /// Use this when creating a thread from a `/handoff` command to record
-    /// the parent thread relationship.
-    ///
-    /// # Errors
-    /// Returns an error if the operation fails.
-    pub fn new_with_root_and_source(root: &Path, handoff_from: Option<String>) -> Result<Self> {
-        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        let root_path = Some(root.display().to_string());
-        Self::new_with_root_path_and_source(root_path, handoff_from)
-    }
-
     fn new_with_root_path_and_source(
         root_path: Option<String>,
         handoff_from: Option<String>,
@@ -1263,14 +1250,6 @@ pub(crate) fn read_latest_context_usage_at(path: &Path) -> Result<Option<LatestC
         }
     }
     Ok(None)
-}
-
-/// Extracts the root path from thread events (if present).
-pub fn extract_root_path_from_events(events: &[ThreadEvent]) -> Option<String> {
-    events.iter().find_map(|event| match event {
-        ThreadEvent::Meta { root_path, .. } => root_path.clone(),
-        _ => None,
-    })
 }
 
 /// Extracts the thread title from events (if present).

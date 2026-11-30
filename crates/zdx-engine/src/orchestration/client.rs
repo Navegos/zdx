@@ -3,7 +3,7 @@
 
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixStream as StdUnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -48,16 +48,10 @@ impl EngineClient {
         .then(Self::new)
     }
 
-    #[must_use]
-    pub fn at(socket: impl Into<PathBuf>) -> Self {
+    fn at(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
         }
-    }
-
-    #[must_use]
-    pub fn socket(&self) -> &Path {
-        &self.socket
     }
 
     fn connect_error(&self, err: std::io::Error) -> anyhow::Error {
@@ -106,8 +100,7 @@ impl EngineClient {
             .context("engine service closed the connection without a reply")
     }
 
-    /// Sends a request whose reply is a stream (`Submit` with a follow mode,
-    /// `Subscribe`).
+    /// Sends a request whose reply is a stream (`Submit` with a follow mode).
     ///
     /// # Errors
     /// Returns an error when the service is not reachable.
@@ -128,31 +121,12 @@ impl EngineClient {
 
     /// Managed workers, all or of one owner. Empty when the service is not
     /// reachable: callers show persisted lineage then.
-    pub async fn workers(&self, owner_thread_id: Option<&str>) -> Vec<WorkerSnapshot> {
-        let request = Request::Workers {
-            owner_thread_id: owner_thread_id.map(str::to_string),
-        };
-        workers_of(self.call(&request).await)
-    }
-
-    /// Blocking form of [`Self::workers`].
     #[must_use]
     pub fn workers_blocking(&self, owner_thread_id: Option<&str>) -> Vec<WorkerSnapshot> {
         let request = Request::Workers {
             owner_thread_id: owner_thread_id.map(str::to_string),
         };
         workers_of(self.request(&request))
-    }
-
-    /// One managed worker; `None` when unmanaged or the service is down.
-    pub async fn worker(&self, thread_id: &str) -> Option<WorkerSnapshot> {
-        let request = Request::Worker {
-            thread_id: thread_id.to_string(),
-        };
-        match self.call(&request).await {
-            Ok(Reply::Worker { worker }) => worker,
-            _ => None,
-        }
     }
 }
 
@@ -224,6 +198,6 @@ mod tests {
             err.to_string().contains("zdx service start engine"),
             "{err}"
         );
-        assert!(client.workers(None).await.is_empty());
+        assert!(client.workers_blocking(None).is_empty());
     }
 }

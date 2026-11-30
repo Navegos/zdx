@@ -5,7 +5,6 @@ use tokio::sync::Notify;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 static INTERRUPT_NOTIFY: OnceLock<Notify> = OnceLock::new();
-static RESTORE_HOOK: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 #[derive(Debug)]
 pub struct InterruptedError;
@@ -41,10 +40,6 @@ fn notify_waiters() {
 pub fn trigger_ctrl_c() {
     if INTERRUPTED.swap(true, Ordering::SeqCst) {
         // Second interrupt - force exit.
-        // Restore terminal first since process::exit() bypasses Drop handlers.
-        if let Some(hook) = RESTORE_HOOK.get() {
-            hook();
-        }
         std::process::exit(130);
     }
     notify_waiters();
@@ -68,14 +63,4 @@ pub async fn wait_for_interrupt() {
 /// Resets the interrupt flag.
 pub fn reset() {
     INTERRUPTED.store(false, Ordering::SeqCst);
-}
-
-/// Registers a restore hook called on the second Ctrl+C before exit.
-///
-/// Typically used by the TUI to restore terminal state.
-pub fn set_restore_hook<F>(hook: F)
-where
-    F: Fn() + Send + Sync + 'static,
-{
-    let _ = RESTORE_HOOK.set(Box::new(hook));
 }

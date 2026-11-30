@@ -32,8 +32,9 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 // Re-export path helpers and serde helpers from zdx-tools for backward compat
 pub use zdx_tools::{
-    ResolvedPath, ToolEnv, expand_env_vars, insert_file_path_fields, resolve_existing_path,
-    resolve_existing_path_in, resolve_input_path, resolve_path_against_root,
+    ResolvedPath, ToolEnv, expand_env_vars, insert_file_path_fields, mime_type_for_extension,
+    normalize_input_path, resolve_existing_path, resolve_existing_path_in, resolve_input_path,
+    resolve_path_against_root,
 };
 use zdx_types::events::AgentEvent;
 pub use zdx_types::{ToolDefinition, ToolResult, ToolResultBlock, ToolResultContent};

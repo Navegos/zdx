@@ -110,12 +110,14 @@ impl DeliveryItem {
         }
     }
 
+    #[cfg(test)]
     pub fn mark_sent(&mut self, message_id: Option<i64>) {
         self.status = DeliveryStatus::Sent;
         self.message_id = message_id;
         self.error = None;
     }
 
+    #[cfg(test)]
     pub fn mark_failed(&mut self, error: &str) {
         self.status = DeliveryStatus::Failed;
         self.error = Some(truncate(error));
@@ -210,6 +212,7 @@ impl DeliveryRecord {
     }
 
     /// Whether any item is not confirmed as delivered.
+    #[cfg(test)]
     #[must_use]
     pub fn has_problems(&self) -> bool {
         self.items.iter().any(DeliveryItem::is_problem)

@@ -227,8 +227,6 @@ fn canonical_for_hashed(
     if let Some(cached) = cached(source_sha256) {
         return Ok(cached);
     }
-    #[cfg(any(test, feature = "testing"))]
-    test_hooks::wait_while_paused(source_sha256);
     let made = normalize(source_sha256, bytes)?;
     if let Err(err) = store(&made) {
         tracing::warn!(error = %format!("{err:#}"), "Failed to cache canonical image copy");
@@ -283,7 +281,7 @@ impl Gate {
         Ok(Slot(self))
     }
 
-    #[cfg(any(test, feature = "testing"))]
+    #[cfg(test)]
     fn running(&self) -> usize {
         *self
             .running
@@ -301,59 +299,6 @@ impl Drop for Slot<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *running = running.saturating_sub(1);
         self.0.freed.notify_one();
-    }
-}
-
-/// Copies being made right now, across the process.
-#[cfg(any(test, feature = "testing"))]
-#[must_use]
-pub fn normalizations_running() -> usize {
-    NORMALIZATIONS.running()
-}
-
-/// Test-only pause: a normalization of a paused source holds its slot and
-/// waits, so tests can observe the slot limit and disconnects.
-#[cfg(any(test, feature = "testing"))]
-pub mod test_hooks {
-    use std::collections::HashSet;
-    use std::sync::{Condvar, Mutex};
-
-    static PAUSED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
-    static RESUMED: Condvar = Condvar::new();
-
-    /// Normalizations of `source_sha256` wait, holding their slot, until the
-    /// guard drops.
-    ///
-    /// # Panics
-    /// When a test holding the pause lock panicked.
-    #[must_use]
-    pub fn pause(source_sha256: &str) -> PauseGuard {
-        let key = source_sha256.to_ascii_lowercase();
-        PAUSED
-            .lock()
-            .unwrap()
-            .get_or_insert_with(HashSet::new)
-            .insert(key.clone());
-        PauseGuard(key)
-    }
-
-    pub struct PauseGuard(String);
-
-    impl Drop for PauseGuard {
-        fn drop(&mut self) {
-            if let Some(set) = PAUSED.lock().unwrap().as_mut() {
-                set.remove(&self.0);
-            }
-            RESUMED.notify_all();
-        }
-    }
-
-    pub(super) fn wait_while_paused(source_sha256: &str) {
-        let key = source_sha256.to_ascii_lowercase();
-        let mut paused = PAUSED.lock().unwrap();
-        while paused.as_ref().is_some_and(|set| set.contains(&key)) {
-            paused = RESUMED.wait(paused).unwrap();
-        }
     }
 }
 

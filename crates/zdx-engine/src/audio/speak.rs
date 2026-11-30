@@ -213,16 +213,6 @@ fn resolve_model(config: &Config, speech: &SpeechConfig) -> Result<Option<(Provi
     }))
 }
 
-/// Curated `provider:model` speech (TTS) options: one default per supported
-/// provider. No CLI or view exposes it yet.
-#[must_use]
-pub fn speech_model_options() -> Vec<String> {
-    SPEECH_PROVIDERS
-        .iter()
-        .map(|&kind| format!("{}:{}", kind.id(), default_model(kind)))
-        .collect()
-}
-
 fn default_model(provider: ProviderKind) -> &'static str {
     match provider {
         ProviderKind::Mistral => DEFAULT_MISTRAL_MODEL,
@@ -566,14 +556,6 @@ mod tests {
     fn default_model_and_voice_cover_xai() {
         assert_eq!(default_model(ProviderKind::Xai), "grok-tts");
         assert_eq!(default_voice(ProviderKind::Xai), "eve");
-    }
-
-    #[test]
-    fn speech_model_options_lists_each_provider_default() {
-        let opts = speech_model_options();
-        assert!(opts.contains(&"mistral:voxtral-mini-tts-latest".to_string()));
-        assert!(opts.contains(&"openai:gpt-4o-mini-tts".to_string()));
-        assert!(opts.iter().all(|o| o.contains(':')));
     }
 
     #[test]
