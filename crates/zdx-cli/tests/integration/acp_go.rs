@@ -305,23 +305,15 @@ impl Harness {
             init["result"]["agentCapabilities"]["promptCapabilities"]["embeddedContext"], true,
             "{init}"
         );
-        let id = editor
-            .request("session/new", json!({"cwd": root, "mcpServers": []}))
-            .await;
-        let (_, created) = editor.until(id).await;
-        let session = created["result"]["sessionId"]
-            .as_str()
-            .unwrap_or_else(|| panic!("{created}"))
-            .to_string();
         let server_uri = server.uri();
-        Self {
+        let mut harness = Self {
             _dir: dir,
             _server: server,
             _engine: engine,
             child,
             editor,
-            session,
-            config_options: created["result"]["configOptions"].clone(),
+            session: String::new(),
+            config_options: Value::Null,
             seen,
             root,
             zdx_home,
@@ -329,7 +321,32 @@ impl Harness {
             home,
             bin: bin.to_os_string(),
             server_uri,
-        }
+        };
+        harness.new_session().await;
+        harness
+    }
+
+    async fn new_session(&mut self) {
+        let id = self
+            .editor
+            .request("session/new", json!({"cwd": self.root, "mcpServers": []}))
+            .await;
+        let (_, created) = self.editor.until(id).await;
+        self.session = created["result"]["sessionId"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{created}"))
+            .to_string();
+        self.config_options = created["result"]["configOptions"].clone();
+    }
+
+    /// The next scenario on the same engine: a new `zdx acp` with a new
+    /// session, `a.txt` restored, and what the provider saw cleared. A new
+    /// `zdx acp` keeps late updates of the last scenario off its stdout.
+    async fn next_scenario(&mut self) {
+        self.restart_acp().await;
+        std::fs::write(self.root.join("a.txt"), "hello world\n").unwrap();
+        *self.seen.lock().unwrap() = Seen::default();
+        self.new_session().await;
     }
 
     /// Ends this `zdx acp` (stdin closed, as when the editor quits) and
@@ -455,17 +472,30 @@ fn go_bin() -> Option<std::ffi::OsString> {
 }
 
 /// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, a real `zdx acp`
-/// runs chat turns in a real engine service. An edit changes the file on
-/// disk and shows as a diff; `session/cancel` stops a running command and
-/// answers `cancelled`; the next prompt in the same session works.
+/// runs chat turns in a real engine service. The scenarios share one engine;
+/// each gets its own `zdx acp` and session. The model picker and title run
+/// first, so the provider sees only that scenario's title request.
 #[tokio::test]
-async fn test_real_acp_agent_edits_cancels_and_continues() {
+async fn test_real_acp_agent_end_to_end() {
     let Some(bin) = go_bin() else { return };
     let mut h = Harness::start(&bin).await;
+    picks_models_and_titles_the_thread(&mut h).await;
+    h.next_scenario().await;
     edit_cancel_and_continue(&mut h).await;
+    h.next_scenario().await;
+    acp_turns_get_the_acp_layer_and_chat_turns_keep_theirs(&mut h).await;
+    h.next_scenario().await;
+    sends_editor_context_and_whole_files_as_paths(&mut h).await;
+    h.next_scenario().await;
+    reopens_a_thread_after_a_restart(&mut h).await;
+    h.next_scenario().await;
+    shows_todos_as_the_plan(&mut h).await;
     h.finish().await;
 }
 
+/// An edit changes the file on disk and shows as a diff; `session/cancel`
+/// stops a running command and answers `cancelled`; the next prompt in the
+/// same session works.
 async fn edit_cancel_and_continue(h: &mut Harness) {
     // 1. An edit through the engine's own tool, on the file on disk.
     let (updates, done) = h.run("PROMPT-EDIT a.txt").await;
@@ -542,18 +572,15 @@ fn option_values(option: &Value) -> Vec<String> {
         .collect()
 }
 
-/// Opt-in: the model picker and the title, end to end. `session/new` shows
+/// The model picker and the title, end to end. `session/new` shows
 /// the root's models with the configured one current; a pick before the
 /// first prompt is the model the provider gets for that turn; a pick later
 /// applies from the next turn and is stored on the thread, not in the
 /// config; the first prompt gives the thread its generated title, which
 /// reaches the editor as `session_info_update` and is stored on the thread;
 /// each turn ends with the context window as `usage_update`.
-#[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn test_real_acp_agent_picks_models_and_titles_the_thread() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start(&bin).await;
+async fn picks_models_and_titles_the_thread(h: &mut Harness) {
     let model = option(&h.config_options, "model");
     assert_eq!(model["category"], "model", "{model}");
     assert_eq!(model["currentValue"], MOCK_MODEL, "{model}");
@@ -658,17 +685,13 @@ async fn test_real_acp_agent_picks_models_and_titles_the_thread() {
         !config.contains("haiku") && !config.contains("opus"),
         "the global config must not change: {config}"
     );
-    h.finish().await;
 }
 
-/// Opt-in: an ACP turn reaches the provider with the ACP instruction layer
+/// An ACP turn reaches the provider with the ACP instruction layer
 /// (saved files, no `<followups>` markup), the project's `AGENTS.md`, and
 /// the ordinary tools; a terminal chat turn on the same engine keeps the
 /// chat layer.
-#[tokio::test]
-async fn test_real_acp_turns_get_the_acp_layer_and_chat_turns_keep_theirs() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start(&bin).await;
+async fn acp_turns_get_the_acp_layer_and_chat_turns_keep_theirs(h: &mut Harness) {
     std::fs::write(
         h.root.join("AGENTS.md"),
         "# Project rules\n\nPROJECT-RULE-MARKER: run the checks.\n",
@@ -744,19 +767,15 @@ async fn test_real_acp_turns_get_the_acp_layer_and_chat_turns_keep_theirs() {
             .any(|l| l.contains("Turn started") && l.contains(&format!("kind=\"{kind}\"")))
     };
     assert!(started("acp") && started("chat"), "{logs}");
-    h.finish().await;
 }
 
-/// Opt-in: Zed's embedded context reaches the provider through a real
+/// Zed's embedded context reaches the provider through a real
 /// engine. A whole-file mention of a file on disk becomes its path only:
 /// neither the editor's copy nor the file's saved text is in the request.
 /// A line selection with an unsaved line, a terminal selection, and Branch
 /// Diff arrive as the editor's exact text (the root is no Git repository,
 /// so the diff cannot come from Git), and a `resource_link` as its path.
-#[tokio::test]
-async fn test_real_acp_sends_editor_context_and_whole_files_as_paths() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start(&bin).await;
+async fn sends_editor_context_and_whole_files_as_paths(h: &mut Harness) {
     std::fs::write(h.root.join("My Notes #1.md"), "SAVED-NOTES-BODY\n").unwrap();
     let file = |name: &str| {
         format!("file://{}/{name}", h.root.display())
@@ -807,7 +826,6 @@ async fn test_real_acp_sends_editor_context_and_whole_files_as_paths() {
             "{absent} reached the provider: {sent:?}"
         );
     }
-    h.finish().await;
 }
 
 /// The text blocks of an Anthropic message list, joined.
@@ -828,17 +846,14 @@ fn messages_text(messages: &Value) -> String {
         .join("\n")
 }
 
-/// Opt-in: a thread opened in one `zdx acp` is reopened with `session/load`
+/// A thread opened in one `zdx acp` is reopened with `session/load`
 /// in a new `zdx acp` on the same engine. Its history is replayed once and
 /// runs nothing, the title, model, and thinking level come back, the next
 /// prompt continues the same thread with the earlier turn in the request,
 /// and the stored root is unchanged. A wrong directory, a missing thread,
 /// and a thread of another root are refused.
-#[tokio::test]
 #[allow(clippy::too_many_lines)]
-async fn test_real_acp_agent_reopens_a_thread_after_a_restart() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start(&bin).await;
+async fn reopens_a_thread_after_a_restart(h: &mut Harness) {
     let opus = "anthropic:claude-opus-5-5";
     h.set_option("model", opus).await;
     h.set_option("thinking", "high").await;
@@ -1001,16 +1016,12 @@ async fn test_real_acp_agent_reopens_a_thread_after_a_restart() {
         files_before,
         "reopening and continuing writes no other thread"
     );
-    h.finish().await;
 }
 
-/// Opt-in: a real `todo_write` call reaches the editor as the ACP plan,
+/// A real `todo_write` call reaches the editor as the ACP plan,
 /// with the tool's validated list (labels trimmed, statuses mapped) and no
 /// tool card; reopening the thread restores that plan once.
-#[tokio::test]
-async fn test_real_acp_agent_shows_todos_as_the_plan() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start(&bin).await;
+async fn shows_todos_as_the_plan(h: &mut Harness) {
     let (updates, done) = h.run("PROMPT-TODO").await;
     assert_eq!(done["result"]["stopReason"], "end_turn", "{done}");
     let expected = json!([
@@ -1047,5 +1058,4 @@ async fn test_real_acp_agent_shows_todos_as_the_plan() {
         .collect();
     assert_eq!(plans.len(), 1, "{updates:?}");
     assert_eq!(plans[0]["entries"], expected);
-    h.finish().await;
 }

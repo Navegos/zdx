@@ -474,31 +474,30 @@ fn test_real_jobs_list_with_blocked_config() {
     }
 
     let _scheduler = fake_scheduler(&sb, &healthy, &sb.project);
-    // Three refreshes in a row: each answers in bounded time and leaves no
-    // lookup child behind, so none piles up.
-    for _ in 0..3 {
-        let start = Instant::now();
-        let stalled = list_from(&sb.project, Duration::from_secs(15));
-        assert!(
-            start.elapsed() < Duration::from_secs(9),
-            "{:?}",
-            start.elapsed()
-        );
-        assert_eq!(stalled["scheduler"]["status"], "unavailable", "{stalled}");
-        assert!(
-            stalled["scheduler"]["reason"]
-                .as_str()
-                .unwrap()
-                .contains("did not answer within"),
-            "{stalled}"
-        );
-        let job = &stalled["jobs"][0];
-        assert_eq!(job["name"], "daily", "{stalled}");
-        assert_eq!(job["status"], "scheduled", "{stalled}");
-        assert!(job["next_run_at"].is_string(), "{stalled}");
-        assert!(job["settings"].is_null(), "{stalled}");
-        assert_no_leftovers(&sb);
-    }
+    // A stalled lookup answers in bounded time and leaves no lookup child
+    // behind. Repeated refreshes are checked in the jobs program's own tests
+    // (`apps/shared/jobs/cli`).
+    let start = Instant::now();
+    let stalled = list_from(&sb.project, Duration::from_secs(15));
+    assert!(
+        start.elapsed() < Duration::from_secs(9),
+        "{:?}",
+        start.elapsed()
+    );
+    assert_eq!(stalled["scheduler"]["status"], "unavailable", "{stalled}");
+    assert!(
+        stalled["scheduler"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("did not answer within"),
+        "{stalled}"
+    );
+    let job = &stalled["jobs"][0];
+    assert_eq!(job["name"], "daily", "{stalled}");
+    assert_eq!(job["status"], "scheduled", "{stalled}");
+    assert!(job["next_run_at"].is_string(), "{stalled}");
+    assert!(job["settings"].is_null(), "{stalled}");
+    assert_no_leftovers(&sb);
 
     // Quit while a list waits: the monitor kills the group it started the
     // list in; the lookup child is in that group and dies with it.
