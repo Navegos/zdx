@@ -89,6 +89,20 @@ func TestUsageErrors(t *testing.T) {
 	}
 }
 
+// --help anywhere before `--` prints the usage, which lists every command
+// and flag; after `--` it is a target.
+func TestHelpPrintsUsage(t *testing.T) {
+	h, _ := host(t)
+	for _, args := range [][]string{{"--root", "/", "--help"}, {"--root", "/", "restart", "bot", "--help"}, {"--root", "/", "help"}} {
+		if r := run(h, args...); r.code != 0 || !strings.Contains(r.stdout, "restart [TARGET] [--force | --queue") || r.stderr != "" {
+			t.Fatalf("%v: %+v", args, r)
+		}
+	}
+	if r := run(h, "--root", "/", "stop", "--", "--help"); r.code != 1 || !strings.Contains(r.stderr, "unknown service '--help'") {
+		t.Fatal(r)
+	}
+}
+
 // A blocked restart or stop names the ways forward; restart-peers --json
 // answers a refusal as `blocked`, and a failed restart is an error.
 func TestRefusalsNameTheWaysForward(t *testing.T) {

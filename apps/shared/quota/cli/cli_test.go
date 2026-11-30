@@ -236,6 +236,13 @@ func TestReadsStoredAccountsReadOnly(t *testing.T) {
 	// A failed refresh leaves oauth.json untouched (checked above).
 }
 
+func TestHelpPrintsUsage(t *testing.T) {
+	code, out, errOut := runQuota(t, quota.Options{LookupEnv: env(t.TempDir(), nil)}, "--zdx-version", testVersion, "--help")
+	if code != 0 || !strings.Contains(out, "--json") || errOut != "" {
+		t.Fatalf("exit %d: %q %q", code, out, errOut)
+	}
+}
+
 func TestRejectsUnknownArguments(t *testing.T) {
 	code, _, errOut := runQuota(t, quota.Options{LookupEnv: env(t.TempDir(), nil)}, "--zdx-version", testVersion, "extra")
 	if code != 2 || !strings.Contains(errOut, "unexpected argument") {

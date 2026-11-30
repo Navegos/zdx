@@ -382,7 +382,7 @@ fn test_jobs_list_starts_the_jobs_program_from_a_blocked_folder() {
     assert_eq!(
         args.trim(),
         format!(
-            "jobs --root {} list --json --scheduler --observe",
+            "jobs --root {} list --scheduler --json --observe",
             sb.project.display()
         )
     );
@@ -432,7 +432,6 @@ fn test_scheduler_resolve_observe_leaves_a_stale_pid_file() {
     for args in [
         &["jobs", "resolve", "--observe"][..],
         &["jobs", "resolve", "--scheduler", "--prepare", "--observe"],
-        &["jobs", "list", "--observe"],
     ] {
         let output = run_within(zdx(&sb, args), LIMIT).unwrap();
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");

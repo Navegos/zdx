@@ -1,7 +1,8 @@
 //! `zdx service`: the Go service lifecycle (`zdx-go service`,
 //! `apps/shared/service`), which manages the `bot`, `scheduler`, and
 //! `engine` launchd services. This command only starts it in its own place
-//! (see `go_program`) with the parsed subcommand and flags.
+//! (see `go_program`) with its arguments unchanged: the Go program parses
+//! them and prints their help.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -21,7 +22,7 @@ pub const SERVICE: GoProgram = GoProgram {
 /// # Errors
 /// Returns an error, before anything runs, when the program is missing, is
 /// not an absolute path, or is this binary; or when the exec fails.
-pub fn delegate(root: &Path, args: Vec<OsString>) -> Result<()> {
+pub fn delegate(root: &Path, args: &[OsString]) -> Result<()> {
     let (mut command, program) = SERVICE.command(root)?;
     command.args(args);
     go_program::exec(command, &program)

@@ -1,8 +1,10 @@
 // Package cli is `zdx-go jobs`, the jobs program: every `zdx jobs`
 // subcommand except `history` (and the internal `attempt` and `resolve`)
-// execs it (crates/zdx-cli/src/cli/commands/go_program.rs). It owns job files, the
-// scheduler, and run bookkeeping (package jobs); it runs Rust `zdx` for
-// each attempt's agent and for settings resolution.
+// execs it with its arguments unchanged
+// (crates/zdx-cli/src/cli/commands/go_program.rs), so the flags and their
+// help are defined here only. It owns job files, the scheduler, and run
+// bookkeeping (package jobs); it runs Rust `zdx` for each attempt's agent
+// and for settings resolution.
 //
 // Usage: zdx-go jobs [--root ROOT] [--system-prompt TEXT] [--no-thread]
 // [--thread ID] [--zdx PATH] <list|validate|scheduler|runs|set-model|run> ARGS
@@ -33,6 +35,50 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/quota"
 	"github.com/tallesborges/zdx/apps/shared/version"
 )
+
+const usage = `usage: zdx jobs <command> [ARGS]
+
+  list [--json] [--scheduler [--observe] | --archived]
+      List jobs with their schedule, status, next run, and last outcome.
+      --json        Output JSON with schedule, status, and declared and
+                    resolved root/model per job
+      --scheduler   Resolve settings the way the scheduler does (its root
+                    and config), instead of for this process's --root
+      --observe     With --scheduler: change nothing while finding the
+                    scheduler (a stale PID file is reported as stopped)
+      --archived    List archived once jobs with their final outcome,
+                    newest first
+  validate
+      Validate job files.
+  scheduler [--poll-interval-secs N]
+      Run the jobs scheduler. N is the longest wait between checks, in
+      seconds (default 30, minimum 1); it also wakes when a job is due.
+  runs [NAME] [--date YYYY-MM-DD] [--date-start YYYY-MM-DD]
+       [--date-end YYYY-MM-DD] [--json]
+      Show job run history, filtered by job and finished date.
+  set-model NAME (SPEC | --clear)
+      Set or clear the model of one job file; other keys, comments, and the
+      prompt stay unchanged. SPEC is provider[@account]:model[@thinking][@fast].
+  run NAME [--keep]
+      Run one job by name (file stem). A once job is consumed: it does not
+      run again at run_at, and its file is archived. --keep runs a once job
+      as a test: its scheduled run stays pending.
+
+zdx runs history itself: zdx jobs history --help.`
+
+// wantsHelp reports whether args ask for help: -h or --help before any
+// "--".
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "--help":
+			return true
+		}
+	}
+	return false
+}
 
 // Main runs `zdx-go jobs ARGS` and returns the exit code.
 func Main(args []string) int {
@@ -69,10 +115,18 @@ type app struct {
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
+	if wantsHelp(args) {
+		fmt.Fprintln(stdout, usage)
+		return 0
+	}
 	g, rest, err := parseGlobals(args)
 	if err != nil {
 		fmt.Fprintln(stderr, "zdx-go jobs:", err)
 		return 2
+	}
+	if len(rest) > 0 && rest[0] == "help" {
+		fmt.Fprintln(stdout, usage)
+		return 0
 	}
 	if len(rest) == 0 {
 		fmt.Fprintln(stderr, "zdx-go jobs: missing subcommand (list, validate, scheduler, runs, set-model, run)")
@@ -785,7 +839,7 @@ func (a *app) setModel(args []string) error {
 		spec = &f.pos[1]
 	case len(f.pos) == 1 && f.bools["clear"]:
 	default:
-		return errors.New("pass either a model spec or --clear")
+		return usagef("pass either a model spec or --clear")
 	}
 	job, err := jobs.LoadByName(a.home, name)
 	if err != nil {
