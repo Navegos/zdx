@@ -13,8 +13,6 @@ use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 use zdx_types::ProviderError;
 
-use crate::oauth::muse_code as oauth_muse_code;
-
 /// Audio container formats `ask_media` can name for a provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioFormat {
@@ -238,10 +236,8 @@ pub async fn ask_audio(route: AudioRoute<'_>, question: AudioQuestion<'_>) -> Re
             let api_key = crate::muse_code::resolve_api_key(account)?;
             match send(&http, label, base_url, &api_key, &body).await {
                 Err(error) if is_credential_rejection(&error) => {
-                    let refreshed = oauth_muse_code::remint_rejected_key(account, &api_key)
-                        .await
-                        .context("Muse Code key was rejected and could not be re-minted")?;
-                    send(&http, label, base_url, &refreshed.access, &body).await
+                    let refreshed = crate::muse_code::remint_key(account, &api_key).await?;
+                    send(&http, label, base_url, &refreshed, &body).await
                 }
                 other => other,
             }

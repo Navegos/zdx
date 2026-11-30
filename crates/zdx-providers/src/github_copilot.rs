@@ -8,9 +8,9 @@
 //! - Everything else (Gemini, Kimi, ...): Chat Completions at
 //!   `{base}/chat/completions`.
 //!
-//! The bearer is the short-lived Copilot token from
-//! [`crate::oauth::github_copilot`], exchanged again from the stored GitHub
-//! token when it expires. The base URL comes from that token (`proxy-ep`),
+//! The bearer is the short-lived Copilot token stored by `zdx login
+//! --github-copilot`, exchanged again from the stored GitHub token by the Go
+//! OAuth helper ([`crate::oauth::fresh_credentials`]) when it expires. The base URL comes from that token (`proxy-ep`),
 //! unless `GITHUB_COPILOT_BASE_URL` or the config `base_url` overrides it.
 //!
 //! Every request carries VS Code Copilot Chat's identity headers plus
@@ -21,13 +21,12 @@
 //! `packages/ai/src/providers/github-copilot.ts` and
 //! `packages/ai/src/api/github-copilot-headers.ts`).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_types::{ToolDefinition, ToolResultBlock, ToolResultContent};
 
 use crate::anthropic::api::{AnthropicClient, AnthropicConfig};
 use crate::anthropic::types::EffortLevel as AnthropicEffortLevel;
-use crate::oauth::github_copilot as oauth_copilot;
 use crate::openai::chat_completions::{OpenAIChatCompletionsClient, OpenAIChatCompletionsConfig};
 use crate::openai::responses::{ResponsesConfig, send_responses_stream};
 use crate::shared::merge_system_prompt;
@@ -35,6 +34,51 @@ use crate::{ChatContentBlock, ChatMessage, MessageContent, ProviderKind, Provide
 
 /// Request label for logs.
 const CLIENT_LABEL: &str = "github-copilot";
+/// Provider key in the OAuth cache.
+const PROVIDER_KEY: &str = "github-copilot";
+
+/// Fallback API host when the Copilot token carries no `proxy-ep`.
+pub const DEFAULT_API_BASE_URL: &str = "https://api.individual.githubcopilot.com";
+
+/// VS Code Copilot Chat identity, sent on every Copilot request. Keep it in
+/// step with `apps/shared/oauth/copilot.go`, which sends it on the token
+/// exchange and the quota read.
+const USER_AGENT: &str = "GitHubCopilotChat/0.35.0";
+const EDITOR_VERSION: &str = "vscode/1.107.0";
+const EDITOR_PLUGIN_VERSION: &str = "copilot-chat/0.35.0";
+const INTEGRATION_ID: &str = "vscode-chat";
+
+/// The editor identity headers every Copilot API request carries.
+fn identity_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert("user-agent", HeaderValue::from_static(USER_AGENT));
+    headers.insert("editor-version", HeaderValue::from_static(EDITOR_VERSION));
+    headers.insert(
+        "editor-plugin-version",
+        HeaderValue::from_static(EDITOR_PLUGIN_VERSION),
+    );
+    headers.insert(
+        "copilot-integration-id",
+        HeaderValue::from_static(INTEGRATION_ID),
+    );
+    headers
+}
+
+/// The account's API base URL, read from the Copilot token: a `;`-separated
+/// list whose `proxy-ep=proxy.X` names host `api.X`.
+fn api_base_url(copilot_token: &str) -> Option<String> {
+    let host = copilot_token
+        .split(';')
+        .find_map(|field| field.trim().strip_prefix("proxy-ep="))?
+        .trim();
+    if host.is_empty() || host.contains(['/', ':', ' ']) {
+        return None;
+    }
+    let host = host
+        .strip_prefix("proxy.")
+        .map_or_else(|| host.to_string(), |rest| format!("api.{rest}"));
+    Some(format!("https://{host}"))
+}
 const RESPONSES_PATH: &str = "/responses";
 
 /// Wire API Copilot serves a model on, in the registry's `api` vocabulary.
@@ -98,22 +142,9 @@ pub fn api_for_model(model: &str) -> CopilotApi {
 /// # Errors
 /// Returns an error if no credentials are stored or the exchange fails.
 pub async fn resolve_access_token(account: Option<&str>) -> Result<String> {
-    let creds = oauth_copilot::load_credentials(account)?.ok_or_else(|| {
-        anyhow::anyhow!("No GitHub Copilot credentials found. Run `zdx login --github-copilot`.")
-    })?;
-
-    let creds = if creds.is_expired() {
-        crate::oauth::refresh_locked(
-            oauth_copilot::PROVIDER_KEY,
-            account,
-            |github_token| async move { oauth_copilot::refresh_token(&github_token).await },
-        )
-        .await
-        .context("Failed to refresh the GitHub Copilot token")?
-    } else {
-        creds
-    };
-
+    let creds =
+        crate::oauth::fresh_credentials(PROVIDER_KEY, account, "GitHub Copilot", "github-copilot")
+            .await?;
     Ok(creds.access)
 }
 
@@ -160,7 +191,7 @@ fn has_images(messages: &[ChatMessage]) -> bool {
 /// Identity and per-request headers for one Copilot call. Authorization is
 /// set by the route.
 fn request_headers(messages: &[ChatMessage]) -> HeaderMap {
-    let mut headers = oauth_copilot::identity_headers();
+    let mut headers = identity_headers();
     headers.insert("x-initiator", HeaderValue::from_static(initiator(messages)));
     headers.insert(
         "openai-intent",
@@ -339,10 +370,10 @@ impl GithubCopilotClient {
 /// `proxy-ep`, then the individual-plan default. Reading the stored token
 /// here is a cheap file read; a missing login surfaces on the first request.
 fn resolve_base_url(config_base_url: Option<&str>, account: Option<&str>) -> Result<String> {
-    let from_token = oauth_copilot::load_credentials(account)
+    let from_token = crate::oauth::load_credentials(PROVIDER_KEY, account)
         .ok()
         .flatten()
-        .and_then(|creds| oauth_copilot::api_base_url(&creds.access));
+        .and_then(|creds| api_base_url(&creds.access));
     crate::shared::resolve_base_url(
         config_base_url,
         ProviderKind::GithubCopilot
@@ -401,6 +432,19 @@ mod tests {
     use zdx_types::{ToolResult, ToolResultBlock, ToolResultContent};
 
     use super::*;
+
+    #[test]
+    fn base_url_comes_from_the_token_proxy_endpoint() {
+        let token =
+            "tid=abc;exp=1700000000;sku=plus;proxy-ep=proxy.individual.githubcopilot.com;st=dotcom";
+        assert_eq!(
+            api_base_url(token).as_deref(),
+            Some("https://api.individual.githubcopilot.com")
+        );
+        assert_eq!(api_base_url("tid=1;exp=2"), None);
+        assert_eq!(api_base_url("proxy-ep="), None);
+        assert_eq!(api_base_url("proxy-ep=evil.example/path"), None);
+    }
 
     #[test]
     fn models_route_to_the_api_copilot_serves_them_on() {

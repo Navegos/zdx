@@ -1,6 +1,6 @@
 //! Claude CLI (Anthropic OAuth) provider.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use zdx_types::ToolDefinition;
 
 use super::shared::{
@@ -10,9 +10,11 @@ use super::shared::{
 };
 use super::types::{EffortLevel, StreamingMessagesRequest};
 use crate::cache::PromptCacheTtl;
-use crate::oauth::claude_cli as oauth_claude_cli;
+use crate::oauth::OAuthCredentials;
 use crate::shared::{ChatMessage, ProviderStream};
 
+/// Provider key for Claude CLI in the OAuth cache.
+const PROVIDER_KEY: &str = "claude-cli";
 const API_VERSION: &str = "2023-06-01";
 const BETA_HEADER: &str = "claude-code-20250219,oauth-2025-04-20";
 const CLAUDE_CODE_SYSTEM_PROMPT: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
@@ -89,35 +91,9 @@ impl ClaudeCliConfig {
 /// Resolves OAuth credentials for an account, refreshing if expired.
 ///
 /// # Errors
-/// Returns an error if the operation fails.
-pub async fn resolve_credentials(
-    account: Option<&str>,
-) -> Result<oauth_claude_cli::ClaudeCliCredentials> {
-    let creds = oauth_claude_cli::load_credentials(account)?.ok_or_else(|| {
-        let hint = account.map_or_else(
-            || "zdx login --claude-cli".to_string(),
-            |name| format!("zdx login --claude-cli --account {name}"),
-        );
-        anyhow::anyhow!("No Claude CLI OAuth credentials found. Run '{hint}' to authenticate.")
-    })?;
-
-    let creds = if creds.is_expired() {
-        crate::oauth::refresh_locked(
-            oauth_claude_cli::PROVIDER_KEY,
-            account,
-            |refresh| async move { oauth_claude_cli::refresh_token(&refresh).await },
-        )
-        .await
-        .context("Failed to refresh Claude CLI OAuth token")?
-    } else {
-        creds
-    };
-
-    Ok(oauth_claude_cli::ClaudeCliCredentials {
-        access: creds.access,
-        refresh: creds.refresh,
-        expires: creds.expires,
-    })
+/// Returns an error if no credentials are stored or the refresh fails.
+pub async fn resolve_credentials(account: Option<&str>) -> Result<OAuthCredentials> {
+    crate::oauth::fresh_credentials(PROVIDER_KEY, account, "Claude CLI", "claude-cli").await
 }
 
 /// Claude CLI API client.

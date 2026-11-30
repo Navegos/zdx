@@ -11,6 +11,7 @@ pub mod edit;
 pub mod fetch_webpage;
 pub mod file_lock;
 pub mod glob;
+pub mod go_helper;
 pub mod grep;
 pub mod media;
 mod parallel;

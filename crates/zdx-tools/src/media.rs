@@ -3,21 +3,17 @@
 //! and from providers; it never decodes, resizes, crops, orients, draws on,
 //! or re-encodes pixels itself.
 //!
-//! Each call starts `zdx-go media`, writes one JSON request on its stdin,
-//! and reads one JSON reply. The program is `$ZDX_GO` (an absolute path),
-//! else the `zdx-go` next to this executable (the pair a deploy or an engine
-//! generation installs together), else `~/.local/bin/zdx-go`; it needs no
-//! network, root, or running service. Only image paths start it,
-//! so text-only runs never need it. A missing or mismatched helper is a
-//! clear [`MediaError::Unavailable`], never a silent pass-through.
-
-use std::io::Write as _;
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+//! Each call runs `zdx-go media` through [`crate::go_helper`] (one JSON
+//! request on stdin, one JSON reply); it needs no network, root, or running
+//! service. Only image paths start it, so text-only runs never need it. A
+//! missing or mismatched helper is a clear [`MediaError::Unavailable`],
+//! never a silent pass-through.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
+
+use crate::go_helper::{self, HelperError};
 
 /// Maximum pixel length of either edge of an image sent to a provider.
 ///
@@ -36,9 +32,6 @@ pub const MAX_PROVIDER_IMAGE_BYTES: usize = 3_932_160; // 3.75 MiB
 
 /// The request and reply version of `zdx-go media` (its `cli.Protocol`).
 const PROTOCOL: u64 = 1;
-
-/// Environment variable naming the `zdx-go` binary (absolute path).
-const PROGRAM_ENV: &str = "ZDX_GO";
 
 /// Why the helper gave no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,102 +65,36 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
-/// The helper program: `$ZDX_GO`, else the `zdx-go` next to this executable
-/// (its pair: `~/.local/bin`, or an engine generation's directory), else
-/// `~/.local/bin/zdx-go`.
-fn program() -> Result<PathBuf, MediaError> {
-    let sibling = || {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.join("zdx-go")))
-            .filter(|path| path.is_file())
-    };
-    let program = match std::env::var_os(PROGRAM_ENV) {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => sibling().unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map_or_else(|| PathBuf::from("."), PathBuf::from)
-                .join(".local/bin/zdx-go")
-        }),
-    };
-    if !program.is_absolute() {
-        return Err(MediaError::Unavailable(format!(
-            "{PROGRAM_ENV} must be an absolute path to a zdx-go binary (got {})",
-            program.display()
-        )));
+impl From<HelperError> for MediaError {
+    fn from(err: HelperError) -> Self {
+        match err {
+            HelperError::Unavailable(message) => Self::Unavailable(message),
+            HelperError::Refused(error) => {
+                let text = |key: &str| error[key].as_str().unwrap_or_default().to_string();
+                let number = |key: &str| error[key].as_u64().unwrap_or_default();
+                Self::Failed(Refusal {
+                    code: text("code"),
+                    message: text("message"),
+                    what: text("what"),
+                    width: u32::try_from(number("width")).unwrap_or(u32::MAX),
+                    height: u32::try_from(number("height")).unwrap_or(u32::MAX),
+                    note: usize::try_from(number("note")).unwrap_or(usize::MAX),
+                })
+            }
+        }
     }
-    if !program.is_file() {
-        return Err(MediaError::Unavailable(format!(
-            "zdx-go not found at {}: local image processing needs it. Build and install it with `just go-install`, or set {PROGRAM_ENV} to a zdx-go binary",
-            program.display()
-        )));
-    }
-    Ok(program)
 }
 
 /// Runs one request and returns the reply object (without `error`).
 fn call(request: Value) -> Result<Value, MediaError> {
-    call_at(&program()?, request)
-}
-
-fn call_at(program: &std::path::Path, mut request: Value) -> Result<Value, MediaError> {
-    request["protocol"] = json!(PROTOCOL);
-    let line = serde_json::to_vec(&request)
-        .map_err(|err| MediaError::Unavailable(format!("encode the media request: {err}")))?;
-    let unavailable = |what: &str, err: &dyn std::fmt::Display| -> MediaError {
-        MediaError::Unavailable(format!("{what} {} media: {err}", program.display()))
-    };
-    let mut child = Command::new(program)
-        .arg("media")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| unavailable("start", &err))?;
-    let stdin = child.stdin.take();
-    // Written from a thread: the helper may answer (and fill stdout) before
-    // it has read a large request to the end.
-    let writer = std::thread::spawn(move || -> std::io::Result<()> {
-        if let Some(mut stdin) = stdin {
-            stdin.write_all(&line)?;
-        }
-        Ok(())
-    });
-    let output = child
-        .wait_with_output()
-        .map_err(|err| unavailable("run", &err))?;
-    let written = writer.join();
-    let reply: Option<Value> = serde_json::from_slice(&output.stdout).ok();
-    let Some(reply) = reply.filter(|reply| reply["protocol"] == json!(PROTOCOL)) else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        // The first line: an older zdx-go follows its error with its usage.
-        let detail = stderr.trim().lines().next().unwrap_or_default();
-        let detail = if detail.is_empty() {
-            match written {
-                Ok(Err(err)) => format!("writing the request failed: {err}"),
-                _ => format!("{} without a protocol {PROTOCOL} reply", output.status),
-            }
-        } else {
-            detail.to_string()
-        };
-        return Err(MediaError::Unavailable(format!(
-            "{} media gave no usable answer (is it from another build?): {detail}",
-            program.display()
-        )));
-    };
-    if let Some(error) = reply.get("error") {
-        let text = |key: &str| error[key].as_str().unwrap_or_default().to_string();
-        let number = |key: &str| error[key].as_u64().unwrap_or_default();
-        return Err(MediaError::Failed(Refusal {
-            code: text("code"),
-            message: text("message"),
-            what: text("what"),
-            width: u32::try_from(number("width")).unwrap_or(u32::MAX),
-            height: u32::try_from(number("height")).unwrap_or(u32::MAX),
-            note: usize::try_from(number("note")).unwrap_or(usize::MAX),
-        }));
-    }
-    Ok(reply)
+    let program = go_helper::program("local image processing needs it")?;
+    Ok(go_helper::call(
+        &program,
+        &["media"],
+        &[],
+        PROTOCOL,
+        request,
+    )?)
 }
 
 fn bytes_field(value: &Value, key: &str) -> Result<Vec<u8>, MediaError> {
@@ -438,25 +365,13 @@ pub fn marks(
         .collect()
 }
 
-/// Whether tests may run the real helper: `ZDX_GO` names a built `zdx-go`
-/// (`just test-go` sets it). Tests that need pixels return early without it,
-/// so the Rust build and `cargo test` need no Go, unless
-/// `ZDX_GO_TEST_REQUIRED` is set (`just test-go`, `just ci`): then a missing
-/// helper fails the test, so a gate never passes by skipping it.
+/// Whether tests may run the real helper ([`go_helper::available_for_tests`]).
 ///
 /// # Panics
 /// When the helper is missing and `ZDX_GO_TEST_REQUIRED` is set.
 #[must_use]
 pub fn helper_for_tests() -> bool {
-    let available = std::env::var_os(PROGRAM_ENV).is_some() && program().is_ok();
-    if !available {
-        assert!(
-            std::env::var_os("ZDX_GO_TEST_REQUIRED").is_none_or(|v| v.is_empty()),
-            "{PROGRAM_ENV} does not name a built zdx-go (ZDX_GO_TEST_REQUIRED is set)"
-        );
-        eprintln!("skipped: set {PROGRAM_ENV} to a built zdx-go to run image tests");
-    }
-    available
+    go_helper::available_for_tests()
 }
 
 #[cfg(all(test, unix))]
@@ -465,30 +380,11 @@ mod tests {
 
     use super::*;
 
-    fn script(dir: &std::path::Path, body: &str) -> PathBuf {
+    fn script(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
         let path = dir.join("fake-zdx-go");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
-    }
-
-    #[test]
-    fn a_helper_without_a_protocol_reply_is_unavailable_and_says_why() {
-        let dir = tempfile::tempdir().unwrap();
-        let program = script(
-            dir.path(),
-            "cat >/dev/null; echo 'unknown command \"media\"' >&2; exit 2",
-        );
-        let Err(MediaError::Unavailable(message)) = call_at(&program, json!({"op": "fit"})) else {
-            panic!("expected Unavailable");
-        };
-        assert!(message.contains("unknown command"), "{message}");
-
-        let other = script(dir.path(), r#"cat >/dev/null; echo '{"protocol":2}'"#);
-        assert!(matches!(
-            call_at(&other, json!({"op": "fit"})),
-            Err(MediaError::Unavailable(_))
-        ));
     }
 
     #[test]
@@ -498,7 +394,14 @@ mod tests {
             dir.path(),
             r#"cat >/dev/null; echo '{"protocol":1,"error":{"code":"too_many_pixels","message":"no","width":9,"height":7}}'"#,
         );
-        let Err(MediaError::Failed(refusal)) = call_at(&program, json!({"op": "canonical"})) else {
+        let reply = go_helper::call(
+            &program,
+            &["media"],
+            &[],
+            PROTOCOL,
+            json!({"op": "canonical"}),
+        );
+        let Err(MediaError::Failed(refusal)) = reply.map_err(MediaError::from) else {
             panic!("expected a refusal");
         };
         assert_eq!(

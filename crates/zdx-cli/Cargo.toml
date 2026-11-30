@@ -19,7 +19,6 @@ zdx-engine = { path = "../zdx-engine" }
 anyhow.workspace = true
 chrono.workspace = true
 clap = { workspace = true, features = ["env"] }
-open.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -28,8 +27,6 @@ tokio.workspace = true
 tracing.workspace = true
 toml.workspace = true
 toml_edit.workspace = true
-url.workspace = true
-uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Keeping the job lock descriptor out of an attempt's child processes; tests

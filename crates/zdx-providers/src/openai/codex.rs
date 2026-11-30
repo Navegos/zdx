@@ -1,13 +1,10 @@
 //! `OpenAI` Codex (`ChatGPT` OAuth) provider.
 
-use anyhow::{Context, Result};
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_assets::IDENTITY_PROMPT_TEMPLATE;
 use zdx_types::{TextVerbosity, ToolDefinition};
 
-use crate::oauth::openai_codex as oauth_codex;
 use crate::openai::responses::{ResponsesConfig, send_responses_stream};
 use crate::{ProviderKind, ProviderStream};
 
@@ -58,57 +55,31 @@ impl OpenAICodexConfig {
     }
 }
 
+/// The account's access token and `ChatGPT` account id.
+pub struct OpenAICodexCredentials {
+    pub access: String,
+    pub account_id: String,
+}
+
 /// Resolves OAuth credentials, refreshing if expired.
 ///
 /// # Errors
-/// Returns an error if the operation fails.
-pub async fn resolve_credentials(
-    account: Option<&str>,
-) -> Result<oauth_codex::OpenAICodexCredentials> {
-    let mut creds = oauth_codex::load_credentials(account)?
-        .ok_or_else(|| anyhow::anyhow!("No OpenAI Codex OAuth credentials found"))?;
-
-    if creds.is_expired() {
-        creds = crate::oauth::refresh_locked(
-            oauth_codex::PROVIDER_KEY,
-            account,
-            |refresh| async move { oauth_codex::refresh_token(&refresh).await },
+/// Returns an error if no credentials are stored, the refresh fails, or the
+/// stored credentials carry no `ChatGPT` account id.
+pub async fn resolve_credentials(account: Option<&str>) -> Result<OpenAICodexCredentials> {
+    let creds =
+        crate::oauth::fresh_credentials("openai-codex", account, "OpenAI Codex", "openai-codex")
+            .await?;
+    let account_id = creds.account_id.ok_or_else(|| {
+        anyhow::anyhow!(
+            "The OpenAI Codex credentials carry no ChatGPT account id. Run '{}' again.",
+            crate::oauth::login_hint("openai-codex", account)
         )
-        .await
-        .context("Failed to refresh OpenAI Codex OAuth token")?;
-    }
-
-    let account_id = if let Some(id) = creds.account_id.clone() {
-        id
-    } else {
-        let id = decode_account_id(&creds.access)
-            .ok_or_else(|| anyhow::anyhow!("Failed to extract account_id from token"))?;
-        creds.account_id = Some(id.clone());
-        oauth_codex::save_credentials(account, &creds)?;
-        id
-    };
-
-    Ok(oauth_codex::OpenAICodexCredentials {
+    })?;
+    Ok(OpenAICodexCredentials {
         access: creds.access,
-        refresh: creds.refresh,
-        expires: creds.expires,
         account_id,
     })
-}
-
-fn decode_account_id(token: &str) -> Option<String> {
-    let parts: Vec<&str> = token.split('.').collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let payload = parts[1];
-    let decoded = URL_SAFE_NO_PAD.decode(payload).ok()?;
-    let json: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
-    let claim = json.get(oauth_codex::JWT_CLAIM_PATH)?;
-    claim
-        .get("chatgpt_account_id")
-        .and_then(|v| v.as_str())
-        .map(std::string::ToString::to_string)
 }
 
 pub struct OpenAICodexClient {

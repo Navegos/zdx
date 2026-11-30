@@ -424,7 +424,7 @@ impl ProviderKind {
                 label: "GitHub Copilot",
                 // The Copilot token comes from GitHub device-flow login.
                 api_key_env: None,
-                base_url: crate::oauth::github_copilot::DEFAULT_API_BASE_URL,
+                base_url: crate::github_copilot::DEFAULT_API_BASE_URL,
                 base_url_env: Some("GITHUB_COPILOT_BASE_URL"),
                 supports_oauth: true,
                 is_subscription: true,

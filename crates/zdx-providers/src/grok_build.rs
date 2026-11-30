@@ -10,12 +10,11 @@
 //! subscription. The proxy rejects requests without Grok CLI client headers, or
 //! with a client version below its minimum, with HTTP 426.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_types::ToolDefinition;
 use zdx_types::config::ThinkingLevel;
 
-use crate::oauth::grok_build as oauth_grok_build;
 use crate::openai::responses::{ResponsesConfig, send_responses_stream};
 use crate::shared::merge_system_prompt;
 use crate::{ChatMessage, ProviderKind, ProviderStream};
@@ -32,27 +31,13 @@ fn reasoning_effort_from_thinking_level(level: ThinkingLevel) -> &'static str {
     }
 }
 
-/// Resolves the OAuth access token, refreshing (and persisting) if expired.
+/// Resolves the OAuth access token, refreshing if expired.
 ///
 /// # Errors
 /// Returns an error if no credentials are stored or the refresh fails.
 pub async fn resolve_access_token(account: Option<&str>) -> Result<String> {
-    let creds = oauth_grok_build::load_credentials(account)?.ok_or_else(|| {
-        anyhow::anyhow!("No Grok Build OAuth credentials found. Run `zdx login --grok-build`.")
-    })?;
-
-    let creds = if creds.is_expired() {
-        crate::oauth::refresh_locked(
-            oauth_grok_build::PROVIDER_KEY,
-            account,
-            |refresh| async move { oauth_grok_build::refresh_token(&refresh).await },
-        )
-        .await
-        .context("Failed to refresh Grok Build OAuth token")?
-    } else {
-        creds
-    };
-
+    let creds =
+        crate::oauth::fresh_credentials("grok-build", account, "Grok Build", "grok-build").await?;
     Ok(creds.access)
 }
 

@@ -28,24 +28,38 @@ use reqwest::header::{HeaderMap, HeaderValue};
 use zdx_types::{ProviderError, ToolDefinition};
 
 use crate::meta::{reasoning_effort_from_thinking_level, responses_config};
-use crate::oauth::muse_code as oauth_muse_code;
 use crate::openai::responses::{ResponsesConfig, send_responses_stream_named};
 use crate::shared::merge_system_prompt;
 use crate::tool_names::{ToolNamePolicy, ToolNames};
 use crate::{ChatMessage, ProviderStream};
 
+/// Provider key for Muse Code in the OAuth cache.
+const PROVIDER_KEY: &str = "muse-code";
+
 /// Loads the cached Model API key.
 ///
-/// No expiry check: the stored credential carries
-/// [`oauth_muse_code::NO_EXPIRY`], so staleness is discovered when Meta rejects
-/// the key rather than predicted from a timestamp.
+/// No expiry check: a minted key is stored with no expiry (Meta publishes no
+/// lifetime), so staleness is discovered when Meta rejects the key rather
+/// than predicted from a timestamp.
 ///
 /// # Errors
 /// Returns an error if no credentials are stored.
 pub fn resolve_api_key(account: Option<&str>) -> Result<String> {
-    let creds = oauth_muse_code::load_credentials(account)?.ok_or_else(|| {
+    let creds = crate::oauth::load_credentials(PROVIDER_KEY, account)?.ok_or_else(|| {
         anyhow::anyhow!("No Muse Code credentials found. Run `zdx login --muse-code`.")
     })?;
+    Ok(creds.access)
+}
+
+/// Replaces a key Meta rejected and returns the new one (see
+/// [`crate::oauth::remint_rejected_key`]).
+///
+/// # Errors
+/// Returns an error if the key could not be re-minted.
+pub async fn remint_key(account: Option<&str>, rejected_key: &str) -> Result<String> {
+    let creds = crate::oauth::remint_rejected_key(PROVIDER_KEY, account, rejected_key)
+        .await
+        .context("Muse Code key was rejected and could not be re-minted")?;
     Ok(creds.access)
 }
 
@@ -160,10 +174,8 @@ impl MuseCodeClient {
                 // reliable expiry signal. Re-mint once from the stored identity
                 // token; if that is also rejected the identity token itself is
                 // gone and the user has to log in again.
-                let refreshed = oauth_muse_code::remint_rejected_key(account, &api_key)
-                    .await
-                    .context("Muse Code key was rejected and could not be re-minted")?;
-                self.stream_once(&refreshed.access, messages, tools, system.as_deref())
+                let refreshed = remint_key(account, &api_key).await?;
+                self.stream_once(&refreshed, messages, tools, system.as_deref())
                     .await
             }
             other => other,
@@ -317,34 +329,5 @@ mod tests {
         let body = r#"{"error":{"code":"client_attestation_denied","message":"Muse Code subscriptions cover requests from the Muse Code client only.","type":"permission_error"}}"#;
         let err = anyhow::Error::new(ProviderError::http_status(403, body));
         assert!(!is_credential_rejection(&err));
-    }
-
-    #[test]
-    fn minted_credentials_carry_no_predicted_expiry() {
-        // The key has no published lifetime: it must never look expired, so
-        // recovery is driven by a real rejection instead of a timer.
-        let payload = crate::oauth::muse_code::MuseCodeKeyResponse {
-            api_key: Some("LLM|key".to_string()),
-            is_subs_active: Some(true),
-            ..Default::default()
-        };
-        let creds = crate::oauth::muse_code::credentials_from_key_response("identity", &payload)
-            .expect("credentials");
-        assert_eq!(creds.expires, crate::oauth::muse_code::NO_EXPIRY);
-        assert!(!creds.is_expired());
-        assert_eq!(creds.refresh, "identity");
-        assert_eq!(creds.access, "LLM|key");
-    }
-
-    #[test]
-    fn inactive_subscription_is_rejected_at_login() {
-        let payload = crate::oauth::muse_code::MuseCodeKeyResponse {
-            api_key: Some("LLM|key".to_string()),
-            is_subs_active: Some(false),
-            ..Default::default()
-        };
-        assert!(
-            crate::oauth::muse_code::credentials_from_key_response("identity", &payload).is_err()
-        );
     }
 }
