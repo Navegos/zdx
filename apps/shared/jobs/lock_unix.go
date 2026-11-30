@@ -19,10 +19,11 @@ type Lock struct{ f *os.File }
 // held while it lives.
 func (l *Lock) File() *os.File { return l.f }
 
-// Release drops the lock (this process's descriptor).
+// Release drops the lock. Call it only once no attempt holds File: it
+// unlocks every copy of the descriptor.
 func (l *Lock) Release() {
 	if l != nil && l.f != nil {
-		_ = l.f.Close()
+		unlockAndClose(l.f)
 		l.f = nil
 	}
 }
@@ -62,7 +63,7 @@ func (h Home) IsRunning(job string) bool {
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer unlockAndClose(f)
 	return errors.Is(flock(f, syscall.LOCK_SH|syscall.LOCK_NB), syscall.EWOULDBLOCK)
 }
 
@@ -76,7 +77,15 @@ func lockFile(path string) (func(), error) {
 		f.Close()
 		return nil, fmt.Errorf("lock %s: %w", path, err)
 	}
-	return func() { _ = f.Close() }, nil
+	return func() { unlockAndClose(f) }, nil
+}
+
+// unlockAndClose releases a flock, then closes its file. Close alone is not
+// enough: a child that another goroutine forks at that moment shares the
+// open file until it execs, and keeps the lock.
+func unlockAndClose(f *os.File) {
+	_ = flock(f, syscall.LOCK_UN)
+	_ = f.Close()
 }
 
 func flock(f *os.File, how int) error {

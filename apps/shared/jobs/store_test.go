@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -116,7 +117,10 @@ func TestStateFilesKeepTheirFormat(t *testing.T) {
 	}
 }
 
+// A child forked while the lock is released shares its open file until it
+// execs (a run another goroutine starts); Release frees the job anyway.
 func TestTheLockIsExclusiveAndReleased(t *testing.T) {
+	t.Parallel()
 	home := Home{Dir: t.TempDir()}
 	if home.IsRunning("demo") {
 		t.Fatal("no lock file yet")
@@ -131,6 +135,11 @@ func TestTheLockIsExclusiveAndReleased(t *testing.T) {
 	if again, err := home.TryLock("demo"); again != nil || err != nil {
 		t.Fatal("exclusive", err)
 	}
+	forked, err := syscall.Dup(int(lock.File().Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(forked)
 	lock.Release()
 	if home.IsRunning("demo") {
 		t.Fatal("released")
