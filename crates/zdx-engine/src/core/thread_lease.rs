@@ -32,10 +32,20 @@ pub struct ThreadRunLease {
     thread_id: String,
     path: PathBuf,
     file: File,
+    /// Taken here ([`Self::try_acquire`]), not adopted from a parent that
+    /// keeps the same open file.
+    owned: bool,
 }
 
 impl Drop for ThreadRunLease {
     fn drop(&mut self) {
+        // Closing alone is not enough: a child that another thread forks
+        // at this moment shares the open file until it execs, and the lock
+        // stays with it. An unlock releases every copy, so an adopted lease
+        // only closes: its parent still holds the lock.
+        if self.owned {
+            let _ = self.file.unlock();
+        }
         HELD_HERE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -88,6 +98,7 @@ impl ThreadRunLease {
                     thread_id: thread_id.to_string(),
                     path,
                     file,
+                    owned: true,
                 })
             }
             Err(TryLockError::WouldBlock) => Err(ThreadBusy {
@@ -156,11 +167,13 @@ impl ThreadRunLease {
             thread_id: thread_id.to_string(),
             path,
             file,
+            owned: false,
         })
     }
 
     /// The locked file's descriptor, to pass to a child that runs this
-    /// lease's turn ([`Self::adopt_inherited`]).
+    /// lease's turn ([`Self::adopt_inherited`]). Keep this lease until the
+    /// child is done with it: dropping it unlocks the child's copy too.
     #[cfg(unix)]
     #[must_use]
     pub fn as_raw_fd(&self) -> std::os::fd::RawFd {
@@ -202,25 +215,7 @@ fn lease_path(thread_id: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
-
     use super::*;
-
-    /// Takes the lease once it is free again. A child that a parallel test
-    /// forks shares every open file until it execs, so the lock can outlive
-    /// the drop for a moment.
-    fn acquire_once_released(thread_id: &str) -> ThreadRunLease {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match ThreadRunLease::try_acquire(thread_id) {
-                Ok(lease) => return lease,
-                Err(err) if is_busy(&err) && Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(err) => panic!("{err:#}"),
-            }
-        }
-    }
 
     /// A duplicate of the holder's descriptor (what a child inherits)
     /// adopts the lease; the lock stays until both copies are closed. A
@@ -241,7 +236,7 @@ mod tests {
         let err = ThreadRunLease::try_acquire("thread-a").unwrap_err();
         assert!(is_busy(&err), "the parent still holds it: {err:#}");
         drop(parent);
-        acquire_once_released("thread-a");
+        ThreadRunLease::try_acquire("thread-a").unwrap();
 
         let other = ThreadRunLease::try_acquire("thread-b").unwrap();
         // SAFETY: as above.
@@ -260,6 +255,24 @@ mod tests {
         assert!(ThreadRunLease::held_here("thread-a"));
         drop(first);
         assert!(!ThreadRunLease::held_here("thread-a"));
-        acquire_once_released("thread-a");
+        ThreadRunLease::try_acquire("thread-a").unwrap();
+    }
+
+    /// A child forked while the lease drops shares its open file until it
+    /// execs (a tool another thread starts). Dropping the lease frees the
+    /// thread anyway.
+    #[cfg(unix)]
+    #[test]
+    fn a_dropped_lease_is_free_while_a_forked_copy_is_open() {
+        let _home = crate::test_support::temp_zdx_home();
+        let lease = ThreadRunLease::try_acquire("thread-a").unwrap();
+        // SAFETY: dup of an fd `lease` owns; the copy is closed below.
+        let copy = unsafe { libc::dup(lease.as_raw_fd()) };
+        assert!(copy > 2);
+        drop(lease);
+        let again = ThreadRunLease::try_acquire("thread-a");
+        // SAFETY: `copy` is open and owned by this test.
+        unsafe { libc::close(copy) };
+        again.unwrap();
     }
 }

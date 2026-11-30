@@ -109,7 +109,7 @@ Scope: core runtime engine — config, agent orchestration, tools, prompt/contex
 - `temp_zdx_home()` returns an RAII guard (`TestZdxHomeGuard`) with its own `TempDir` that `config::paths::zdx_home()` returns on the calling thread only (a `testing` thread-local), so these tests run in parallel. Elsewhere the process-wide `ZDX_HOME` names a shared sandbox, never the real home.
 - Use `temp_zdx_home_in_env()` when the code under test reads `ZDX_HOME` off the test thread: `spawn_blocking` (tool `execute_blocking`, skill runs, views), `std::thread::spawn`, a multi-thread runtime, a child process, or `${ZDX_HOME}` expansion. It also sets the process-wide `ZDX_HOME`, so those tests run one at a time. A test that reads the wrong home fails consistently; switch it to this guard.
 - Do not introduce process-global `OnceLock<PathBuf>` or `LazyLock<PathBuf>` cached paths derived from `ZDX_HOME` or environment state; key process-wide caches by path (`thread_index` keys its connection and sync times by database path).
-- A run lease (`flock`) dropped while a parallel test forks stays held until that child execs (the child shares the open file). A test that takes a lease again right after dropping one polls for it instead of asserting the first try.
+- A `flock` that is only closed stays held while a child that a parallel test forks shares the open file, until that child execs. A run lease taken with `try_acquire` unlocks on drop, so it is free at once; a test that takes another lock again right after dropping it (for example `ChildThreadLock`) polls for it instead of asserting the first try.
 
 ### Logging / tracing
 
