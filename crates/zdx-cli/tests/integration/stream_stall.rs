@@ -188,35 +188,6 @@ fn write_config(zdx_home: &TempDir, contents: &str) {
     std::fs::write(zdx_home.path().join("config.toml"), contents).unwrap();
 }
 
-/// The 2026-10 incident shape: visible output, then a silent open socket.
-/// The turn must fail with a stall error after the no-progress limit instead
-/// of hanging, and must not retry because output was already shown.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_that_stalls_after_output_fails_without_retry() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = TempDir::new().unwrap();
-    let root = TempDir::new().unwrap();
-    write_config(&zdx_home, "stream_idle_timeout_secs = 1\n");
-    let (base_url, seen) = start_mock(Arc::new(|_, _| Reply::Stall(PARTIAL_TEXT_SSE))).await;
-
-    let started = Instant::now();
-    exec_cmd(&zdx_home, &root, &base_url)
-        .args(["-p", "hello"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("stalled: no output for 1s"));
-
-    assert!(started.elapsed() < Duration::from_secs(20));
-    assert_eq!(
-        seen.lock().unwrap().len(),
-        1,
-        "a shown answer is not retried"
-    );
-}
-
 /// Keepalive pings must not hide a silent generation. Before any output the
 /// stall is retried transparently, and the retry can succeed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -268,9 +239,11 @@ fn is_child_request(body: &Value) -> bool {
         .is_some_and(|message| message.to_string().contains(CHILD_MARKER))
 }
 
-/// The incident end to end: an `invoke_subagent` child whose stream stalls
-/// after output fails on the stall limit and exits, closing its connection,
-/// and the parent turn gets the failure as a tool result and continues.
+/// The 2026-10 incident end to end: an `invoke_subagent` child whose stream
+/// sends visible output, then holds a silent open socket, fails on the stall
+/// limit instead of hanging, is not retried because output was already
+/// shown, and exits, closing its connection; the parent turn gets the
+/// failure as a tool result and continues.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_subagent_child_fails_and_parent_continues() {
     if !can_bind_localhost() {
@@ -313,10 +286,12 @@ async fn stalled_subagent_child_fails_and_parent_continues() {
     assert!(started.elapsed() < Duration::from_secs(30));
 
     let seen = seen.lock().unwrap().clone();
-    let child = seen
+    let children: Vec<&Seen> = seen
         .iter()
-        .find(|request| is_child_request(&request.body))
-        .expect("the child must have sent its request");
+        .filter(|request| is_child_request(&request.body))
+        .collect();
+    assert_eq!(children.len(), 1, "a shown answer is not retried");
+    let child = children[0];
     assert!(
         closed_soon(child).await,
         "the failed child's connection must be closed"

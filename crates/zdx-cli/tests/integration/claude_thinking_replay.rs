@@ -327,9 +327,10 @@ async fn test_a_rejection_cuts_the_rejected_thinking_for_good() {
 }
 
 /// The cut applies inside the turn too: after a retry that calls a tool, the
-/// turn's next request does not send the rejected block again.
+/// turn's next request does not send the rejected block again. Thinking in
+/// the answers after the rejection is sent back on the next turn.
 #[tokio::test]
-async fn test_the_turn_after_a_rejection_does_not_resend_the_rejected_thinking() {
+async fn test_thinking_after_a_rejection_is_sent_back_and_the_rejected_block_is_not() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
@@ -343,28 +344,6 @@ async fn test_the_turn_after_a_rejection_does_not_resend_the_rejected_thinking()
         }
     })
     .await;
-    h.turn("ordinary-thread", SUBSCRIPTION_MODEL, "one")
-        .success();
-    h.turn("ordinary-thread", SUBSCRIPTION_MODEL, "two")
-        .success();
-    let sent: Vec<Vec<String>> = h.requests().iter().map(earlier_signatures).collect();
-    assert_eq!(
-        sent,
-        vec![vec![], vec!["sig-1".to_string()], vec![], vec![]],
-        "the tool round's request is not rejected again"
-    );
-    assert_eq!(cutoffs(h.home.path(), "ordinary-thread").len(), 1);
-}
-
-/// Thinking in the answer to the retried request is sent back on the next
-/// turn; the rejected block is not.
-#[tokio::test]
-async fn test_thinking_after_a_rejection_is_sent_back() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let h = harness("", rejecting_sig_1(true)).await;
     for prompt in ["one", "two", "three"] {
         h.turn("ordinary-thread", SUBSCRIPTION_MODEL, prompt)
             .success();
@@ -376,9 +355,12 @@ async fn test_thinking_after_a_rejection_is_sent_back() {
             vec![],
             vec!["sig-1".to_string()],
             vec![],
-            vec!["sig-3".to_string()],
-        ]
+            vec![],
+            vec!["sig-4".to_string()],
+        ],
+        "the tool round's request is not rejected again"
     );
+    assert_eq!(cutoffs(h.home.path(), "ordinary-thread").len(), 1);
     let origins = persisted_origins(h.home.path(), "ordinary-thread");
     assert_eq!(origins.len(), 3);
     assert!(origins.iter().all(|o| !o.is_empty() && *o == origins[0]));

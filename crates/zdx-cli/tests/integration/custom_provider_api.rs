@@ -174,34 +174,25 @@ async fn custom_provider_anthropic_api_hits_v1_messages_once() {
     assert_eq!(captured.body["output_config"]["effort"], "low");
 }
 
-/// An explicit per-model `api` override wins over the provider default.
+/// An explicit per-model `api` override wins over the provider default, and
+/// an override that does not set `api` leaves the provider's choice alone:
+/// the synthesized model's implicit `openai-completions` must not leak in.
 #[tokio::test]
-async fn custom_provider_model_override_api_outranks_provider_api() {
+async fn custom_provider_model_override_api_precedence() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
     }
     let captured = run_turn(messages("", Some(OVERRIDE_ANTHROPIC), "proxy:some-model")).await;
-
     assert_eq!(captured.path, "/v1/messages");
     assert_eq!(captured.x_api_key.as_deref(), Some("test-api-key"));
-}
 
-/// An override that does not set `api` leaves the provider's choice alone:
-/// the synthesized model's implicit `openai-completions` must not leak in.
-#[tokio::test]
-async fn custom_provider_override_without_api_keeps_provider_api() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
     let captured = run_turn(messages(
         "api = \"anthropic\"",
         Some(OVERRIDE_PRICING_ONLY),
         "proxy:some-model",
     ))
     .await;
-
     assert_eq!(captured.path, "/v1/messages");
 }
 

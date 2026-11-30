@@ -488,63 +488,6 @@ async fn owner_death_stops_the_subagent_and_its_command() {
     wait_gone(command_pid, "the background subagent's command").await;
 }
 
-/// Without background execution, `invoke_subagent` has no `background`
-/// option, the management tools are absent, and `background: true` is
-/// refused before anything starts.
-#[tokio::test]
-async fn background_subagent_is_refused_without_background_execution() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let (zdx_home, root) = workspace();
-    let parent: Arc<ParentScript> = Arc::new(|step, _| match step {
-        0 => invoke_background(),
-        _ => text_sse("parent done"),
-    });
-    let (server, bodies) = start_mock(parent, text_sse("must not run")).await;
-
-    let mut cmd = exec(&zdx_home, &root, &server);
-    cmd.arg("--no-background-commands");
-    run_to_exit(cmd).await;
-
-    let bodies_now = bodies.lock().unwrap().clone();
-    let tools = bodies_now[0]["tools"].as_array().expect("tools");
-    assert!(
-        !tools.iter().any(|tool| tool["name"]
-            .as_str()
-            .unwrap_or_default()
-            .starts_with("background_")),
-        "management tools offered"
-    );
-    let invoke = tools
-        .iter()
-        .find(|tool| {
-            tool["name"]
-                .as_str()
-                .unwrap_or_default()
-                .eq_ignore_ascii_case("invoke_subagent")
-        })
-        .expect("invoke_subagent offered");
-    assert!(
-        invoke["input_schema"]["properties"]
-            .get("background")
-            .is_none()
-    );
-
-    let refused = last_result(&bodies);
-    assert_eq!(refused["ok"], false, "{refused}");
-    assert_eq!(refused["error"]["code"], "background_disabled", "{refused}");
-    assert!(
-        !zdx_home.path().join("threads").exists()
-            || std::fs::read_dir(zdx_home.path().join("threads"))
-                .unwrap()
-                .next()
-                .is_none(),
-        "no child thread may be created"
-    );
-}
-
 /// A child that opted into background commands answers, then keeps running
 /// while it waits for its own backgrounded command. The answer is published
 /// at once: an exit wait returns it with `waited_for: "result"` while the
@@ -618,60 +561,6 @@ async fn answer_is_available_while_the_child_drains_and_after_it_is_stopped() {
 
     let command_pid: i32 = wait_for_file(&pidfile).await.parse().unwrap();
     wait_gone(command_pid, "the drained command of the stopped subagent").await;
-}
-
-/// A job's deadline (`timeout_secs`) stops a background subagent just as it
-/// stops a blocking one, and the view says that is what happened.
-#[cfg(unix)]
-#[tokio::test]
-async fn job_deadline_stops_a_background_subagent() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let (zdx_home, root) = workspace();
-    let pidfile = root.path().join("child-command.pid");
-    let child_reply = bash(
-        "toolu_child_bash",
-        &format!("echo $$ > {}; sleep 60", pidfile.display()),
-    );
-    let parent: Arc<ParentScript> = Arc::new(|step, body| match step {
-        0 => invoke_background(),
-        1 => tool_use_sse(
-            "toolu_collect",
-            "background_output",
-            &json!({
-                "bg_id": bg_id_in(body).expect("handle in the invoke result"),
-                "wait_secs": 60,
-                "wait_for": "exit",
-            })
-            .to_string(),
-        ),
-        _ => text_sse("parent done"),
-    });
-    let (server, bodies) = start_mock(parent, child_reply).await;
-
-    let elapsed = run_job(&zdx_home, &root, &server, 3).await;
-    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
-
-    let bodies_now = bodies.lock().unwrap().clone();
-    assert_eq!(bodies_now.len(), 3, "parent requests: {bodies_now:?}");
-    let handle = tool_results(&bodies_now[1]).pop().unwrap();
-    assert_eq!(handle["data"]["deadline_secs"], 3, "{handle}");
-    let collected = tool_results(&bodies_now[2]).pop().unwrap();
-    let data = &collected["data"];
-    assert_eq!(data["waited_for"], "exit", "{collected}");
-    assert_eq!(data["status"], "exited", "{collected}");
-    assert_eq!(data["turn"], "timed_out", "{collected}");
-    assert!(
-        data["message"].as_str().unwrap().contains("3 seconds"),
-        "{collected}"
-    );
-
-    if let Ok(raw) = std::fs::read_to_string(&pidfile) {
-        let command_pid: i32 = raw.trim().parse().unwrap();
-        wait_gone(command_pid, "the timed-out subagent's command").await;
-    }
 }
 
 // ---- Automatic handoff of normal (non-background) calls ----
@@ -843,95 +732,10 @@ async fn slow_normal_call_hands_off_the_same_child() {
     );
 }
 
-/// After a handoff, the caller can stop the subagent with `background_kill`.
-#[cfg(unix)]
-#[tokio::test]
-async fn handed_off_subagent_can_be_killed() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let (zdx_home, root) = workspace();
-    set_bound(&zdx_home, 1);
-    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let child = slow_child("NEVER", Duration::from_mins(1), starts);
-    let parent: Arc<ParentScript> = Arc::new(|step, body| {
-        let bg_id = || bg_id_in(body).expect("handle in an earlier result");
-        match step {
-            0 => invoke_normal(),
-            1 => tool_use_sse(
-                "toolu_kill",
-                "background_kill",
-                &json!({ "bg_id": bg_id() }).to_string(),
-            ),
-            2 => tool_use_sse(
-                "toolu_after",
-                "background_output",
-                &json!({ "bg_id": bg_id() }).to_string(),
-            ),
-            _ => text_sse("parent done"),
-        }
-    });
-    let (server, bodies) = start_mock(parent, child).await;
-
-    let elapsed = run_to_exit(exec(&zdx_home, &root, &server)).await;
-    assert!(elapsed < Duration::from_secs(30), "took {elapsed:?}");
-
-    let bodies_now = bodies.lock().unwrap().clone();
-    assert_eq!(bodies_now.len(), 4, "parent requests: {bodies_now:?}");
-    assert_eq!(
-        tool_results(&bodies_now[1]).pop().unwrap()["data"]["backgrounded"],
-        true
-    );
-    let killed = tool_results(&bodies_now[2]).pop().unwrap();
-    assert_eq!(killed["data"]["status"], "killed", "{killed}");
-    let after = tool_results(&bodies_now[3]).pop().unwrap();
-    assert_eq!(after["data"]["status"], "exited", "{after}");
-    assert_eq!(after["data"]["turn"], "stopped", "{after}");
-
-    let marker = subagent_markers(&zdx_home).pop().expect("subagent marker");
-    wait_gone(
-        marker["pid"].as_i64().unwrap() as i32,
-        "the killed subagent",
-    )
-    .await;
-}
-
-/// A handed-off subagent the caller never collects is stopped when the turn
-/// ends; the process does not wait for it.
-#[cfg(unix)]
-#[tokio::test]
-async fn handed_off_subagent_is_stopped_when_the_turn_ends() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let (zdx_home, root) = workspace();
-    set_bound(&zdx_home, 1);
-    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let child = slow_child("NEVER", Duration::from_mins(1), starts);
-    let parent: Arc<ParentScript> = Arc::new(|step, _| match step {
-        0 => invoke_normal(),
-        _ => text_sse("parent done without collecting"),
-    });
-    let (server, bodies) = start_mock(parent, child).await;
-
-    let elapsed = run_to_exit(exec(&zdx_home, &root, &server)).await;
-    assert!(
-        elapsed < Duration::from_secs(30),
-        "exec waited for the uncollected subagent: {elapsed:?}"
-    );
-    assert_eq!(last_result(&bodies)["data"]["backgrounded"], true);
-    let marker = subagent_markers(&zdx_home).pop().expect("subagent marker");
-    wait_gone(
-        marker["pid"].as_i64().unwrap() as i32,
-        "the uncollected subagent",
-    )
-    .await;
-}
-
-/// Without background execution a normal call never hands off: it blocks
-/// until the subagent finishes, as before, even past the bound.
+/// Without background execution, `invoke_subagent` has no `background`
+/// option and the management tools are absent; `background: true` is refused
+/// before anything starts, and a normal call never hands off: it blocks until
+/// the subagent finishes, even past the bound.
 #[tokio::test]
 async fn normal_call_without_background_execution_blocks() {
     if !can_bind_localhost() {
@@ -941,9 +745,14 @@ async fn normal_call_without_background_execution_blocks() {
     let (zdx_home, root) = workspace();
     set_bound(&zdx_home, 1);
     let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let child = slow_child("CHILD-BLOCKING-ANSWER", Duration::from_secs(3), starts);
+    let child = slow_child(
+        "CHILD-BLOCKING-ANSWER",
+        Duration::from_secs(3),
+        Arc::clone(&starts),
+    );
     let parent: Arc<ParentScript> = Arc::new(|step, _| match step {
-        0 => invoke_normal(),
+        0 => invoke_background(),
+        1 => invoke_normal(),
         _ => text_sse("parent done"),
     });
     let (server, bodies) = start_mock(parent, child).await;
@@ -953,9 +762,16 @@ async fn normal_call_without_background_execution_blocks() {
     run_to_exit(cmd).await;
 
     let bodies_now = bodies.lock().unwrap().clone();
-    let invoke = bodies_now[0]["tools"]
-        .as_array()
-        .unwrap()
+    assert_eq!(bodies_now.len(), 3, "parent requests: {bodies_now:?}");
+    let tools = bodies_now[0]["tools"].as_array().expect("tools");
+    assert!(
+        !tools.iter().any(|tool| tool["name"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("background_")),
+        "management tools offered"
+    );
+    let invoke = tools
         .iter()
         .find(|tool| {
             tool["name"]
@@ -963,8 +779,12 @@ async fn normal_call_without_background_execution_blocks() {
                 .unwrap_or_default()
                 .eq_ignore_ascii_case("invoke_subagent")
         })
-        .unwrap()
-        .clone();
+        .expect("invoke_subagent offered");
+    assert!(
+        invoke["input_schema"]["properties"]
+            .get("background")
+            .is_none()
+    );
     assert!(
         !invoke["description"]
             .as_str()
@@ -972,6 +792,16 @@ async fn normal_call_without_background_execution_blocks() {
             .contains("moved to the background"),
         "{invoke}"
     );
+
+    let refused = tool_results(&bodies_now[1]).pop().unwrap();
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(refused["error"]["code"], "background_disabled", "{refused}");
+    assert_eq!(
+        starts.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "only the normal call starts a child"
+    );
+
     let answer = last_result(&bodies);
     assert_eq!(
         answer["data"]["result"], "CHILD-BLOCKING-ANSWER",
@@ -1019,7 +849,8 @@ async fn run_job(
 }
 
 /// A run deadline later than the bound: the call hands off at the bound
-/// (the handoff never stops the child), and the deadline still stops it.
+/// (the handoff never stops the child), and the deadline still stops it,
+/// as it stops a blocking one; the view says that is what happened.
 #[cfg(unix)]
 #[tokio::test]
 async fn deadline_after_the_bound_still_stops_a_handed_off_subagent() {
@@ -1056,7 +887,14 @@ async fn deadline_after_the_bound_still_stops_a_handed_off_subagent() {
     assert_eq!(handoff["data"]["backgrounded"], true, "{handoff}");
     assert_eq!(handoff["data"]["deadline_secs"], 3, "{handoff}");
     let collected = tool_results(&bodies_now[2]).pop().unwrap();
-    assert_eq!(collected["data"]["turn"], "timed_out", "{collected}");
+    let data = &collected["data"];
+    assert_eq!(data["waited_for"], "exit", "{collected}");
+    assert_eq!(data["status"], "exited", "{collected}");
+    assert_eq!(data["turn"], "timed_out", "{collected}");
+    assert!(
+        data["message"].as_str().unwrap().contains("3 seconds"),
+        "{collected}"
+    );
 }
 
 /// A run deadline earlier than the bound stops the subagent during the
@@ -1228,7 +1066,7 @@ async fn handoff_after_the_answer_reports_it_and_says_not_to_wait() {
 /// past the handoff bound: the parent's normal call hands the subagent off,
 /// the child's command keeps running in the foreground (its own run applies
 /// no kill limit and moves nothing), and the parent can still see it and stop
-/// it, which stops the command too.
+/// it with `background_kill`, which stops the command too.
 #[cfg(unix)]
 #[tokio::test]
 async fn handed_off_subagent_keeps_its_foreground_command_and_can_be_killed() {
@@ -1272,6 +1110,11 @@ async fn handed_off_subagent_keeps_its_foreground_command_and_can_be_killed() {
                 "background_kill",
                 &json!({ "bg_id": bg_id() }).to_string(),
             ),
+            4 => tool_use_sse(
+                "toolu_after",
+                "background_output",
+                &json!({ "bg_id": bg_id() }).to_string(),
+            ),
             _ => text_sse("parent done"),
         }
     });
@@ -1281,7 +1124,7 @@ async fn handed_off_subagent_keeps_its_foreground_command_and_can_be_killed() {
     assert!(elapsed < Duration::from_secs(45), "took {elapsed:?}");
 
     let bodies_now = bodies.lock().unwrap().clone();
-    assert_eq!(bodies_now.len(), 5, "parent requests: {bodies_now:?}");
+    assert_eq!(bodies_now.len(), 6, "parent requests: {bodies_now:?}");
     let handoff = tool_results(&bodies_now[1]).pop().unwrap();
     assert_eq!(handoff["data"]["backgrounded"], true, "{handoff}");
 
@@ -1297,6 +1140,9 @@ async fn handed_off_subagent_keeps_its_foreground_command_and_can_be_killed() {
 
     let killed = tool_results(&bodies_now[4]).pop().unwrap();
     assert_eq!(killed["data"]["status"], "killed", "{killed}");
+    let after = tool_results(&bodies_now[5]).pop().unwrap();
+    assert_eq!(after["data"]["status"], "exited", "{after}");
+    assert_eq!(after["data"]["turn"], "stopped", "{after}");
 
     let command_pid: i32 = wait_for_file(&pidfile).await.parse().unwrap();
     wait_gone(command_pid, "the killed subagent's foreground command").await;

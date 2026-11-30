@@ -47,126 +47,61 @@ fn create_thread(temp_dir: &TempDir, thread_id: &str) {
     fs::write(threads_dir.join(format!("{thread_id}.jsonl")), content).unwrap();
 }
 
+fn export(temp_dir: &TempDir, extra: &[&str], summary: &str) {
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "export"])
+        .args(extra)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(summary));
+}
+
+/// One export lifecycle: a dry run writes nothing, the first export writes
+/// the Markdown transcript, an unchanged thread is skipped, `--force`
+/// regenerates it, and an export without a thread is removed.
 #[test]
-fn test_threads_export_creates_markdown_transcript() {
+fn test_threads_export_lifecycle() {
     let temp_dir = TempDir::new().unwrap();
     create_thread(&temp_dir, "thread-export");
+    let exports_dir = temp_dir.path().join("exports").join("threads");
+    let transcript_path = exports_dir.join("thread-export.md");
 
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "exported=1, skipped=0, removed=0, failed=0",
-        ));
+    export(
+        &temp_dir,
+        &["--dry-run"],
+        "exported=1, skipped=0, removed=0, failed=0",
+    );
+    assert!(!transcript_path.exists());
 
-    let transcript = fs::read_to_string(
-        temp_dir
-            .path()
-            .join("exports")
-            .join("threads")
-            .join("thread-export.md"),
-    )
-    .unwrap();
+    export(&temp_dir, &[], "exported=1, skipped=0, removed=0, failed=0");
     assert_eq!(
-        transcript,
+        fs::read_to_string(&transcript_path).unwrap(),
         "# Thread thread-export\n\nUser: hello there\nAssistant: answer with spaces\n"
     );
-}
 
-#[test]
-fn test_threads_export_skips_unchanged_threads() {
-    let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-skip");
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export"])
-        .assert()
-        .success();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "exported=0, skipped=1, removed=0, failed=0",
-        ));
-}
-
-#[test]
-fn test_threads_export_force_regenerates_unchanged_threads() {
-    let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-force");
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export"])
-        .assert()
-        .success();
+    export(&temp_dir, &[], "exported=0, skipped=1, removed=0, failed=0");
 
     std::thread::sleep(Duration::from_millis(20));
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export", "--force"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "exported=1, skipped=0, removed=0, failed=0",
-        ));
-}
-
-#[test]
-fn test_threads_export_dry_run_does_not_write_files() {
-    let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-dry-run");
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export", "--dry-run"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "exported=1, skipped=0, removed=0, failed=0",
-        ));
-
-    assert!(
-        !temp_dir
-            .path()
-            .join("exports")
-            .join("threads")
-            .join("thread-dry-run.md")
-            .exists()
+    export(
+        &temp_dir,
+        &["--force"],
+        "exported=1, skipped=0, removed=0, failed=0",
     );
-}
 
-#[test]
-fn test_threads_export_removes_stale_exports() {
-    let temp_dir = TempDir::new().unwrap();
-    let exports_dir = temp_dir.path().join("exports").join("threads");
-    fs::create_dir_all(&exports_dir).unwrap();
     let stale_path = exports_dir.join("stale-thread.md");
     fs::write(&stale_path, "# stale").unwrap();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "export"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "exported=0, skipped=0, removed=1, failed=0",
-        ));
-
+    export(&temp_dir, &[], "exported=0, skipped=1, removed=1, failed=0");
     assert!(!stale_path.exists());
 }
 
+/// `memory index` exports threads and builds the native index; a second run
+/// reads no unchanged thread file; a deleted derived cache is rebuilt without
+/// export work; search returns the thread id and the canonical export path.
 #[test]
-fn test_memory_index_exports_and_builds_native_sqlite() {
+fn test_memory_index_exports_builds_and_reindexes_incrementally() {
     let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-index");
+    create_thread(&temp_dir, "thread-incremental");
 
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", temp_dir.path())
@@ -177,32 +112,15 @@ fn test_memory_index_exports_and_builds_native_sqlite() {
             "exported=1, skipped=0, removed=0, failed=0",
         ))
         .stdout(predicate::str::contains("Native memory: documents=1"));
-
     assert!(
         temp_dir
             .path()
             .join("exports")
             .join("threads")
-            .join("thread-index.md")
+            .join("thread-incremental.md")
             .exists()
     );
-
     assert!(temp_dir.path().join("cache").join("memory.sqlite").exists());
-}
-
-#[test]
-fn test_memory_index_second_run_reads_no_unchanged_thread_files() {
-    let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-incremental");
-
-    let first = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["memory", "index", "--json"])
-        .assert()
-        .success();
-    let first: serde_json::Value = serde_json::from_slice(&first.get_output().stdout).unwrap();
-    assert_eq!(first["thread_cache"]["metas_read"], 1);
-    assert_eq!(first["thread_exports"]["exported"], 1);
 
     let second = crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", temp_dir.path())
@@ -234,8 +152,12 @@ fn test_memory_index_second_run_reads_no_unchanged_thread_files() {
         .args(["memory", "search", "hello", "--source", "thread", "--json"])
         .assert()
         .success()
+        .stdout(predicate::str::contains(r#""source": "thread""#))
         .stdout(predicate::str::contains(
             r#""thread_id": "thread-incremental""#,
+        ))
+        .stdout(predicate::str::contains(
+            r#"exports/threads/thread-incremental.md""#,
         ));
 }
 
@@ -276,27 +198,4 @@ fn test_memory_index_reexports_changed_thread_only() {
     assert_eq!(summary["thread_cache"]["metas_read"], 1);
     assert_eq!(summary["thread_exports"]["exported"], 1);
     assert_eq!(summary["thread_exports"]["skipped"], 1);
-}
-
-#[test]
-fn test_memory_search_returns_canonical_paths_and_thread_ids() {
-    let temp_dir = TempDir::new().unwrap();
-    create_thread(&temp_dir, "thread-native");
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["memory", "index"])
-        .assert()
-        .success();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["memory", "search", "hello", "--source", "thread", "--json"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(r#""source": "thread""#))
-        .stdout(predicate::str::contains(r#""thread_id": "thread-native""#))
-        .stdout(predicate::str::contains(
-            r#"exports/threads/thread-native.md""#,
-        ));
 }

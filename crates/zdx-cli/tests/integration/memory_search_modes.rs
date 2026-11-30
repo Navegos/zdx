@@ -165,35 +165,11 @@ async fn test_default_search_is_local_note_keyword_and_threads_are_explicit() {
     assert_eq!(calls.count.load(Ordering::SeqCst), 0);
 }
 
+/// `--embed` uploads notes only, and vector search covers notes only: a vector
+/// thread search is refused before any provider call, and a provider failure
+/// on the query fails with guidance and no fallback results.
 #[tokio::test]
-async fn test_vector_thread_search_is_rejected_before_any_provider_call() {
-    let home = TempDir::new().unwrap();
-    let server = MockServer::start().await;
-    let calls = mount_mock(&server).await;
-    write_config(&home, &server.uri());
-    write_note(&home, "Heron.md", "# Heron\n\nheron river note\n");
-    write_thread(&home, "heron-thread", "heron chat");
-    json_of(zdx(&home).args(["memory", "index", "--embed", "--json"]));
-    let after_embed = calls.count.load(Ordering::SeqCst);
-
-    zdx(&home)
-        .args([
-            "memory",
-            "search",
-            "heron",
-            "--source",
-            "thread",
-            "--strategy",
-            "vector",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("vector search covers notes only"));
-    assert_eq!(calls.count.load(Ordering::SeqCst), after_embed);
-}
-
-#[tokio::test]
-async fn test_embed_uploads_notes_only() {
+async fn test_embed_and_vector_search_cover_notes_only() {
     let home = TempDir::new().unwrap();
     let server = MockServer::start().await;
     let calls = mount_mock(&server).await;
@@ -221,6 +197,39 @@ async fn test_embed_uploads_notes_only() {
 
     let vector = search(&home, &["zzquery heron", "--strategy", "vector"]);
     assert_eq!(sources_of(&vector), ["note"]);
+
+    let before_thread_search = calls.count.load(Ordering::SeqCst);
+    zdx(&home)
+        .args([
+            "memory",
+            "search",
+            "heron",
+            "--source",
+            "thread",
+            "--strategy",
+            "vector",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("vector search covers notes only"));
+    assert_eq!(calls.count.load(Ordering::SeqCst), before_thread_search);
+
+    let output = zdx(&home)
+        .args([
+            "memory",
+            "search",
+            "zzfail heron",
+            "--strategy",
+            "vector",
+            "--json",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("could not embed the query"))
+        .stderr(predicate::str::contains(
+            "keyword search (the default) stays available",
+        ));
+    assert!(output.get_output().stdout.is_empty());
 }
 
 #[test]
@@ -277,44 +286,4 @@ async fn test_vector_has_no_note_age_penalty_and_keyword_keeps_recency() {
             .unwrap()
             .ends_with("Notes/New.md")
     );
-}
-
-#[tokio::test]
-async fn test_vector_provider_failure_gives_guidance_and_no_fallback_results() {
-    let home = TempDir::new().unwrap();
-    let server = MockServer::start().await;
-    mount_mock(&server).await;
-    write_config(&home, &server.uri());
-    write_note(&home, "Heron.md", "# Heron\n\nheron river note\n");
-    json_of(zdx(&home).args(["memory", "index", "--embed", "--json"]));
-
-    let output = zdx(&home)
-        .args([
-            "memory",
-            "search",
-            "zzfail heron",
-            "--strategy",
-            "vector",
-            "--json",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("could not embed the query"))
-        .stderr(predicate::str::contains(
-            "keyword search (the default) stays available",
-        ));
-    assert!(output.get_output().stdout.is_empty());
-}
-
-#[test]
-fn test_vector_without_embeddings_config_points_to_keyword() {
-    let home = TempDir::new().unwrap();
-    write_note(&home, "Heron.md", "# Heron\n\nheron note\n");
-    json_of(zdx(&home).args(["memory", "index", "--json"]));
-    zdx(&home)
-        .args(["memory", "search", "heron", "--strategy", "vector"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("[memory.embeddings]"))
-        .stderr(predicate::str::contains("keyword search"));
 }

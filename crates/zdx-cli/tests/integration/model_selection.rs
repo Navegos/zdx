@@ -96,6 +96,8 @@ async fn requested_model(
     seen[0]["model"].as_str().unwrap().to_string()
 }
 
+/// A resumed thread follows its mode (edits apply on the next run), keeps a
+/// concrete pin, and resolves modes in the run root.
 #[tokio::test]
 async fn resumed_thread_follows_its_mode_and_keeps_concrete_pins() {
     if !can_bind_localhost() {
@@ -134,6 +136,28 @@ async fn resumed_thread_follows_its_mode_and_keeps_concrete_pins() {
         .await,
         "second-model",
         "-m wins for one run"
+    );
+
+    // A mode means what the workspace at `--root` defines, not the process
+    // cwd: the run root's overlay redefines `smart`.
+    let overlay_root = TempDir::new().unwrap();
+    std::fs::create_dir_all(overlay_root.path().join(".zdx")).unwrap();
+    std::fs::write(
+        overlay_root.path().join(".zdx/config.toml"),
+        "[[model_modes]]\nname = \"smart\"\nprimary = \"proxy:second-model\"\n",
+    )
+    .unwrap();
+    write_thread(home, "root-thread", "mode:smart");
+    assert_eq!(
+        requested_model(
+            home,
+            overlay_root.path(),
+            "root-thread",
+            "proxy:first-model",
+            &[]
+        )
+        .await,
+        "second-model"
     );
 }
 
@@ -178,36 +202,6 @@ async fn missing_mode_fails_without_reaching_a_provider() {
         "`mode:nope` names no configured model mode",
     ));
     drop(mock_server);
-}
-
-/// A mode means what the workspace at `--root` defines, not the process cwd:
-/// the run root's overlay redefines `smart`.
-#[tokio::test]
-async fn modes_resolve_in_the_run_root() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = TempDir::new().unwrap();
-    let work_dir = TempDir::new().unwrap();
-    std::fs::create_dir_all(work_dir.path().join(".zdx")).unwrap();
-    std::fs::write(
-        work_dir.path().join(".zdx/config.toml"),
-        "[[model_modes]]\nname = \"smart\"\nprimary = \"proxy:second-model\"\n",
-    )
-    .unwrap();
-    write_thread(zdx_home.path(), "root-thread", "mode:smart");
-    assert_eq!(
-        requested_model(
-            zdx_home.path(),
-            work_dir.path(),
-            "root-thread",
-            "proxy:first-model",
-            &[]
-        )
-        .await,
-        "second-model"
-    );
 }
 
 /// A subagent override naming a mode resolves from config on every run (an

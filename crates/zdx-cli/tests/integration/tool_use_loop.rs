@@ -28,6 +28,10 @@ fn can_bind_localhost() -> bool {
     std::net::TcpListener::bind("127.0.0.1:0").is_ok()
 }
 
+/// One read round end to end: the second request carries the `tool_result`
+/// for the call's id with the file content, and `exec` stdout carries the
+/// tool events and the final answer, with no assistant deltas, no empty
+/// reasoning events, and no replay tokens.
 #[tokio::test]
 async fn test_tool_use_loop_reads_file() {
     if !can_bind_localhost() {
@@ -42,10 +46,12 @@ async fn test_tool_use_loop_reads_file() {
     let mock_server = MockServer::start().await;
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_clone = Arc::clone(&call_count);
+    let second_request_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let second_request_body_clone = Arc::clone(&second_request_body);
 
     let first_response = text_and_tool_use_sse(
         "I'll read that file for you.",
-        "toolu_001",
+        "toolu_abc123",
         "read",
         r#"{"file_path": "test.txt"}"#,
     );
@@ -54,63 +60,6 @@ async fn test_tool_use_loop_reads_file() {
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .and(header("x-api-key", "test-api-key"))
-        .respond_with(move |_req: &Request| {
-            let count = call_count_clone.fetch_add(1, Ordering::SeqCst);
-            if count == 0 {
-                sse_response(&first_response)
-            } else {
-                sse_response(&second_response)
-            }
-        })
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args([
-            "--root",
-            temp_dir.path().to_str().unwrap(),
-            "--no-thread",
-            "exec",
-            "-m",
-            MOCK_MODEL,
-            "-p",
-            "Read test.txt",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "The file contains: Hello from file!",
-        ));
-
-    assert_eq!(call_count.load(Ordering::SeqCst), 2);
-}
-
-#[tokio::test]
-async fn test_tool_use_loop_second_request_has_tool_result() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let temp_dir = TempDir::new().unwrap();
-    let test_file = temp_dir.path().join("data.txt");
-    fs::write(&test_file, "secret data").unwrap();
-
-    let mock_server = MockServer::start().await;
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-    let second_request_body = Arc::new(std::sync::Mutex::new(String::new()));
-    let second_request_body_clone = Arc::clone(&second_request_body);
-
-    let first_response = tool_use_sse("toolu_abc123", "read", r#"{"file_path": "data.txt"}"#);
-    let second_response = text_sse("Done!");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
         .respond_with(move |req: &Request| {
             let count = call_count_clone.fetch_add(1, Ordering::SeqCst);
             if count == 0 {
@@ -137,11 +86,24 @@ async fn test_tool_use_loop_second_request_has_tool_result() {
             "-m",
             MOCK_MODEL,
             "-p",
-            "Read data.txt",
+            "Read test.txt",
         ])
         .assert()
-        .success();
+        .success()
+        .stdout(predicate::str::contains(
+            "\"type\":\"tool_started\",\"id\":\"toolu_abc123\",\"name\":\"read\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"type\":\"tool_completed\",\"id\":\"toolu_abc123\"",
+        ))
+        .stdout(predicate::str::contains(
+            "\"type\":\"assistant_completed\",\"text\":\"The file contains: Hello from file!\"",
+        ))
+        .stdout(predicate::str::contains("\"type\":\"assistant_delta\"").not())
+        .stdout(predicate::str::contains("\"type\":\"reasoning_completed\"").not())
+        .stdout(predicate::str::contains("\"replay\":").not());
 
+    assert_eq!(call_count.load(Ordering::SeqCst), 2);
     let body = second_request_body.lock().unwrap().clone();
     assert!(
         body.contains("tool_result"),
@@ -152,7 +114,7 @@ async fn test_tool_use_loop_second_request_has_tool_result() {
         "Second request should reference the tool_use_id. Got: {body}"
     );
     assert!(
-        body.contains("secret data"),
+        body.contains("Hello from file!"),
         "Second request should contain the file content. Got: {body}"
     );
 }
@@ -223,144 +185,6 @@ async fn test_tool_read_outside_root_allowed() {
         !body.contains("\"is_error\":true"),
         "Tool result should not be marked as error. Got: {body}"
     );
-}
-
-#[tokio::test]
-async fn test_tool_shows_activity_indicator() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let mock_server = MockServer::start().await;
-    let first_response = tool_use_sse(
-        "toolu_indicator",
-        "read",
-        r#"{"file_path": "nonexistent.txt"}"#,
-    );
-    let second_response = text_sse("Done.");
-
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(move |_req: &Request| {
-            let count = call_count_clone.fetch_add(1, Ordering::SeqCst);
-            if count == 0 {
-                sse_response(&first_response)
-            } else {
-                sse_response(&second_response)
-            }
-        })
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args([
-            "--no-thread",
-            "exec",
-            "-m",
-            MOCK_MODEL,
-            "-p",
-            "Show indicator",
-        ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "\"type\":\"tool_started\",\"id\":\"toolu_indicator\",\"name\":\"read\"",
-        ))
-        .stdout(predicate::str::contains(
-            "\"type\":\"tool_completed\",\"id\":\"toolu_indicator\"",
-        ));
-}
-
-#[tokio::test]
-async fn test_exec_omits_assistant_deltas_from_stdout() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let mock_server = MockServer::start().await;
-    let response = text_sse("Hello world");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(sse_response(&response))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args(["--no-thread", "exec", "-m", MOCK_MODEL, "-p", "Say hello"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "\"type\":\"assistant_completed\",\"text\":\"Hello world\"",
-        ))
-        .stdout(predicate::str::contains("\"type\":\"assistant_delta\"").not());
-}
-
-#[tokio::test]
-async fn test_exec_omits_empty_reasoning_completed_from_stdout() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let mock_server = MockServer::start().await;
-    let response = text_sse("Hello world");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(sse_response(&response))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args(["--no-thread", "exec", "-m", MOCK_MODEL, "-p", "Say hello"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"type\":\"reasoning_completed\"").not());
-}
-
-#[tokio::test]
-async fn test_exec_keeps_reasoning_text_without_replay_in_stdout() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let mock_server = MockServer::start().await;
-    let response = text_sse("Hello world");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(sse_response(&response))
-        .expect(1)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args(["--no-thread", "exec", "-m", MOCK_MODEL, "-p", "Say hello"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("\"replay\":").not());
 }
 
 #[tokio::test]

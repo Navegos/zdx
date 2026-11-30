@@ -171,33 +171,11 @@ async fn test_memory_embed_flow_incremental_and_semantic_search() {
     assert_eq!(calls.load(Ordering::SeqCst), first_calls + 1);
 }
 
+/// Without `[memory.embeddings]`, `--embed` and vector search fail pointing
+/// to the setting (and to keyword search); with it, a run over the token
+/// budget is refused before any provider call.
 #[tokio::test]
-async fn test_memory_embed_refuses_over_budget_run_without_calls() {
-    let temp_dir = TempDir::new().unwrap();
-    write_notes(&temp_dir);
-    let server = MockServer::start().await;
-    let calls = mount_embeddings_mock(&server).await;
-    write_embeddings_config(&temp_dir, &server.uri(), 1);
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .env("OPENAI_API_KEY", "test-key")
-        .args(["memory", "index"])
-        .assert()
-        .success();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .env("OPENAI_API_KEY", "test-key")
-        .args(["memory", "index", "--embed"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("exceeds configured budget"));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
-fn test_memory_embed_and_vector_search_require_configuration() {
+async fn test_memory_embed_requires_configuration_and_a_budget() {
     let temp_dir = TempDir::new().unwrap();
     write_notes(&temp_dir);
 
@@ -219,5 +197,18 @@ fn test_memory_embed_and_vector_search_require_configuration() {
         .args(["memory", "search", "solar", "--strategy", "vector"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("[memory.embeddings]"));
+        .stderr(predicate::str::contains("[memory.embeddings]"))
+        .stderr(predicate::str::contains("keyword search"));
+
+    let server = MockServer::start().await;
+    let calls = mount_embeddings_mock(&server).await;
+    write_embeddings_config(&temp_dir, &server.uri(), 1);
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .env("OPENAI_API_KEY", "test-key")
+        .args(["memory", "index", "--embed"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("exceeds configured budget"));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

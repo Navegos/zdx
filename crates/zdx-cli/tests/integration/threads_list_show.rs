@@ -291,8 +291,10 @@ fn test_threads_inspect_marks_legacy_timings_unavailable() {
         .stdout(predicate::str::contains("no boundaries are inferred"));
 }
 
+/// `inspect`, `show`, and `rename` on a thread that does not exist: the
+/// reads say so, and the rename fails without creating a thread file.
 #[test]
-fn test_threads_inspect_nonexistent_is_clear() {
+fn test_threads_commands_on_a_missing_thread() {
     let temp_dir = TempDir::new().unwrap();
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", temp_dir.path())
@@ -300,82 +302,87 @@ fn test_threads_inspect_nonexistent_is_clear() {
         .assert()
         .success()
         .stdout(predicate::str::contains("empty or not found"));
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "show", "does-not-exist"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("empty or not found"));
+
+    let missing_path = temp_dir.path().join("threads").join("missing-thread.jsonl");
+    crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", temp_dir.path())
+        .args(["threads", "rename", "missing-thread", "New Title"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Thread 'missing-thread' not found",
+        ));
+    assert!(
+        !missing_path.exists(),
+        "Renaming a missing thread should not create a thread file"
+    );
 }
 
+/// `threads list`: a clear message with no threads, then every `.jsonl`
+/// thread by id (and title from its meta), newest first, ignoring other files.
 #[test]
-fn test_threads_list_empty() {
+fn test_threads_list_shows_threads_newest_first() {
     let temp_dir = TempDir::new().unwrap();
-
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", temp_dir.path())
         .args(["threads", "list"])
         .assert()
         .success()
         .stdout(predicate::str::contains("No threads found."));
-}
 
-#[test]
-fn test_threads_list_shows_ids() {
-    let temp_dir = TempDir::new().unwrap();
-
-    // Create two fake thread files
     create_thread_file(
         &temp_dir,
-        "thread-abc",
+        "first-thread",
         &[(
             "user".to_string(),
-            "hello".to_string(),
-            "123:000Z".to_string(),
+            "first".to_string(),
+            "100:000Z".to_string(),
         )],
     );
+    // Small delay to ensure different modification times
+    std::thread::sleep(std::time::Duration::from_millis(10));
     create_thread_file(
         &temp_dir,
-        "thread-xyz",
+        "second-thread",
         &[(
             "user".to_string(),
-            "world".to_string(),
-            "456:000Z".to_string(),
+            "second".to_string(),
+            "200:000Z".to_string(),
         )],
     );
+    create_thread_with_meta(&temp_dir, "titled-thread", Some("My Thread Title"), &[]);
+    fs::write(
+        temp_dir.path().join("threads").join("notes.txt"),
+        "some notes",
+    )
+    .unwrap();
 
-    crate::fixtures::zdx_cmd()
+    let output = crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", temp_dir.path())
         .args(["threads", "list"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("thread-abc"))
-        .stdout(predicate::str::contains("thread-xyz"));
-}
-
-#[test]
-fn test_threads_list_ignores_non_jsonl() {
-    let temp_dir = TempDir::new().unwrap();
-
-    // Create threads directory with one valid and one invalid file
-    let threads_dir = temp_dir.path().join("threads");
-    fs::create_dir_all(&threads_dir).unwrap();
-
-    // Valid thread file
-    create_thread_file(
-        &temp_dir,
-        "valid-thread",
-        &[(
-            "user".to_string(),
-            "test".to_string(),
-            "123:000Z".to_string(),
-        )],
+        .get_output()
+        .stdout
+        .clone();
+    let output_str = String::from_utf8_lossy(&output);
+    assert!(output_str.contains("first-thread"));
+    assert!(output_str.contains("second-thread"));
+    assert!(output_str.contains("titled-thread"));
+    assert!(output_str.contains("My Thread Title"));
+    assert!(!output_str.contains("notes"), "{output_str}");
+    let first_pos = output_str.find("first-thread").unwrap();
+    let second_pos = output_str.find("second-thread").unwrap();
+    assert!(
+        second_pos < first_pos,
+        "Threads should be sorted by modification time (newest first)"
     );
-
-    // Invalid file (not .jsonl)
-    fs::write(threads_dir.join("notes.txt"), "some notes").unwrap();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "list"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("valid-thread"))
-        .stdout(predicate::str::contains("notes").not());
 }
 
 #[test]
@@ -416,90 +423,6 @@ fn test_threads_show_prints_transcript() {
             "Rust is a systems programming language.",
         ))
         .stdout(predicate::str::contains("Thanks!"));
-}
-
-#[test]
-fn test_threads_show_nonexistent() {
-    let temp_dir = TempDir::new().unwrap();
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "show", "does-not-exist"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("empty or not found"));
-}
-
-#[test]
-fn test_threads_list_shows_multiple_sorted() {
-    let temp_dir = TempDir::new().unwrap();
-
-    // Create threads with different content
-    create_thread_file(
-        &temp_dir,
-        "first-thread",
-        &[(
-            "user".to_string(),
-            "first".to_string(),
-            "100:000Z".to_string(),
-        )],
-    );
-
-    // Small delay to ensure different modification times
-    std::thread::sleep(std::time::Duration::from_millis(10));
-
-    create_thread_file(
-        &temp_dir,
-        "second-thread",
-        &[(
-            "user".to_string(),
-            "second".to_string(),
-            "200:000Z".to_string(),
-        )],
-    );
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "list"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let output_str = String::from_utf8_lossy(&output);
-
-    // Both threads should be listed
-    assert!(output_str.contains("first-thread"));
-    assert!(output_str.contains("second-thread"));
-
-    // second-thread should appear before first-thread (newer first)
-    let first_pos = output_str.find("first-thread").unwrap();
-    let second_pos = output_str.find("second-thread").unwrap();
-    assert!(
-        second_pos < first_pos,
-        "Threads should be sorted by modification time (newest first)"
-    );
-}
-
-#[test]
-fn test_threads_list_shows_title_from_meta() {
-    let temp_dir = TempDir::new().unwrap();
-
-    create_thread_with_meta(&temp_dir, "titled-thread", Some("My Thread Title"), &[]);
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "list"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let output_str = String::from_utf8_lossy(&output);
-    assert!(output_str.contains("My Thread Title"));
-    assert!(output_str.contains("titled-thread"));
 }
 
 #[test]
@@ -549,30 +472,10 @@ fn test_threads_rename_updates_title() {
     assert_eq!(meta["title"], json!("New Title"));
 }
 
+/// `threads search` by query, by date, and as JSON, over one home.
 #[test]
-fn test_threads_rename_missing_thread_fails() {
+fn test_threads_search_by_query_date_and_json() {
     let temp_dir = TempDir::new().unwrap();
-    let missing_path = temp_dir.path().join("threads").join("missing-thread.jsonl");
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "rename", "missing-thread", "New Title"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "Thread 'missing-thread' not found",
-        ));
-
-    assert!(
-        !missing_path.exists(),
-        "Renaming a missing thread should not create a thread file"
-    );
-}
-
-#[test]
-fn test_threads_search_query_matches_content() {
-    let temp_dir = TempDir::new().unwrap();
-
     create_thread_with_meta(
         &temp_dir,
         "topic-thread",
@@ -593,35 +496,6 @@ fn test_threads_search_query_matches_content() {
             "2026-02-12T11:00:00Z".to_string(),
         )],
     );
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "search", "thread search"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let output_str = String::from_utf8_lossy(&output);
-    assert!(output_str.contains("topic-thread"));
-    assert!(!output_str.contains("other-thread"));
-}
-
-#[test]
-fn test_threads_search_filters_by_date() {
-    let temp_dir = TempDir::new().unwrap();
-
-    create_thread_with_meta(
-        &temp_dir,
-        "feb-thread",
-        Some("February work"),
-        &[(
-            "user".to_string(),
-            "worked on reports".to_string(),
-            "2026-02-12T09:00:00Z".to_string(),
-        )],
-    );
     create_thread_with_meta(
         &temp_dir,
         "jan-thread",
@@ -632,56 +506,50 @@ fn test_threads_search_filters_by_date() {
             "2026-01-10T09:00:00Z".to_string(),
         )],
     );
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "search", "--date", "2026-02-12"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let output_str = String::from_utf8_lossy(&output);
-    assert!(output_str.contains("feb-thread"));
-    assert!(!output_str.contains("jan-thread"));
-}
-
-#[test]
-fn test_threads_search_json_output() {
-    let temp_dir = TempDir::new().unwrap();
-
     create_thread_with_meta(
         &temp_dir,
         "json-thread",
-        Some("Automation report thread"),
+        Some("Automation report"),
         &[(
             "user".to_string(),
             "daily report generated".to_string(),
             "2026-02-12T12:00:00Z".to_string(),
         )],
     );
+    let search = |args: &[&str]| {
+        let output = crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", temp_dir.path())
+            .args(["threads", "search"])
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8_lossy(&output).into_owned()
+    };
 
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "search", "report", "--json"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
+    let by_query = search(&["thread search"]);
+    assert!(by_query.contains("topic-thread"), "{by_query}");
+    assert!(!by_query.contains("other-thread"), "{by_query}");
 
-    let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+    let by_date = search(&["--date", "2026-02-12"]);
+    assert!(by_date.contains("topic-thread"), "{by_date}");
+    assert!(!by_date.contains("jan-thread"), "{by_date}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&search(&["report", "--json"])).unwrap();
     let first = parsed.as_array().and_then(|arr| arr.first()).unwrap();
     assert_eq!(first["thread_id"], json!("json-thread"));
-    assert_eq!(first["title"], json!("Automation report thread"));
+    assert_eq!(first["title"], json!("Automation report"));
     assert!(first["preview"].as_str().is_some());
 }
 
+/// `threads tools` by tool name, failed calls only (JSON), and by date,
+/// over one home.
 #[test]
-fn test_threads_tools_filters_by_name() {
+#[allow(clippy::too_many_lines)] // one fixture home, three filters
+fn test_threads_tools_filters_by_name_failure_and_date() {
     let temp_dir = TempDir::new().unwrap();
-
     create_thread_with_raw_events(
         &temp_dir,
         "grep-thread",
@@ -703,47 +571,6 @@ fn test_threads_tools_filters_by_name() {
             }),
         ],
     );
-    create_thread_with_raw_events(
-        &temp_dir,
-        "read-thread",
-        Some("Read investigation"),
-        &[
-            json!({
-                "type": "tool_use",
-                "id": "toolu_read",
-                "name": "read",
-                "input": {"file_path": "docs/SPEC.md"},
-                "ts": "2026-02-12T12:05:00Z"
-            }),
-            json!({
-                "type": "tool_result",
-                "tool_use_id": "toolu_read",
-                "output": {"ok": true, "data": {"content": "..."}},
-                "ok": true,
-                "ts": "2026-02-12T12:05:01Z"
-            }),
-        ],
-    );
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "tools", "grep"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let output_str = String::from_utf8_lossy(&output);
-    assert!(output_str.contains("grep-thread"));
-    assert!(output_str.contains("Tool: grep (ok)"));
-    assert!(!output_str.contains("read-thread"));
-}
-
-#[test]
-fn test_threads_tools_filters_failed_calls() {
-    let temp_dir = TempDir::new().unwrap();
-
     create_thread_with_raw_events(
         &temp_dir,
         "failed-read-thread",
@@ -789,29 +616,6 @@ fn test_threads_tools_filters_failed_calls() {
             }),
         ],
     );
-
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "tools", "read", "--failed", "--json"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-
-    let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
-    let results = parsed.as_array().unwrap();
-    assert_eq!(results.len(), 1);
-    assert_eq!(results[0]["thread_id"], json!("failed-read-thread"));
-    assert_eq!(results[0]["tool_name"], json!("read"));
-    assert_eq!(results[0]["status"], json!("failed"));
-    assert_eq!(results[0]["error_code"], json!("not_found"));
-}
-
-#[test]
-fn test_threads_tools_filters_by_date() {
-    let temp_dir = TempDir::new().unwrap();
-
     create_thread_with_raw_events(
         &temp_dir,
         "feb-thread",
@@ -854,19 +658,36 @@ fn test_threads_tools_filters_by_date() {
             }),
         ],
     );
+    let tools = |args: &[&str]| {
+        let output = crate::fixtures::zdx_cmd()
+            .env("ZDX_HOME", temp_dir.path())
+            .args(["threads", "tools"])
+            .args(args)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8_lossy(&output).into_owned()
+    };
 
-    let output = crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", temp_dir.path())
-        .args(["threads", "tools", "thread_search", "--date", "2026-02-12"])
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
+    let by_name = tools(&["grep"]);
+    assert!(by_name.contains("grep-thread"), "{by_name}");
+    assert!(by_name.contains("Tool: grep (ok)"), "{by_name}");
+    assert!(!by_name.contains("read-thread"), "{by_name}");
 
-    let output_str = String::from_utf8_lossy(&output);
-    assert!(output_str.contains("feb-thread"));
-    assert!(!output_str.contains("jan-thread"));
+    let parsed: serde_json::Value =
+        serde_json::from_str(&tools(&["read", "--failed", "--json"])).unwrap();
+    let results = parsed.as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["thread_id"], json!("failed-read-thread"));
+    assert_eq!(results[0]["tool_name"], json!("read"));
+    assert_eq!(results[0]["status"], json!("failed"));
+    assert_eq!(results[0]["error_code"], json!("not_found"));
+
+    let by_date = tools(&["thread_search", "--date", "2026-02-12"]);
+    assert!(by_date.contains("feb-thread"), "{by_date}");
+    assert!(!by_date.contains("jan-thread"), "{by_date}");
 }
 
 /// Phase 3 demo: after a warm thread-index sync, content appended to a thread

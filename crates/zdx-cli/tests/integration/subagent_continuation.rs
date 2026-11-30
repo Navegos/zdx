@@ -250,23 +250,15 @@ async fn continues_with_full_history(extra_args: &[&str]) {
     assert_eq!(meta["subagent_name"], "helper", "{meta}");
 }
 
-/// A normal call that finishes within the handoff bound.
+/// A normal call that finishes within the handoff bound, and the blocking
+/// path with background execution off.
 #[tokio::test]
-async fn foreground_call_returns_its_thread_and_continues() {
+async fn normal_and_blocking_calls_return_their_thread_and_continue() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
     }
     continues_with_full_history(&[]).await;
-}
-
-/// The blocking path, with background execution off.
-#[tokio::test]
-async fn blocking_call_returns_its_thread_and_continues() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
     continues_with_full_history(&["--no-background-commands"]).await;
 }
 

@@ -139,10 +139,14 @@ fn test_changed_unreadable_note_keeps_last_indexed_copy() {
     assert_eq!(source(&status_json(&home), "note")["state"], "ready");
 }
 
+/// An unreadable note whose token did not change is not read; `--force` and
+/// `--rebuild` fail to read it but keep its indexed copy and still rewrite
+/// the readable notes.
 #[test]
-fn test_unchanged_unreadable_note_is_not_read_and_force_preserves_it() {
+fn test_unchanged_unreadable_note_is_not_read_and_force_and_rebuild_preserve_it() {
     let home = TempDir::new().unwrap();
-    let alpha = write_note(&home, "Alpha.md", "# Alpha\n\nkestrel field guide\n");
+    let alpha = write_note(&home, "Alpha.md", "# Alpha\n\nkestrel petrel field guide\n");
+    write_note(&home, "Beta.md", "# Beta\n\npetrel readable text\n");
     index_json(&home, &[]);
 
     // Same token (an evicted iCloud file keeps its size and time): no read.
@@ -151,7 +155,7 @@ fn test_unchanged_unreadable_note_is_not_read_and_force_preserves_it() {
     }
     let run = index_json(&home, &[]);
     let notes = source(&run, "note");
-    assert_eq!(notes["unchanged"], 1);
+    assert_eq!(notes["unchanged"], 2);
     assert_eq!(notes["read_errors"], serde_json::json!({}));
     assert!(run["warnings"].as_array().unwrap().is_empty());
 
@@ -160,7 +164,15 @@ fn test_unchanged_unreadable_note_is_not_read_and_force_preserves_it() {
     assert_eq!(source(&forced, "note")["preserved"], 1);
     assert_eq!(source(&forced, "note")["deleted"], 0);
     assert!(hit_paths(&search_json(&home, "kestrel"))[0].ends_with("Notes/Alpha.md"));
+
+    // A rebuild keeps it too and rewrites the search rows of the rest.
+    let rebuilt = index_json(&home, &["--rebuild"]);
     set_mode(&alpha, 0o644);
+    let notes = source(&rebuilt, "note");
+    assert_eq!(notes["preserved"], 1);
+    assert_eq!(notes["updated"], 1);
+    assert_eq!(notes["deleted"], 0);
+    assert_eq!(hit_paths(&search_json(&home, "petrel")).len(), 2);
 }
 
 #[test]
@@ -240,34 +252,7 @@ fn test_unlistable_directory_keeps_notes_under_it() {
     assert!(hits[0].ends_with("Notes/Locked/Inner.md"));
 }
 
-#[test]
-fn test_rebuild_keeps_unreadable_note_and_rewrites_search_rows() {
-    let home = TempDir::new().unwrap();
-    let alpha = write_note(&home, "Alpha.md", "# Alpha\n\npetrel rebuild text\n");
-    write_note(&home, "Beta.md", "# Beta\n\npetrel readable text\n");
-    index_json(&home, &[]);
-
-    if !make_unreadable(&alpha) {
-        return;
-    }
-    let run = index_json(&home, &["--rebuild"]);
-    set_mode(&alpha, 0o644);
-    let notes = source(&run, "note");
-    assert_eq!(notes["preserved"], 1);
-    assert_eq!(notes["updated"], 1);
-    assert_eq!(notes["deleted"], 0);
-    assert_eq!(hit_paths(&search_json(&home, "petrel")).len(), 2);
-}
-
-#[test]
-fn test_dry_run_reports_coverage_without_creating_the_index() {
-    let home = TempDir::new().unwrap();
-    write_note(&home, "Alpha.md", "# Alpha\n\ndry run note\n");
-    let run = index_json(&home, &["--dry-run"]);
-    assert_eq!(source(&run, "note")["added"], 1);
-    assert!(!home.path().join("cache").join("memory.sqlite").exists());
-}
-
+/// A dry run writes no index; the retired calendar folder is never indexed.
 #[test]
 fn test_retired_calendar_folder_is_ignored() {
     let home = TempDir::new().unwrap();
@@ -279,6 +264,11 @@ fn test_retired_calendar_folder_is_ignored() {
         "# 20260801\n\nbittern daily log\n",
     )
     .unwrap();
+    // A dry run reports coverage without creating the index.
+    let dry = index_json(&home, &["--dry-run"]);
+    assert_eq!(source(&dry, "note")["added"], 1);
+    assert!(!home.path().join("cache").join("memory.sqlite").exists());
+
     let run = index_json(&home, &[]);
     let names: Vec<&str> = run["sources"]
         .as_array()

@@ -131,9 +131,11 @@ fn stalled_engine(sb: &Sandbox) -> StalledEngine {
 }
 
 /// The views that read no config (threads, transcripts, active runs)
-/// answer even when the root they name is the blocked folder itself.
+/// answer even when the root they name is the blocked folder itself. A view
+/// or picker that loads config loads the named root's, not the caller's:
+/// from the blocked folder, a healthy root answers in full.
 #[test]
-fn test_config_free_views_answer_for_a_blocked_root() {
+fn test_views_from_a_blocked_folder_load_only_the_named_roots_config() {
     let sb = sandbox();
     for args in [&["views"][..], &["views", "--local"]] {
         for request in [
@@ -145,13 +147,7 @@ fn test_config_free_views_answer_for_a_blocked_root() {
             assert_eq!(reply["reply"], "view", "{args:?} {request}: {reply}");
         }
     }
-}
 
-/// A view or picker that loads config loads the named root's, not the
-/// caller's: from the blocked folder, a healthy root answers in full.
-#[test]
-fn test_root_config_views_and_picker_ignore_the_callers_config() {
-    let sb = sandbox();
     let snapshot = reply(
         &sb,
         &sb.healthy,
@@ -243,11 +239,13 @@ fn test_dashboard_views_of_a_blocked_root_answer_with_config_unavailable() {
     );
 }
 
-/// The local model picker of a blocked root answers within the bound with
-/// the reason as its config error and no models: never a guessed model, and
-/// never through the engine socket (here a stalled one).
+/// With an engine service whose socket accepts and never answers: the local
+/// model picker of a blocked root answers within the bound with the reason as
+/// its config error and no models (never a guessed model, never through the
+/// socket); `zdx views --local` answers at once, while plain `zdx views`
+/// forwards to that service and waits.
 #[test]
-fn test_local_picker_of_a_blocked_root_names_the_reason() {
+fn test_local_reads_do_not_wait_on_a_stalled_engine_socket() {
     let sb = sandbox();
     let _engine = stalled_engine(&sb);
     let picker = serde_json::json!({
@@ -258,32 +256,24 @@ fn test_local_picker_of_a_blocked_root_names_the_reason() {
     })
     .to_string();
     let started = Instant::now();
-    let reply = reply(&sb, &sb.blocked, &["helper", "--local"], &picker);
+    let catalog = reply(&sb, &sb.blocked, &["helper", "--local"], &picker);
     assert!(
         started.elapsed() < Duration::from_secs(6),
         "{:?}",
         started.elapsed()
     );
-    let body = &reply["body"];
+    let body = &catalog["body"];
     assert!(
         body["config_error"]
             .as_str()
             .is_some_and(|e| e.contains("did not return")),
-        "{reply}"
+        "{catalog}"
     );
     assert!(
         body["models"].as_array().is_none_or(Vec::is_empty),
-        "{reply}"
+        "{catalog}"
     );
-}
 
-/// `zdx views --local` never waits on the engine socket: with a service
-/// whose socket accepts and never answers, it still answers at once, while
-/// plain `zdx views` forwards to that service and waits.
-#[test]
-fn test_local_views_do_not_wait_on_a_stalled_engine_socket() {
-    let sb = sandbox();
-    let _engine = stalled_engine(&sb);
     let request = r#"{"op":"active_agents"}"#;
 
     let started = Instant::now();

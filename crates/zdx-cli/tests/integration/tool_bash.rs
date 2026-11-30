@@ -23,14 +23,18 @@ fn can_bind_localhost() -> bool {
     std::net::TcpListener::bind("127.0.0.1:0").is_ok()
 }
 
+/// A Bash call runs in the root directory, its output and exit code reach
+/// the model in the structured envelope, and with nothing moved to the
+/// background `exec` exits as soon as the turn ends.
 #[tokio::test]
-async fn test_bash_executes_command() {
+async fn test_bash_executes_command_in_root() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
     }
     let zdx_home = temp_zdx_home();
     let temp_dir = TempDir::new().unwrap();
+    std::fs::write(temp_dir.path().join("marker.txt"), "marker content").unwrap();
     let mock_server = MockServer::start().await;
 
     let call_count = Arc::new(AtomicUsize::new(0));
@@ -41,7 +45,7 @@ async fn test_bash_executes_command() {
     let first_response = tool_use_sse(
         "toolu_bash_001",
         "bash",
-        r#"{"command": "echo hello_from_bash", "description": "test command"}"#,
+        r#"{"command": "echo hello_from_bash; ls", "description": "test command"}"#,
     );
     let second_response = fixtures::text_sse("Bash executed successfully.");
 
@@ -61,6 +65,7 @@ async fn test_bash_executes_command() {
         .mount(&mock_server)
         .await;
 
+    let started = std::time::Instant::now();
     crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())
         .env("ANTHROPIC_API_KEY", "test-api-key")
@@ -77,13 +82,22 @@ async fn test_bash_executes_command() {
         ])
         .assert()
         .success();
+    assert!(
+        started.elapsed() < Duration::from_secs(20),
+        "a run with nothing adopted must not wait: {:?}",
+        started.elapsed()
+    );
 
     let body = second_request_body.lock().unwrap().clone();
     assert!(
         body.contains("hello_from_bash"),
         "Tool result should contain command output. Got: {body}"
     );
-    // New structured envelope format (escaped in JSON content):
+    assert!(
+        body.contains("marker.txt"),
+        "ls should show marker.txt from root dir. Got: {body}"
+    );
+    // Structured envelope (escaped in JSON content):
     // {"ok":true,"data":{"stdout":"...","exit_code":0,...}}
     assert!(
         body.contains(r#"\"exit_code\":0"#),
@@ -92,146 +106,6 @@ async fn test_bash_executes_command() {
     assert!(
         body.contains(r#"\"ok\":true"#),
         "Tool result should use structured envelope format. Got: {body}"
-    );
-}
-
-#[tokio::test]
-async fn test_bash_runs_in_root_directory() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let zdx_home = temp_zdx_home();
-    let temp_dir = TempDir::new().unwrap();
-    std::fs::write(temp_dir.path().join("marker.txt"), "marker content").unwrap();
-
-    let mock_server = MockServer::start().await;
-
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-    let second_request_body = Arc::new(std::sync::Mutex::new(String::new()));
-    let second_request_body_clone = Arc::clone(&second_request_body);
-
-    let first_response = tool_use_sse(
-        "toolu_bash_002",
-        "bash",
-        r#"{"command": "ls", "description": "test command"}"#,
-    );
-    let second_response = fixtures::text_sse("Listed files.");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(move |req: &Request| {
-            let count = call_count_clone.fetch_add(1, Ordering::SeqCst);
-            if count == 0 {
-                sse_response(&first_response)
-            } else {
-                let body = String::from_utf8_lossy(&req.body).to_string();
-                *second_request_body_clone.lock().unwrap() = body;
-                sse_response(&second_response)
-            }
-        })
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args([
-            "--root",
-            temp_dir.path().to_str().unwrap(),
-            "--no-thread",
-            "exec",
-            "-m",
-            MOCK_MODEL,
-            "-p",
-            "List files",
-        ])
-        .assert()
-        .success();
-
-    let body = second_request_body.lock().unwrap().clone();
-    assert!(
-        body.contains("marker.txt"),
-        "ls should show marker.txt from root dir. Got: {body}"
-    );
-}
-
-/// End-to-end contract: a per-call `timeout_secs` is a foreground wait bound,
-/// not a kill deadline. The command outruns it and is relocated with its work
-/// intact, which `exec` then drains.
-#[tokio::test]
-async fn test_bash_per_call_timeout_relocates_instead_of_killing() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let temp_dir = TempDir::new().unwrap();
-    let zdx_home = temp_zdx_home();
-
-    let mock_server = MockServer::start().await;
-
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-    let second_request_body = Arc::new(std::sync::Mutex::new(String::new()));
-    let second_request_body_clone = Arc::clone(&second_request_body);
-
-    // The per-call `timeout_secs` only bounds the foreground wait: the command
-    // keeps running and is moved to the background rather than being killed.
-    // The command outlives its bound by several seconds so a loaded machine
-    // cannot let it finish first and hide which path was taken.
-    let first_response = tool_use_sse(
-        "toolu_bash_timeout",
-        "bash",
-        r#"{"command": "sleep 5", "description": "test command", "timeout_secs": 1}"#,
-    );
-    let second_response = fixtures::text_sse("Done.");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(move |req: &Request| {
-            let count = call_count_clone.fetch_add(1, Ordering::SeqCst);
-            if count == 0 {
-                sse_response(&first_response)
-            } else {
-                let body = String::from_utf8_lossy(&req.body).to_string();
-                *second_request_body_clone.lock().unwrap() = body;
-                sse_response(&second_response)
-            }
-        })
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    crate::fixtures::zdx_cmd()
-        .env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args([
-            "--root",
-            temp_dir.path().to_str().unwrap(),
-            "--no-thread",
-            "exec",
-            "-m",
-            MOCK_MODEL,
-            "-p",
-            "Run a slow command",
-        ])
-        .assert()
-        .success();
-
-    let body = second_request_body.lock().unwrap().clone();
-    // New structured envelope format (escaped in JSON content):
-    // {"ok":true,"data":{"backgrounded":true,...}}
-    assert!(
-        body.contains(r#"\"backgrounded\":true"#),
-        "Tool result should report a relocation, not a kill. Got: {body}"
-    );
-    assert!(
-        !body.contains(r#"\"timed_out\":true"#),
-        "A per-call timeout_secs must never kill the command. Got: {body}"
     );
 }
 
@@ -318,10 +192,11 @@ async fn test_bash_does_not_inherit_open_stdin() {
     );
 }
 
-/// A foreground command that outruns the bound is moved to the background and
-/// the `exec` process must then **wait for it**, not kill it: `zdx exec` owns
-/// the job's supervisor lease, so exiting early would kill exactly the slow
-/// work the handoff exists to preserve.
+/// A foreground command that outruns its bound is moved to the background
+/// and the `exec` process must then **wait for it**, not kill it: `zdx exec`
+/// owns the job's supervisor lease, so exiting early would kill exactly the
+/// slow work the handoff exists to preserve. The bound here is a per-call
+/// `timeout_secs`, which bounds only the foreground wait, never the command.
 ///
 /// This is the orchestrator-worker / subagent case, which all run as `zdx exec`.
 #[tokio::test]
@@ -332,15 +207,12 @@ async fn test_exec_drains_backgrounded_job_before_exiting() {
     }
     let temp_dir = TempDir::new().unwrap();
     let zdx_home = temp_zdx_home();
-    std::fs::write(
-        zdx_home.path().join("config.toml"),
-        "bash_foreground_bound_secs = 1\n",
-    )
-    .unwrap();
 
     let mock_server = MockServer::start().await;
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_clone = Arc::clone(&call_count);
+    let second_request_body = Arc::new(std::sync::Mutex::new(String::new()));
+    let second_request_body_clone = Arc::clone(&second_request_body);
 
     // Runs well past the 1s bound, writing before and after it, then marks
     // completion on disk. The marker only exists if the job ran to the end.
@@ -352,16 +224,19 @@ async fn test_exec_drains_backgrounded_job_before_exiting() {
     let first_response = tool_use_sse(
         "toolu_bash_drain",
         "bash",
-        &serde_json::json!({ "command": command, "description": "test command" }).to_string(),
+        &serde_json::json!({ "command": command, "description": "test command", "timeout_secs": 1 })
+            .to_string(),
     );
     let second_response = fixtures::text_sse("Done.");
 
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
-        .respond_with(move |_req: &Request| {
+        .respond_with(move |req: &Request| {
             if call_count_clone.fetch_add(1, Ordering::SeqCst) == 0 {
                 sse_response(&first_response)
             } else {
+                *second_request_body_clone.lock().unwrap() =
+                    String::from_utf8_lossy(&req.body).to_string();
                 sse_response(&second_response)
             }
         })
@@ -398,6 +273,15 @@ async fn test_exec_drains_backgrounded_job_before_exiting() {
         status.success(),
         "zdx exec should exit successfully: {status}"
     );
+    let body = second_request_body.lock().unwrap().clone();
+    assert!(
+        body.contains(r#"\"backgrounded\":true"#),
+        "Tool result should report a relocation, not a kill. Got: {body}"
+    );
+    assert!(
+        !body.contains(r#"\"timed_out\":true"#),
+        "A per-call timeout_secs must never kill the command. Got: {body}"
+    );
     assert!(
         done_marker.exists(),
         "exec exited before the backgrounded job finished; the job was killed"
@@ -411,82 +295,6 @@ async fn test_exec_drains_backgrounded_job_before_exiting() {
     assert!(
         started.elapsed() >= Duration::from_secs(3),
         "exec did not actually wait for the job: {:?}",
-        started.elapsed()
-    );
-}
-
-/// A command that finishes inside the bound is never adopted, so the process
-/// must exit immediately with nothing to drain.
-#[tokio::test]
-async fn test_exec_without_backgrounded_jobs_exits_immediately() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let temp_dir = TempDir::new().unwrap();
-    let zdx_home = temp_zdx_home();
-    std::fs::write(
-        zdx_home.path().join("config.toml"),
-        "bash_foreground_bound_secs = 30\n",
-    )
-    .unwrap();
-
-    let mock_server = MockServer::start().await;
-    let call_count = Arc::new(AtomicUsize::new(0));
-    let call_count_clone = Arc::clone(&call_count);
-
-    let first_response = tool_use_sse(
-        "toolu_bash_fast",
-        "bash",
-        r#"{"command": "echo quick", "description": "test command"}"#,
-    );
-    let second_response = fixtures::text_sse("Done.");
-
-    Mock::given(method("POST"))
-        .and(path("/v1/messages"))
-        .respond_with(move |_req: &Request| {
-            if call_count_clone.fetch_add(1, Ordering::SeqCst) == 0 {
-                sse_response(&first_response)
-            } else {
-                sse_response(&second_response)
-            }
-        })
-        .expect(2)
-        .mount(&mock_server)
-        .await;
-
-    let started = std::time::Instant::now();
-    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"));
-    cmd.env("ZDX_HOME", zdx_home.path())
-        .env("ANTHROPIC_API_KEY", "test-api-key")
-        .env("ANTHROPIC_BASE_URL", mock_server.uri())
-        .args([
-            "--root",
-            temp_dir.path().to_str().unwrap(),
-            "--no-thread",
-            "exec",
-            "-m",
-            MOCK_MODEL,
-            "-p",
-            "Run a fast command",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-    let mut child = cmd.spawn().expect("spawn zdx exec");
-    let status = timeout(Duration::from_secs(30), child.wait())
-        .await
-        .expect("fast exec should not hang")
-        .expect("wait for zdx");
-
-    assert!(
-        status.success(),
-        "zdx exec should exit successfully: {status}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(20),
-        "a run with nothing adopted must not wait: {:?}",
         started.elapsed()
     );
 }
@@ -606,39 +414,54 @@ fn process_alive(pid: i32) -> bool {
     std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
-/// Runs one `zdx exec --no-background-commands` turn whose single tool call is
-/// `tool_input`, and returns the tool definitions sent on the first request
-/// plus the raw body of the follow-up request that carries the tool result.
+/// Runs one `zdx exec --no-background-commands` turn that makes the tool
+/// calls `tool_inputs` one after another, and returns the tool definitions
+/// sent on the first request plus the raw body of each follow-up request
+/// (the one carrying the result of call `i` is at `i`).
 async fn exec_without_background(
     zdx_home: &TempDir,
     root: &TempDir,
-    tool_input: serde_json::Value,
-) -> (Vec<serde_json::Value>, String, Duration) {
+    tool_inputs: Vec<serde_json::Value>,
+) -> (Vec<serde_json::Value>, Vec<String>, Duration) {
     let mock_server = MockServer::start().await;
     let call_count = Arc::new(AtomicUsize::new(0));
     let call_count_clone = Arc::clone(&call_count);
     let first_tools = Arc::new(std::sync::Mutex::new(Vec::new()));
     let first_tools_clone = Arc::clone(&first_tools);
-    let second_body = Arc::new(std::sync::Mutex::new(String::new()));
-    let second_body_clone = Arc::clone(&second_body);
+    let later_bodies = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let later_bodies_clone = Arc::clone(&later_bodies);
 
-    let first_response = tool_use_sse("toolu_bash_bounded", "bash", &tool_input.to_string());
-    let second_response = fixtures::text_sse("Done.");
+    let calls = tool_inputs.len();
+    let responses: Vec<String> = tool_inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            tool_use_sse(
+                &format!("toolu_bash_bounded_{i}"),
+                "bash",
+                &input.to_string(),
+            )
+        })
+        .chain(std::iter::once(fixtures::text_sse("Done.")))
+        .collect();
 
     Mock::given(method("POST"))
         .and(path("/v1/messages"))
         .respond_with(move |req: &Request| {
-            if call_count_clone.fetch_add(1, Ordering::SeqCst) == 0 {
+            let n = call_count_clone.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
                 let body: serde_json::Value = req.body_json().unwrap_or_default();
                 *first_tools_clone.lock().unwrap() =
                     body["tools"].as_array().cloned().unwrap_or_default();
-                sse_response(&first_response)
             } else {
-                *second_body_clone.lock().unwrap() = String::from_utf8_lossy(&req.body).to_string();
-                sse_response(&second_response)
+                later_bodies_clone
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&req.body).to_string());
             }
+            sse_response(&responses[n.min(calls)])
         })
-        .expect(2)
+        .expect(u64::try_from(calls + 1).unwrap())
         .mount(&mock_server)
         .await;
 
@@ -673,15 +496,15 @@ async fn exec_without_background(
     );
 
     let tools = first_tools.lock().unwrap().clone();
-    let body = second_body.lock().unwrap().clone();
-    (tools, body, started.elapsed())
+    let bodies = later_bodies.lock().unwrap().clone();
+    (tools, bodies, started.elapsed())
 }
 
 /// Without background execution, the model is never offered background
-/// tools or a `background` property, and a foreground command runs past a
-/// short configured handoff bound to completion: it is neither killed nor
-/// moved to the background, and nothing is registered. This is the default
-/// subagent case.
+/// tools or a `background` property, `background: true` is refused before
+/// anything runs, and a foreground command runs past a short configured
+/// handoff bound to completion: it is neither killed nor moved to the
+/// background, and nothing is registered. This is the default subagent case.
 #[tokio::test]
 async fn test_exec_without_background_commands_runs_past_the_bound() {
     if !can_bind_localhost() {
@@ -696,11 +519,19 @@ async fn test_exec_without_background_commands_runs_past_the_bound() {
     )
     .unwrap();
 
+    let marker = root.path().join("must-not-exist");
     let command = "echo early-output; sleep 3; echo late-output";
-    let (tools, body, elapsed) = exec_without_background(
+    let (tools, bodies, elapsed) = exec_without_background(
         &zdx_home,
         &root,
-        serde_json::json!({ "command": command, "description": "test command" }),
+        vec![
+            serde_json::json!({
+                "command": format!("touch {}", marker.display()),
+                "description": "test command",
+                "background": true,
+            }),
+            serde_json::json!({ "command": command, "description": "test command" }),
+        ],
     )
     .await;
 
@@ -737,6 +568,10 @@ async fn test_exec_without_background_commands_runs_past_the_bound() {
         "{description}"
     );
 
+    assert!(bodies[0].contains("background_disabled"), "Got: {bodies:?}");
+    assert!(!marker.exists(), "the background command ran");
+
+    let body = &bodies[1];
     assert!(body.contains(r#"\"timed_out\":false"#), "Got: {body}");
     assert!(body.contains(r#"\"exit_code\":0"#), "Got: {body}");
     assert!(body.contains("late-output"), "output lost: {body}");
@@ -878,40 +713,4 @@ async fn read_pid_file(path: &std::path::Path) -> i32 {
     })
     .await
     .expect("command never started")
-}
-
-/// Without background execution, `background: true` is refused before
-/// anything runs, and no job is registered.
-#[tokio::test]
-async fn test_exec_without_background_commands_rejects_background_flag() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
-    let root = TempDir::new().unwrap();
-    let zdx_home = temp_zdx_home();
-    let marker = root.path().join("must-not-exist");
-
-    let (_, body, _) = exec_without_background(
-        &zdx_home,
-        &root,
-        serde_json::json!({
-            "command": format!("touch {}", marker.display()),
-            "description": "test command",
-            "background": true,
-        }),
-    )
-    .await;
-
-    assert!(body.contains("background_disabled"), "Got: {body}");
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    assert!(!marker.exists(), "the background command ran");
-    let registry = zdx_home.path().join("run").join("background");
-    let registered = std::fs::read_dir(&registry).map_or(0, |entries| {
-        entries
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "json"))
-            .count()
-    });
-    assert_eq!(registered, 0, "a background job was registered");
 }

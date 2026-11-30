@@ -178,9 +178,11 @@ fn bash_has_background_property(tools: &[serde_json::Value]) -> bool {
 }
 
 /// A subagent that does not opt in gets `bash` without background execution:
-/// no management tools and no `background` property.
+/// no management tools and no `background` property. One that opts in gets
+/// background execution together with the tools that read and stop its jobs,
+/// even when its `tools` list omits them.
 #[tokio::test]
-async fn test_exec_subagent_without_opt_in_has_no_background_execution() {
+async fn test_exec_subagent_background_execution_follows_the_opt_in() {
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
@@ -189,24 +191,13 @@ async fn test_exec_subagent_without_opt_in_has_no_background_execution() {
         "---\ndescription: Shell helper\ntools:\n  - bash\n  - read\n---\nYou run commands.\n",
     )
     .await;
-
     assert_eq!(sorted_names(&tools), vec!["bash", "read"]);
     assert!(!bash_has_background_property(&tools));
-}
 
-/// A subagent that opts in gets background execution together with the
-/// tools that read and stop its jobs, even when its `tools` list omits them.
-#[tokio::test]
-async fn test_exec_subagent_opt_in_gets_background_management_tools() {
-    if !can_bind_localhost() {
-        eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
-        return;
-    }
     let tools = subagent_tools(
         "---\ndescription: Shell helper\nbackground_commands: true\ntools:\n  - bash\n---\nYou run commands.\n",
     )
     .await;
-
     assert_eq!(
         sorted_names(&tools),
         vec!["background_kill", "background_output", "bash"]
