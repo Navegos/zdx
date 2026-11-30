@@ -354,72 +354,36 @@ mod tests {
         assert_eq!(parsed.objective.as_deref(), Some("test"));
     }
 
+    /// `search_queries` uses the shared string-or-array parser (its cases are
+    /// tested in `web_search`); `full_content` takes `"true"`/`"false"`
+    /// strings and refuses anything else.
     #[test]
-    fn test_search_queries_accepts_string() {
-        // LLM sometimes sends a single string instead of an array
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "search_queries": "gpt-5.3-codex CLI model"
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
+    fn test_string_inputs_are_coerced() {
+        let parse = |extra: serde_json::Value| {
+            let mut input = json!({ "url": "https://example.com", "objective": "test" });
+            input
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<FetchInput>(input)
+        };
         assert_eq!(
-            parsed.search_queries,
+            parse(json!({ "search_queries": "  gpt-5.3-codex CLI model " }))
+                .unwrap()
+                .search_queries,
             Some(vec!["gpt-5.3-codex CLI model".to_string()])
         );
-    }
-
-    #[test]
-    fn test_search_queries_accepts_array() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "search_queries": ["gpt-5.3-codex", "february 2026"]
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert_eq!(
-            parsed.search_queries,
-            Some(vec![
-                "gpt-5.3-codex".to_string(),
-                "february 2026".to_string()
-            ])
+        assert!(
+            parse(json!({ "full_content": "true" }))
+                .unwrap()
+                .full_content
         );
-    }
-
-    #[test]
-    fn test_search_queries_empty_string_becomes_none() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "search_queries": ""
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert!(parsed.search_queries.is_none());
-    }
-
-    #[test]
-    fn test_search_queries_whitespace_string_becomes_none() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "search_queries": "   "
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert!(parsed.search_queries.is_none());
-    }
-
-    #[test]
-    fn test_search_queries_array_items_are_trimmed() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "search_queries": ["  alpha  ", "beta"]
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert_eq!(
-            parsed.search_queries,
-            Some(vec!["alpha".to_string(), "beta".to_string()])
+        assert!(
+            !parse(json!({ "full_content": "false" }))
+                .unwrap()
+                .full_content
         );
+        assert!(parse(json!({ "full_content": "maybe" })).is_err());
     }
 
     #[test]
@@ -502,38 +466,5 @@ mod tests {
         let payload = serde_json::to_value(output).unwrap();
         assert_eq!(payload["error"]["code"], "invalid_input");
         assert_eq!(payload["error"]["message"], "url cannot be empty");
-    }
-
-    #[test]
-    fn test_full_content_accepts_string_true() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "full_content": "true"
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert!(parsed.full_content);
-    }
-
-    #[test]
-    fn test_full_content_accepts_string_false() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "full_content": "false"
-        });
-        let parsed: FetchInput = serde_json::from_value(input).unwrap();
-        assert!(!parsed.full_content);
-    }
-
-    #[test]
-    fn test_full_content_rejects_invalid_string() {
-        let input = json!({
-            "url": "https://example.com",
-            "objective": "test",
-            "full_content": "maybe"
-        });
-        let result: Result<FetchInput, _> = serde_json::from_value(input);
-        assert!(result.is_err());
     }
 }

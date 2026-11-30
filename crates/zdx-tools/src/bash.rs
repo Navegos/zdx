@@ -1326,58 +1326,27 @@ mod tests {
         assert!(apply_wait_bound(None, Some(600)).is_none());
     }
 
+    /// A command runs in the root directory, and its stdout, stderr, and exit
+    /// code come back untruncated.
     #[tokio::test]
     async fn test_bash_executes_command() {
         let temp = TempDir::new().unwrap();
+        std::fs::write(temp.path().join("test.txt"), "content").unwrap();
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "echo hello", "description": "test command"});
+        let input = json!({"command": "echo hello; ls; echo error >&2; exit 42", "description": "test command"});
 
         let result = execute_plain(&input, &ctx, None).await;
-        assert!(result.is_ok());
         let data = result.data().expect("should have data");
-        assert!(data["stdout"].as_str().unwrap().contains("hello"));
-        assert_eq!(data["exit_code"], 0);
+        let stdout = data["stdout"].as_str().unwrap();
+        assert!(
+            stdout.contains("hello") && stdout.contains("test.txt"),
+            "{stdout}"
+        );
+        assert!(data["stderr"].as_str().unwrap().contains("error"));
+        assert_eq!(data["exit_code"], 42);
         assert_eq!(data["timed_out"], false);
         assert_eq!(data["stdout_truncated"], false);
         assert_eq!(data["stderr_truncated"], false);
-    }
-
-    #[tokio::test]
-    async fn test_bash_captures_stderr() {
-        let temp = TempDir::new().unwrap();
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "echo error >&2", "description": "test command"});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(result.is_ok());
-        let data = result.data().expect("should have data");
-        assert!(data["stderr"].as_str().unwrap().contains("error"));
-    }
-
-    #[tokio::test]
-    async fn test_bash_captures_exit_code() {
-        let temp = TempDir::new().unwrap();
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "exit 42", "description": "test command"});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(result.is_ok());
-        let data = result.data().expect("should have data");
-        assert_eq!(data["exit_code"], 42);
-    }
-
-    #[tokio::test]
-    async fn test_bash_runs_in_root_directory() {
-        let temp = TempDir::new().unwrap();
-        std::fs::write(temp.path().join("test.txt"), "content").unwrap();
-
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "ls", "description": "test command"});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(result.is_ok());
-        let data = result.data().expect("should have data");
-        assert!(data["stdout"].as_str().unwrap().contains("test.txt"));
     }
 
     #[tokio::test]
@@ -1612,53 +1581,33 @@ mod tests {
         assert!(json_str.contains(r#""code":"invalid_input""#));
     }
 
+    /// A blank command, and a missing or blank description, are refused.
     #[tokio::test]
-    async fn test_bash_rejects_empty_command() {
+    async fn test_bash_rejects_blank_command_and_description() {
         let temp = TempDir::new().unwrap();
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "   ", "description": "test command"});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(!result.is_ok());
-        let payload = serde_json::to_value(result).unwrap();
-        assert_eq!(payload["error"]["code"], "invalid_input");
-        assert_eq!(payload["error"]["message"], "command cannot be empty");
-    }
-
-    #[tokio::test]
-    async fn test_bash_rejects_missing_description() {
-        let temp = TempDir::new().unwrap();
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "ls"});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(!result.is_ok());
-        let payload = serde_json::to_value(result).unwrap();
-        assert_eq!(payload["error"]["code"], "invalid_input");
-        assert!(
-            payload["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("description")
-        );
-    }
-
-    #[tokio::test]
-    async fn test_bash_rejects_empty_description() {
-        let temp = TempDir::new().unwrap();
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "ls", "description": "   "});
-
-        let result = execute_plain(&input, &ctx, None).await;
-        assert!(!result.is_ok());
-        let payload = serde_json::to_value(result).unwrap();
-        assert_eq!(payload["error"]["code"], "invalid_input");
-        assert!(
-            payload["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains("description")
-        );
+        for (input, message) in [
+            (
+                json!({"command": "   ", "description": "test command"}),
+                "command cannot be empty",
+            ),
+            (json!({"command": "ls"}), "description"),
+            (
+                json!({"command": "ls", "description": "   "}),
+                "description",
+            ),
+        ] {
+            let result = execute_plain(&input, &ctx, None).await;
+            let payload = serde_json::to_value(result).unwrap();
+            assert_eq!(payload["error"]["code"], "invalid_input", "{input}");
+            assert!(
+                payload["error"]["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains(message),
+                "{input}: {payload}"
+            );
+        }
     }
 
     #[tokio::test]

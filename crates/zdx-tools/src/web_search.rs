@@ -375,103 +375,44 @@ mod tests {
         );
     }
 
+    /// `search_queries` takes an array, a single string, or a stringified
+    /// array (LLMs and manual entry send all three); items are trimmed and a
+    /// blank value is no queries. `max_results` takes a string, and a blank
+    /// one keeps the default.
     #[test]
-    fn test_search_queries_accepts_string() {
-        // LLM sometimes sends a single string instead of an array
-        let input = json!({
-            "objective": "test query",
-            "search_queries": "gpt-5.3-codex CLI model"
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
+    fn test_string_inputs_are_coerced() {
+        let queries = |value: serde_json::Value| {
+            let input = json!({ "objective": "test query", "search_queries": value });
+            serde_json::from_value::<WebSearchInput>(input)
+                .unwrap()
+                .search_queries
+        };
+        let owned =
+            |items: &[&str]| Some(items.iter().map(ToString::to_string).collect::<Vec<_>>());
         assert_eq!(
-            parsed.search_queries,
-            Some(vec!["gpt-5.3-codex CLI model".to_string()])
+            queries(json!("gpt-5.3-codex CLI model")),
+            owned(&["gpt-5.3-codex CLI model"])
         );
-    }
-
-    #[test]
-    fn test_search_queries_accepts_json_array_string() {
-        let input = json!({
-            "objective": "test query",
-            "search_queries": "[\"kotlin-lsp neovim\", \"jetbrains kotlin-lsp\"]"
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
         assert_eq!(
-            parsed.search_queries,
-            Some(vec![
-                "kotlin-lsp neovim".to_string(),
-                "jetbrains kotlin-lsp".to_string()
-            ])
+            queries(json!("[\"kotlin-lsp neovim\", \"jetbrains kotlin-lsp\"]")),
+            owned(&["kotlin-lsp neovim", "jetbrains kotlin-lsp"])
         );
-    }
-
-    #[test]
-    fn test_search_queries_accepts_array() {
-        let input = json!({
-            "objective": "test query",
-            "search_queries": ["gpt-5.3-codex", "february 2026"]
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
+        assert_eq!(queries(json!(["alpha", "beta"])), owned(&["alpha", "beta"]));
         assert_eq!(
-            parsed.search_queries,
-            Some(vec![
-                "gpt-5.3-codex".to_string(),
-                "february 2026".to_string()
-            ])
+            queries(json!(["  alpha  ", "beta"])),
+            owned(&["alpha", "beta"])
         );
-    }
+        assert_eq!(queries(json!("")), None);
+        assert_eq!(queries(json!("   ")), None);
 
-    #[test]
-    fn test_search_queries_empty_string_becomes_none() {
-        let input = json!({
-            "objective": "test query",
-            "search_queries": ""
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
-        assert!(parsed.search_queries.is_none());
-    }
-
-    #[test]
-    fn test_search_queries_whitespace_string_becomes_none() {
-        let input = json!({
-            "objective": "test query",
-            "search_queries": "   "
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
-        assert!(parsed.search_queries.is_none());
-    }
-
-    #[test]
-    fn test_search_queries_array_items_are_trimmed() {
-        let input = json!({
-            "objective": "test query",
-            "search_queries": ["  alpha  ", "beta"]
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
-        assert_eq!(
-            parsed.search_queries,
-            Some(vec!["alpha".to_string(), "beta".to_string()])
-        );
-    }
-
-    #[test]
-    fn test_max_results_accepts_string() {
-        let input = json!({
-            "objective": "test query",
-            "max_results": "5"
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
-        assert_eq!(parsed.max_results, 5);
-    }
-
-    #[test]
-    fn test_max_results_blank_string_uses_default() {
-        let input = json!({
-            "objective": "test query",
-            "max_results": "   "
-        });
-        let parsed: WebSearchInput = serde_json::from_value(input).unwrap();
-        assert_eq!(parsed.max_results, 10);
+        let max_results = |value: &str| {
+            let input = json!({ "objective": "test query", "max_results": value });
+            serde_json::from_value::<WebSearchInput>(input)
+                .unwrap()
+                .max_results
+        };
+        assert_eq!(max_results("5"), 5);
+        assert_eq!(max_results("   "), 10);
     }
 
     #[test]

@@ -480,17 +480,30 @@ mod tests {
         assert_eq!(data["files"], json!([]));
     }
 
+    /// A blank pattern, an empty pattern list, and a list with a blank member
+    /// are refused.
     #[test]
-    fn test_empty_pattern_rejected() {
+    fn test_blank_patterns_are_rejected() {
         let temp = TempDir::new().unwrap();
         let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "  "});
 
-        let result = execute(&input, &ctx);
-        assert!(!result.is_ok());
-        let json_str = result.to_json_string();
-        assert!(json_str.contains(r#""code":"invalid_input""#));
-        assert!(json_str.contains("one or more non-empty glob patterns"));
+        for input in [
+            json!({"pattern": "  "}),
+            json!({"pattern": []}),
+            json!({"pattern": ["*.rs", " "]}),
+        ] {
+            let result = execute(&input, &ctx);
+            assert!(!result.is_ok());
+            let json_str = result.to_json_string();
+            assert!(
+                json_str.contains(r#""code":"invalid_input""#),
+                "{input}: {json_str}"
+            );
+            assert!(
+                json_str.contains("one or more non-empty glob patterns"),
+                "{input}"
+            );
+        }
     }
 
     #[test]
@@ -738,22 +751,6 @@ mod tests {
 
         let result = execute(&json!({"pattern": "[\"a\"]"}), &make_ctx(&temp));
         assert_eq!(result.data().unwrap()["files"], json!(["a"]));
-    }
-
-    #[test]
-    fn test_empty_pattern_array_and_member_are_rejected() {
-        let temp = TempDir::new().unwrap();
-        let ctx = make_ctx(&temp);
-
-        for input in [json!({"pattern": []}), json!({"pattern": ["*.rs", " "]})] {
-            let result = execute(&input, &ctx);
-            assert!(!result.is_ok());
-            assert!(
-                result
-                    .to_json_string()
-                    .contains("one or more non-empty glob patterns")
-            );
-        }
     }
 
     #[test]

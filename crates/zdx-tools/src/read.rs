@@ -756,101 +756,63 @@ mod tests {
 
     // String-to-number coercion tests (AI sometimes passes "600" instead of 600)
 
+    /// `offset` and `limit` take strings; blank strings keep the defaults.
     #[test]
     fn test_read_offset_and_limit_as_strings() {
         let temp = TempDir::new().unwrap();
-        let file_path = temp.path().join("lines.txt");
-        fs::write(&file_path, "line1\nline2\nline3\nline4\nline5\n").unwrap();
-
+        fs::write(
+            temp.path().join("lines.txt"),
+            "line1
+line2
+line3
+line4
+line5
+",
+        )
+        .unwrap();
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        // Pass both offset and limit as strings
-        let input = json!({"file_path": "lines.txt", "offset": "2", "limit": "2"});
 
+        let input = json!({"file_path": "lines.txt", "offset": "2", "limit": "2"});
         let result = execute(&input, &ctx);
-        assert!(result.is_ok());
         let data = result.data().expect("should have data");
-        assert_eq!(data["content"], "line2\nline3\n");
+        assert_eq!(
+            data["content"],
+            "line2
+line3
+"
+        );
         assert_eq!(data["offset"], 2);
         assert_eq!(data["lines_shown"], 2);
-    }
 
-    #[test]
-    fn test_read_offset_and_limit_empty_strings_use_defaults() {
-        let temp = TempDir::new().unwrap();
-        let file_path = temp.path().join("lines.txt");
-        fs::write(&file_path, "line1\nline2\nline3\n").unwrap();
-
-        let ctx = ToolContext::new(temp.path().to_path_buf(), None);
         let input = json!({"file_path": "lines.txt", "offset": " ", "limit": ""});
-
         let result = execute(&input, &ctx);
-        assert!(result.is_ok());
         let data = result.data().expect("should have data");
         assert_eq!(data["offset"], 1);
-        assert_eq!(data["lines_shown"], 3);
-        assert_eq!(data["content"], "line1\nline2\nline3\n");
+        assert_eq!(data["lines_shown"], 5);
     }
 
     // MIME detection tests (extension-based).
 
+    /// The image type comes from the extension alone: the file may be empty
+    /// or missing, and text or unsupported images are not images.
     #[test]
-    fn test_detect_jpeg_extension() {
+    fn test_image_mime_type_follows_the_extension() {
         let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.jpg");
-        File::create(&path).unwrap();
-
-        assert_eq!(image_mime_type(&path), Some("image/jpeg"));
-    }
-
-    #[test]
-    fn test_detect_png_extension() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.png");
-        File::create(&path).unwrap();
-
-        assert_eq!(image_mime_type(&path), Some("image/png"));
-    }
-
-    #[test]
-    fn test_detect_gif_extension() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.gif");
-        File::create(&path).unwrap();
-
-        assert_eq!(image_mime_type(&path), Some("image/gif"));
-    }
-
-    #[test]
-    fn test_detect_webp_extension() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.webp");
-        File::create(&path).unwrap();
-
-        assert_eq!(image_mime_type(&path), Some("image/webp"));
-    }
-
-    #[test]
-    fn test_detect_text_file_returns_none() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.txt");
-        fs::write(&path, "Hello, world!").unwrap();
-
-        assert_eq!(image_mime_type(&path), None);
-    }
-
-    #[test]
-    fn test_detect_nonexistent_file_uses_extension() {
-        let path = Path::new("/nonexistent/path/to/file.jpg");
-        assert_eq!(image_mime_type(path), Some("image/jpeg"));
-    }
-
-    #[test]
-    fn test_detect_unsupported_image_returns_none() {
-        let temp = TempDir::new().unwrap();
-        let path = temp.path().join("test.bmp");
-        File::create(&path).unwrap();
-
-        assert_eq!(image_mime_type(&path), None);
+        fs::write(temp.path().join("test.txt"), "Hello, world!").unwrap();
+        for (name, expected) in [
+            ("test.jpg", Some("image/jpeg")),
+            ("test.png", Some("image/png")),
+            ("test.gif", Some("image/gif")),
+            ("test.webp", Some("image/webp")),
+            ("test.bmp", None),
+            ("test.txt", None),
+        ] {
+            assert_eq!(image_mime_type(&temp.path().join(name)), expected, "{name}");
+        }
+        assert_eq!(
+            image_mime_type(Path::new("/nonexistent/path/to/file.jpg")),
+            Some("image/jpeg")
+        );
     }
 
     #[test]

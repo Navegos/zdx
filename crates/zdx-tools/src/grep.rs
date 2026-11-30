@@ -1451,18 +1451,57 @@ mod tests {
         assert_eq!(data["total_matches"], 3);
     }
 
+    /// LLMs send numbers, booleans, and single paths as strings; each is
+    /// coerced to the parameter's type.
     #[test]
-    fn test_case_insensitive_as_string() {
+    fn test_string_parameters_are_coerced() {
         let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("test.txt"), "Hello\nhello\n").unwrap();
-
+        fs::create_dir_all(temp.path().join("sub")).unwrap();
+        fs::write(
+            temp.path().join("sub/nested.txt"),
+            "match here
+",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("case.txt"),
+            "Hello
+hello
+",
+        )
+        .unwrap();
+        fs::write(
+            temp.path().join("context.txt"),
+            "line1
+line2
+TARGET
+line4
+line5
+",
+        )
+        .unwrap();
+        let many: String = (0..20).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "row {i}");
+            s
+        });
+        fs::write(temp.path().join("many.txt"), &many).unwrap();
         let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "hello", "case_insensitive": "true"});
+        let run = |input: serde_json::Value| execute(&input, &ctx).data().unwrap().clone();
 
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
+        let data = run(json!({"pattern": "hello", "case_insensitive": "true"}));
         assert_eq!(data["total_matches"], 2);
+
+        let data = run(json!({"pattern": "match", "paths": "sub"}));
+        assert_eq!(data["total_matches"], 1);
+        assert_eq!(data["matches"][0]["file"], "sub/nested.txt");
+
+        let data = run(json!({"pattern": "TARGET", "context_lines": "1"}));
+        assert_eq!(data["matches"][0]["context_before"], json!(["line2"]));
+        assert_eq!(data["matches"][0]["context_after"], json!(["line4"]));
+
+        let data = run(json!({"pattern": "row", "max_count": "5"}));
+        assert_eq!(data["total_matches"], 5);
+        assert_eq!(data["truncated"], true);
     }
 
     #[test]
@@ -1521,23 +1560,6 @@ mod tests {
             .map(|m| m["file"].as_str().unwrap())
             .collect();
         assert_eq!(files, vec!["one/a.txt", "two/b.txt"]);
-    }
-
-    #[test]
-    fn test_paths_accepts_single_string() {
-        let temp = TempDir::new().unwrap();
-        fs::create_dir_all(temp.path().join("sub")).unwrap();
-        fs::write(temp.path().join("sub/nested.txt"), "match here\n").unwrap();
-        fs::write(temp.path().join("root.txt"), "match here too\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "match", "paths": "sub"});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        assert_eq!(data["total_matches"], 1);
-        assert_eq!(data["matches"][0]["file"], "sub/nested.txt");
     }
 
     #[test]
@@ -1787,154 +1809,57 @@ mod tests {
         assert!(json_str.contains(r#""code":"invalid_glob""#));
     }
 
+    /// `context_lines` adds lines around a match, stops at the file's edges,
+    /// is capped at `MAX_CONTEXT_LINES`, and leaves the fields out when it is
+    /// zero or not given.
     #[test]
     fn test_context_lines() {
         let temp = TempDir::new().unwrap();
-        let content = "line1\nline2\nline3\nTARGET\nline5\nline6\nline7\n";
-        fs::write(temp.path().join("ctx.txt"), content).unwrap();
-
+        fs::write(
+            temp.path().join("ctx.txt"),
+            "line1\nline2\nline3\nTARGET\nline5\nline6\nline7\n",
+        )
+        .unwrap();
+        fs::write(temp.path().join("edge.txt"), "FIRST\nline2\nline3\n").unwrap();
+        let rows: String = (1..=20).fold(String::new(), |mut s, i| {
+            let _ = writeln!(s, "row{i}");
+            s
+        });
+        fs::write(temp.path().join("rows.txt"), &rows).unwrap();
         let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "TARGET", "context_lines": 2});
+        let first_match = |input: serde_json::Value| {
+            let result = execute(&input, &ctx);
+            result.data().unwrap()["matches"][0].clone()
+        };
 
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        assert_eq!(data["total_matches"], 1);
-
-        let m = &data["matches"][0];
+        let m = first_match(json!({"pattern": "TARGET", "context_lines": 2}));
         assert_eq!(m["text"], "TARGET");
         assert_eq!(m["line_number"], 4);
+        assert_eq!(m["context_before"], json!(["line2", "line3"]));
+        assert_eq!(m["context_after"], json!(["line5", "line6"]));
 
-        let before: Vec<&str> = m["context_before"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(before, vec!["line2", "line3"]);
-
-        let after: Vec<&str> = m["context_after"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(after, vec!["line5", "line6"]);
-    }
-
-    #[test]
-    fn test_context_lines_at_file_boundaries() {
-        let temp = TempDir::new().unwrap();
-        let content = "FIRST\nline2\nline3\n";
-        fs::write(temp.path().join("edge.txt"), content).unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "FIRST", "context_lines": 3});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let m = &data["matches"][0];
-
-        // No context_before for first line — field absent (skip_serializing_if)
+        let m = first_match(json!({"pattern": "FIRST", "context_lines": 3}));
         assert!(m.get("context_before").is_none());
+        assert_eq!(m["context_after"], json!(["line2", "line3"]));
 
-        // Only 2 lines after (line2, line3)
-        let after: Vec<&str> = m["context_after"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(after, vec!["line2", "line3"]);
-    }
+        let m = first_match(json!({"pattern": "^row10$", "context_lines": 99}));
+        assert_eq!(
+            m["context_before"].as_array().unwrap().len(),
+            MAX_CONTEXT_LINES
+        );
+        assert_eq!(
+            m["context_after"].as_array().unwrap().len(),
+            MAX_CONTEXT_LINES
+        );
 
-    #[test]
-    fn test_context_lines_zero() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("test.txt"), "line1\nTARGET\nline3\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "TARGET", "context_lines": 0});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let m = &data["matches"][0];
-        // With skip_serializing_if = "Vec::is_empty", these keys should be absent
-        assert!(m.get("context_before").is_none());
-        assert!(m.get("context_after").is_none());
-    }
-
-    #[test]
-    fn test_context_lines_default_omitted() {
-        // When context_lines is not provided, context fields should be absent from output
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("test.txt"), "line1\nTARGET\nline3\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "TARGET"});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let m = &data["matches"][0];
-        assert!(m.get("context_before").is_none());
-        assert!(m.get("context_after").is_none());
-    }
-
-    #[test]
-    fn test_context_lines_clamped() {
-        // Values > MAX_CONTEXT_LINES should be clamped
-        let temp = TempDir::new().unwrap();
-        let mut content = String::new();
-        for i in 1..=20 {
-            let _ = writeln!(content, "line{i}");
+        for input in [
+            json!({"pattern": "TARGET", "context_lines": 0}),
+            json!({"pattern": "TARGET"}),
+        ] {
+            let m = first_match(input.clone());
+            assert!(m.get("context_before").is_none(), "{input}");
+            assert!(m.get("context_after").is_none(), "{input}");
         }
-        fs::write(temp.path().join("test.txt"), &content).unwrap();
-
-        let ctx = make_ctx(&temp);
-        // Request 99 context lines, should be clamped to MAX_CONTEXT_LINES (5)
-        let input = json!({"pattern": "line10", "context_lines": 99});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let m = &data["matches"][0];
-        let before = m["context_before"].as_array().unwrap();
-        let after = m["context_after"].as_array().unwrap();
-        assert_eq!(before.len(), MAX_CONTEXT_LINES);
-        assert_eq!(after.len(), MAX_CONTEXT_LINES);
-    }
-
-    #[test]
-    fn test_context_lines_as_string() {
-        // LLMs may send context_lines as a string
-        let temp = TempDir::new().unwrap();
-        let content = "line1\nline2\nTARGET\nline4\nline5\n";
-        fs::write(temp.path().join("test.txt"), content).unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "TARGET", "context_lines": "1"});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let m = &data["matches"][0];
-        let before: Vec<&str> = m["context_before"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(before, vec!["line2"]);
-        let after: Vec<&str> = m["context_after"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(after, vec!["line4"]);
     }
 
     #[test]
@@ -2165,124 +2090,60 @@ mod tests {
         assert_eq!(data["truncated"], false);
     }
 
-    #[test]
-    fn test_max_count_as_string() {
-        let temp = TempDir::new().unwrap();
-        let content: String = (0..20).fold(String::new(), |mut s, i| {
-            let _ = writeln!(s, "line {i}");
-            s
-        });
-        fs::write(temp.path().join("test.txt"), &content).unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "line", "max_count": "5"});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        assert_eq!(data["total_matches"], 5);
-        assert_eq!(data["truncated"], true);
-    }
-
     // --- extract_unique tests ---
 
+    /// With a capture group the values are group 1, otherwise the whole
+    /// match; values are unique and sorted.
     #[test]
     fn test_extract_unique_with_capture_group() {
         let temp = TempDir::new().unwrap();
-        let content = "Hello #rust and #python\nMore #rust and #go\nAlso #python\n";
-        fs::write(temp.path().join("notes.md"), content).unwrap();
-
+        fs::write(
+            temp.path().join("notes.md"),
+            "Hello #rust and #python\nMore #rust and #go\nAlso #python\n",
+        )
+        .unwrap();
         let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#([a-zA-Z][a-zA-Z0-9_-]*)",
-            "extract_unique": true
-        });
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let values: Vec<&str> = data["values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        // Capture group 1 extracts tag name without #
-        assert_eq!(values, vec!["go", "python", "rust"]);
-        assert_eq!(data["total_unique"], 3);
-        assert_eq!(data["truncated"], false);
+        for (pattern, expected) in [
+            (
+                r"#([a-zA-Z][a-zA-Z0-9_-]*)",
+                json!(["go", "python", "rust"]),
+            ),
+            (
+                r"#[a-zA-Z][a-zA-Z0-9_-]*",
+                json!(["#go", "#python", "#rust"]),
+            ),
+        ] {
+            let result = execute(&json!({"pattern": pattern, "extract_unique": true}), &ctx);
+            let data = result.data().unwrap();
+            assert_eq!(data["values"], expected, "{pattern}");
+            assert_eq!(data["total_unique"], 3);
+            assert_eq!(data["truncated"], false);
+        }
     }
 
-    #[test]
-    fn test_extract_unique_full_match_no_capture() {
-        let temp = TempDir::new().unwrap();
-        let content = "Hello #rust and #python\nMore #rust and #go\n";
-        fs::write(temp.path().join("notes.md"), content).unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#[a-zA-Z][a-zA-Z0-9_-]*",
-            "extract_unique": true
-        });
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let values: Vec<&str> = data["values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        // No capture group -> full match including #
-        assert_eq!(values, vec!["#go", "#python", "#rust"]);
-        assert_eq!(data["total_unique"], 3);
-    }
-
+    /// Values are deduplicated across files and follow the glob; matching can
+    /// ignore case while values stay as written; no match is an empty list.
     #[test]
     fn test_extract_unique_across_files() {
         let temp = TempDir::new().unwrap();
         fs::write(temp.path().join("a.md"), "tags: #alpha #beta\n").unwrap();
-        fs::write(temp.path().join("b.md"), "tags: #beta #gamma\n").unwrap();
-
+        fs::write(temp.path().join("b.md"), "tags: #beta #gamma #Beta\n").unwrap();
+        fs::write(temp.path().join("code.rs"), "#skip\n").unwrap();
         let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#([a-zA-Z]+)",
-            "extract_unique": true,
-            "glob": "*.md"
-        });
+        let run = |input: serde_json::Value| execute(&input, &ctx).data().unwrap().clone();
 
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let values: Vec<&str> = data["values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        // Deduplicated across both files
-        assert_eq!(values, vec!["alpha", "beta", "gamma"]);
-    }
+        let data = run(json!({"pattern": r"#([a-z]+)", "extract_unique": true, "glob": "*.md"}));
+        assert_eq!(data["values"], json!(["alpha", "beta", "gamma"]));
 
-    #[test]
-    fn test_extract_unique_case_insensitive() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("test.md"), "#Rust #rust #RUST\n").unwrap();
+        let data = run(json!({
+            "pattern": r"#(beta)", "extract_unique": true, "case_insensitive": true
+        }));
+        assert_eq!(data["values"], json!(["Beta", "beta"]));
 
-        let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#([a-zA-Z]+)",
-            "extract_unique": true,
-            "case_insensitive": true
-        });
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let values = data["values"].as_array().unwrap();
-        // Case-insensitive matching but BTreeSet dedup is case-sensitive on extracted text
-        assert_eq!(values.len(), 3); // "RUST", "Rust", "rust" are distinct strings
+        let data = run(json!({"pattern": r"#[0-9]+", "extract_unique": true}));
+        assert_eq!(data["total_unique"], 0);
+        assert_eq!(data["values"], json!([]));
+        assert_eq!(data["truncated"], false);
     }
 
     #[test]
@@ -2307,50 +2168,6 @@ mod tests {
         assert_eq!(data["total_unique"], 5);
         assert_eq!(data["truncated"], true);
         assert_eq!(data["values"].as_array().unwrap().len(), 5);
-    }
-
-    #[test]
-    fn test_extract_unique_no_matches() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("test.txt"), "nothing here\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#[a-z]+",
-            "extract_unique": true
-        });
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        assert_eq!(data["total_unique"], 0);
-        assert_eq!(data["values"].as_array().unwrap().len(), 0);
-        assert_eq!(data["truncated"], false);
-    }
-
-    #[test]
-    fn test_extract_unique_with_glob_filter() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("notes.md"), "#keep\n").unwrap();
-        fs::write(temp.path().join("code.rs"), "#skip\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({
-            "pattern": r"#([a-z]+)",
-            "extract_unique": true,
-            "glob": "*.md"
-        });
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        let values: Vec<&str> = data["values"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert_eq!(values, vec!["keep"]);
     }
 
     #[test]
@@ -2389,31 +2206,22 @@ mod type_filter_tests {
         ToolContext::new(dir.path().to_path_buf(), None)
     }
 
+    /// `type` restricts the search to that language's files; without it every
+    /// file is searched.
     #[test]
     fn test_type_filter_rust_restricts_to_rs_files() {
         let temp = TempDir::new().unwrap();
         fs::write(temp.path().join("code.rs"), "fn main() {}\n").unwrap();
         fs::write(temp.path().join("notes.md"), "fn docs\n").unwrap();
-
         let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "fn", "type": "rust"});
 
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
+        let result = execute(&json!({"pattern": "fn", "type": "rust"}), &ctx);
         let data = result.data().unwrap();
-        let files: Vec<&str> = data["matches"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|m| m["file"].as_str().unwrap())
-            .collect();
-        assert!(
-            files
-                .iter()
-                .all(|f| std::path::Path::new(f).extension() == Some(std::ffi::OsStr::new("rs"))),
-            "expected only .rs, got: {files:?}"
-        );
         assert_eq!(data["total_matches"], 1);
+        assert_eq!(data["matches"][0]["file"], "code.rs");
+
+        let result = execute(&json!({"pattern": "fn"}), &ctx);
+        assert_eq!(result.data().unwrap()["total_matches"], 2);
     }
 
     #[test]
@@ -2462,21 +2270,6 @@ mod type_filter_tests {
             "got: {json_str}"
         );
         assert!(json_str.contains("not/[valid"), "got: {json_str}");
-    }
-
-    #[test]
-    fn test_type_filter_absent_searches_all_files() {
-        let temp = TempDir::new().unwrap();
-        fs::write(temp.path().join("code.rs"), "fn main() {}\n").unwrap();
-        fs::write(temp.path().join("notes.md"), "fn docs\n").unwrap();
-
-        let ctx = make_ctx(&temp);
-        let input = json!({"pattern": "fn"});
-
-        let result = execute(&input, &ctx);
-        assert!(result.is_ok());
-        let data = result.data().unwrap();
-        assert_eq!(data["total_matches"], 2);
     }
 
     #[test]
