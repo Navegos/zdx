@@ -530,21 +530,21 @@ fn built_in_definitions() -> Result<Vec<SubagentDefinition>> {
     [
         (
             manifest_dir.join("subagents").join("explorer.md"),
-            zdx_assets::EXPLORER_SUBAGENT,
+            crate::assets::bundled().explorer_subagent,
         ),
         (
             manifest_dir.join("subagents").join("oracle.md"),
-            zdx_assets::ORACLE_SUBAGENT,
+            crate::assets::bundled().oracle_subagent,
         ),
         (
             manifest_dir
                 .join("subagents")
                 .join("html-artifact-specialist.md"),
-            zdx_assets::HTML_ARTIFACT_SPECIALIST_SUBAGENT,
+            crate::assets::bundled().html_artifact_specialist_subagent,
         ),
         (
             manifest_dir.join("subagents").join("orchestrator.md"),
-            zdx_assets::ORCHESTRATOR_SUBAGENT,
+            crate::assets::bundled().orchestrator_subagent,
         ),
     ]
     .into_iter()
@@ -565,7 +565,7 @@ pub fn load_builtin_orchestrator() -> Result<SubagentDefinition> {
     parse_subagent_content(
         &path,
         SubagentSource::BuiltIn,
-        zdx_assets::ORCHESTRATOR_SUBAGENT,
+        crate::assets::bundled().orchestrator_subagent,
     )
 }
 

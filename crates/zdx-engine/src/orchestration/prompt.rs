@@ -89,9 +89,9 @@ pub fn prepare_turn(
         }
     }
     let layer = if route.is_some() {
-        crate::prompts::TELEGRAM_INSTRUCTION_LAYER
+        crate::assets::bundled().telegram_instruction_layer
     } else {
-        crate::prompts::EXEC_INSTRUCTION_LAYER
+        crate::assets::bundled().exec_instruction_layer
     };
     let layer = layer.trim();
     if !layer.is_empty() {
@@ -140,10 +140,10 @@ pub fn prepare_ordinary_turn(
     layer: OrdinaryLayer,
 ) -> Result<OrdinaryPrompt> {
     let layer = match layer {
-        OrdinaryLayer::Telegram => crate::prompts::TELEGRAM_INSTRUCTION_LAYER,
-        OrdinaryLayer::Chat => crate::prompts::CHAT_INSTRUCTION_LAYER,
-        OrdinaryLayer::Acp => crate::prompts::ACP_INSTRUCTION_LAYER,
-        OrdinaryLayer::Exec => crate::prompts::EXEC_INSTRUCTION_LAYER,
+        OrdinaryLayer::Telegram => crate::assets::bundled().telegram_instruction_layer,
+        OrdinaryLayer::Chat => crate::assets::bundled().chat_instruction_layer,
+        OrdinaryLayer::Acp => crate::assets::bundled().acp_instruction_layer,
+        OrdinaryLayer::Exec => crate::assets::bundled().exec_instruction_layer,
     }
     .trim();
     let layers: Vec<&str> = (!layer.is_empty()).then_some(layer).into_iter().collect();
@@ -523,7 +523,7 @@ mod tests {
         assert!(
             telegram
                 .system_prompt
-                .contains(crate::prompts::TELEGRAM_INSTRUCTION_LAYER.trim())
+                .contains(crate::assets::bundled().telegram_instruction_layer.trim())
         );
 
         // Exact profile tool surface, no default-toolset fallback.
@@ -538,11 +538,11 @@ mod tests {
         let cli = prepare_turn(&quiet_config(), dir.path(), &definition, None).unwrap();
         assert!(
             cli.system_prompt
-                .contains(crate::prompts::EXEC_INSTRUCTION_LAYER.trim())
+                .contains(crate::assets::bundled().exec_instruction_layer.trim())
         );
         assert!(
             !cli.system_prompt
-                .contains(crate::prompts::TELEGRAM_INSTRUCTION_LAYER.trim())
+                .contains(crate::assets::bundled().telegram_instruction_layer.trim())
         );
     }
 

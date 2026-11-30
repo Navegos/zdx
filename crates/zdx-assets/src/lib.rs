@@ -112,39 +112,16 @@ pub const ORCHESTRATOR_SUBAGENT: &str = include_str!("../subagents/orchestrator.
 // Bundled skills (materialized into `$ZDX_HOME/bundled-skills` at runtime)
 // ---------------------------------------------------------------------------
 
-/// A single embedded bundled-skill asset.
-pub struct BundledSkillAsset {
-    pub relative_path: &'static str,
-    pub bytes: &'static [u8],
-}
-
-include!(concat!(env!("OUT_DIR"), "/bundled_skills_manifest.rs"));
-
-/// Returns the full list of embedded bundled-skill assets.
-#[must_use]
-pub fn bundled_skill_assets() -> &'static [BundledSkillAsset] {
-    BUNDLED_SKILL_ASSETS
-}
+/// Embedded bundled-skill files: `(path relative to bundled_skills/, bytes)`.
+pub const BUNDLED_SKILL_FILES: &[(&str, &[u8])] =
+    include!(concat!(env!("OUT_DIR"), "/bundled_skills_manifest.rs"));
 
 // ---------------------------------------------------------------------------
 // Bundled custom slash commands (loaded in-memory at runtime)
 // ---------------------------------------------------------------------------
 
-/// A single embedded bundled-command asset.
-///
-/// Each entry corresponds to a Markdown file under
-/// `crates/zdx-assets/bundled_commands/`. The file stem becomes the slash
-/// command name; the bytes are the raw Markdown body (with optional
-/// `description` frontmatter).
-pub struct BundledCommandAsset {
-    pub relative_path: &'static str,
-    pub bytes: &'static [u8],
-}
-
-include!(concat!(env!("OUT_DIR"), "/bundled_commands_manifest.rs"));
-
-/// Returns the full list of embedded bundled-command assets.
-#[must_use]
-pub fn bundled_command_assets() -> &'static [BundledCommandAsset] {
-    BUNDLED_COMMAND_ASSETS
-}
+/// Embedded bundled-command files: `(path relative to bundled_commands/,
+/// bytes)`. The file stem becomes the slash command name; the bytes are the raw
+/// Markdown body (with optional `description` frontmatter).
+pub const BUNDLED_COMMAND_FILES: &[(&str, &[u8])] =
+    include!(concat!(env!("OUT_DIR"), "/bundled_commands_manifest.rs"));

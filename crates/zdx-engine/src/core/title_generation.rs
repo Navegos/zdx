@@ -9,7 +9,6 @@ use anyhow::{Result, anyhow};
 
 use crate::config::ThinkingLevel;
 use crate::core::subagent::{ExecSubagentOptions, run_exec_subagent};
-use crate::prompts::THREAD_TITLE_PROMPT_TEMPLATE;
 
 /// Model used when the configured title model fails.
 const FALLBACK_TITLE_MODEL: &str = "openai-codex:gpt-6-luna";
@@ -57,7 +56,9 @@ async fn generate_with_model(
     parent_thread_id: Option<&str>,
 ) -> Result<String> {
     let message = crate::core::handoff_generation::seed_title_text(message);
-    let prompt = THREAD_TITLE_PROMPT_TEMPLATE.replace("{{MESSAGE}}", message);
+    let prompt = crate::assets::bundled()
+        .thread_title_prompt_template
+        .replace("{{MESSAGE}}", message);
 
     let spec = crate::models::ModelSpec::parse(title_model);
     let options = ExecSubagentOptions {

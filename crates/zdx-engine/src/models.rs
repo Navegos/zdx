@@ -11,15 +11,13 @@ use std::sync::{Mutex, OnceLock};
 
 use serde::Deserialize;
 
-const DEFAULT_MODELS_TOML: &str = zdx_assets::DEFAULT_MODELS_TOML;
-
 pub fn default_models_toml() -> &'static str {
-    DEFAULT_MODELS_TOML
+    crate::assets::bundled().default_models_toml
 }
 
 /// Embedded `model_overrides.toml`.
 pub fn default_model_overrides_toml() -> &'static str {
-    zdx_assets::MODEL_OVERRIDES_TOML
+    crate::assets::bundled().model_overrides_toml
 }
 
 /// Pricing information for a model (prices per million tokens).
@@ -102,7 +100,7 @@ pub fn available_models() -> &'static [ModelOption] {
         .get_or_init(|| {
             let mut models =
                 load_models_from_path(&crate::config::paths::zdx_home().join("models.toml"))
-                    .or_else(|| load_models_from_str(DEFAULT_MODELS_TOML))
+                    .or_else(|| load_models_from_str(default_models_toml()))
                     .unwrap_or_default();
             let (overrides, _) = load_user_model_overrides();
             apply_user_model_overrides(&mut models, &overrides);

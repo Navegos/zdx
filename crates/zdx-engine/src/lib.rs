@@ -1,6 +1,7 @@
 //! ZDX engine: runtime, config, agent orchestration, and engine-backed tools.
 
 pub mod agent_activity;
+pub mod assets;
 pub mod audio;
 pub mod background_activity;
 pub mod config;

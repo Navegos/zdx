@@ -16,7 +16,7 @@ use zdx_engine::core::thread_persistence::ThreadPersistenceOptions;
 use zdx_engine::job_scheduler::{self, JobResolution};
 use zdx_engine::jobs::records::JobsHome;
 use zdx_engine::jobs::{self, JobRunSettings, JobSpec};
-use zdx_engine::{config, prompts, subagents};
+use zdx_engine::{config, subagents};
 
 use super::exec;
 use super::go_program::{self, GoProgram};
@@ -74,10 +74,8 @@ struct PreparedJobRun {
 /// Jobs are one-shot non-interactive runs, so they carry the exec layer and
 /// add the job-specific rules on top of it.
 fn job_instruction_layers() -> [&'static str; 2] {
-    [
-        prompts::EXEC_INSTRUCTION_LAYER,
-        prompts::JOB_INSTRUCTION_LAYER,
-    ]
+    let assets = zdx_engine::assets::bundled();
+    [assets.exec_instruction_layer, assets.job_instruction_layer]
 }
 
 /// Who is asking for a job run or listing: the caller's root and config

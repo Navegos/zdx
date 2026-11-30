@@ -4,12 +4,12 @@ zdx is a terminal-based AI coding assistant: a Rust engine with a non-interactiv
 
 ## Workspace Layout
 
-- **zdx (binary):** CLI + exec mode. Bare `zdx` on a terminal execs the Go chat TUI (`zdx-go tui`).
+- **zdx (binary):** CLI + exec mode. Bare `zdx` on a terminal execs the Go chat TUI (`zdx-go tui`). The only crate that depends on zdx-assets: `main` registers the asset content with the engine (`zdx_engine::assets::register`) before anything else runs.
 - **zdx-types:** Pure shared value types (DTOs/enums) used across providers, tools, and events. No runtime deps. Also holds pure shared projections such as `tool_view` (the display model of one tool call that the Mini App and the Go transcript layout render).
-- **zdx-assets:** Embedded asset content (prompts, instruction layers, default TOMLs, bundled skills, built-in subagents). No runtime deps.
-- **zdx-providers:** LLM provider implementations (Anthropic, OpenAI, Gemini, etc.). Depends on zdx-types and zdx-assets.
+- **zdx-assets:** Embedded asset content (prompts, instruction layers, default TOMLs, bundled skills, built-in subagents). No runtime deps. Only the binary depends on it, so an asset edit rebuilds zdx-assets and the binary, not the engine or providers.
+- **zdx-providers:** LLM provider implementations (Anthropic, OpenAI, Gemini, etc.). Depends on zdx-types. The caller passes in asset content it needs (the Codex fallback system prompt, `ProviderBuildContext::fallback_system_prompt`).
 - **zdx-tools:** Leaf tool implementations (bash, edit, read, write, glob, grep, etc.) with a minimal ToolContext, plus Unix supervision for invocation-owned process groups. Depends on zdx-types.
-- **zdx-engine:** Runtime engine: config, agent orchestration, thread persistence, skills, subagents, engine-backed tools, and all remaining runtime modules. Depends on zdx-types, zdx-assets, zdx-providers, zdx-tools.
+- **zdx-engine:** Runtime engine: config, agent orchestration, thread persistence, skills, subagents, engine-backed tools, and all remaining runtime modules. Depends on zdx-types, zdx-providers, zdx-tools. Reads asset content through `assets::bundled()`, which the binary registers at startup (test builds register zdx-assets on first use).
 - **apps (Go, outside the Cargo workspace):** one Go module (`apps/go.mod`) and one binary, `zdx-go` (`apps/cmd/zdx-go`), with a command per program below. Rust `zdx` stays the only command people type: it execs `zdx-go <command> --root ROOT` in its own place (`zdx-cli/src/cli/commands/go_program.rs`, the `GoProgram` contract), and the bot service runs `zdx-go gateway` directly. One module keeps one dependency graph, so the tests and the shipped binary use the same versions.
 - **apps/gateway (Go):** the Telegram bot and Mini App server (`zdx-go gateway`). A client of the engine socket and the CLI; `zdx bot` and the `bot` service run it.
 - **apps/tui (Go):** the chat TUI (`zdx-go tui`, Bubble Tea). A client of the engine socket: every turn is a `chat` ordinary submit the service runs; it streams the turn's events and reads the saved thread through `thread_view`. It runs no agent and writes no file.
@@ -25,7 +25,7 @@ Config provenance is an opt-in companion to the engine's layered loader: `Config
 
 ## Prompt Architecture
 
-Prompt assembly is layered in `zdx-engine` (assets come from `zdx-assets`):
+Prompt assembly is layered in `zdx-engine` (asset content comes from `zdx-assets`, registered by the binary):
 
 - **Base system prompt:** `prompts/system_prompt_template.md` is the canonical default prompt.
 - **Prompt layers:** additive prompt fragments appended after the base prompt. These are used for surface/runtime constraints (for example Telegram or exec output guidance) and behavior harnesses (for example job/headless execution). Jobs stack the exec layer and the job layer; a job that names a subagent gets the project-instructions, Safety/Git, and runtime-layer partials appended to the subagent body.

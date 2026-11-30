@@ -2637,6 +2637,7 @@ dependencies = [
  "url",
  "uuid",
  "wiremock",
+ "zdx-assets",
  "zdx-engine",
 ]
 
@@ -2702,7 +2703,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "zdx-assets",
  "zdx-types",
 ]
 

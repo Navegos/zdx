@@ -159,6 +159,9 @@ pub struct ProviderBuildContext<'a> {
     /// Send earlier turns' signed thinking back on Anthropic's first-party
     /// routes (`anthropic`, `claude-cli`); from `claude_thinking_replay`.
     pub replay_thinking: bool,
+    /// System prompt for a request that has none. Only `OpenAICodex` uses it:
+    /// its backend needs one.
+    pub fallback_system_prompt: &'a str,
 }
 
 /// Provider selection based on model naming.

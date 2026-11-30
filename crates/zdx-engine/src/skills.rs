@@ -8,8 +8,8 @@ use std::{fmt, fs};
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use zdx_assets::BundledSkillAsset;
 
+use crate::assets::BundledFile;
 use crate::config::{SkillSourceToggles, paths};
 
 const BUNDLED_SKILLS_DIR_NAME: &str = "bundled-skills";
@@ -130,10 +130,10 @@ fn bundled_skills_manifest_hash() -> &'static str {
     BUNDLED_SKILLS_MANIFEST_HASH
         .get_or_init(|| {
             let mut hasher = Sha256::new();
-            for asset in bundled_skill_assets() {
-                hasher.update(asset.relative_path.as_bytes());
+            for (relative_path, bytes) in bundled_skill_assets() {
+                hasher.update(relative_path.as_bytes());
                 hasher.update([0]);
-                hasher.update(asset.bytes);
+                hasher.update(bytes);
                 hasher.update([0xff]);
             }
             format!("{:x}", hasher.finalize())
@@ -149,7 +149,7 @@ fn bundled_skills_are_current(root: &Path, expected_hash: &str) -> bool {
     existing_hash.trim() == expected_hash
         && bundled_skill_assets()
             .iter()
-            .all(|asset| root.join(asset.relative_path).is_file())
+            .all(|(relative_path, _)| root.join(relative_path).is_file())
 }
 
 fn materialize_bundled_skills_into(
@@ -177,12 +177,12 @@ fn materialize_bundled_skills_into(
         Err(error) => return Err(at_path(&root)(error)),
     }
 
-    for asset in bundled_skill_assets() {
-        let path = root.join(asset.relative_path);
+    for (relative_path, bytes) in bundled_skill_assets() {
+        let path = root.join(relative_path);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(at_path(parent))?;
         }
-        fs::write(&path, asset.bytes).map_err(at_path(&path))?;
+        fs::write(&path, bytes).map_err(at_path(&path))?;
     }
 
     let stamp_path = root.join(BUNDLED_SKILLS_STAMP_FILE);
@@ -221,8 +221,8 @@ fn at_path(path: &Path) -> impl FnOnce(std::io::Error) -> std::io::Error + '_ {
     move |error| std::io::Error::new(error.kind(), format!("{}: {error}", path.display()))
 }
 
-fn bundled_skill_assets() -> &'static [BundledSkillAsset] {
-    zdx_assets::bundled_skill_assets()
+fn bundled_skill_assets() -> &'static [BundledFile] {
+    crate::assets::bundled().bundled_skills
 }
 
 /// Discovered skill metadata.
@@ -614,12 +614,12 @@ fn load_bundled_skills(state: &mut LoadState) {
 }
 
 fn load_bundled_skills_from_root(materialized_root: &Path, state: &mut LoadState) {
-    for asset in bundled_skill_assets()
+    for (relative_path, _) in bundled_skill_assets()
         .iter()
-        .filter(|asset| asset.relative_path.ends_with("/SKILL.md"))
+        .filter(|(relative_path, _)| relative_path.ends_with("/SKILL.md"))
     {
         load_skill_file(
-            &materialized_root.join(asset.relative_path),
+            &materialized_root.join(relative_path),
             SkillSource::BuiltIn,
             state,
         );

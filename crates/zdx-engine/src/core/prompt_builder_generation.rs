@@ -13,7 +13,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::ThinkingLevel;
 use crate::core::subagent::{ExecSubagentOptions, run_exec_subagent_with_cancel};
-use crate::prompts::PROMPT_BUILDER_PROMPT_TEMPLATE;
 use crate::zdx_context::build_zdx_context;
 
 /// Timeout for prompt-builder generation subagent (2 minutes).
@@ -21,7 +20,8 @@ const PROMPT_BUILDER_TIMEOUT_SECS: u64 = 120;
 
 /// Builds the prompt-builder generation prompt by substituting the intent.
 fn build_prompt_builder_prompt(intent: &str, zdx_context: &str) -> String {
-    PROMPT_BUILDER_PROMPT_TEMPLATE
+    crate::assets::bundled()
+        .prompt_builder_prompt_template
         .replace("{{ZDX_CONTEXT}}", zdx_context)
         .replace("{{INTENT}}", intent)
 }
