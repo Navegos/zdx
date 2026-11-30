@@ -11,7 +11,7 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // ArtifactKeyLen is zdx_engine::core::artifacts::ARTIFACT_KEY_LEN.

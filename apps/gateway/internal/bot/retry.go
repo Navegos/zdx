@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Retry button texts and data (crates/zdx-bot/src/retry.rs).

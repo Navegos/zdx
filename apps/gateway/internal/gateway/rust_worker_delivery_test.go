@@ -20,8 +20,8 @@ import (
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
 	"github.com/tallesborges/zdx/apps/shared/chat"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // e2eToolSSE is one Anthropic streaming answer that calls a tool.

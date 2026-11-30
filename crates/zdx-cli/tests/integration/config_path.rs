@@ -287,6 +287,41 @@ fn test_telegram_command_requires_bot_token() {
         .stderr(predicate::str::contains("Telegram bot token is required"));
 }
 
+/// `zdx telegram` sends through `zdx-go telegram`: without it nothing is
+/// sent, and the real sender's refusal of a request reaches the user before
+/// any network call.
+#[test]
+fn test_telegram_send_runs_the_go_sender() {
+    let zdx_home = tempdir().unwrap();
+    let send = |go: &std::path::Path| {
+        let mut cmd = crate::fixtures::zdx_cmd();
+        cmd.env("ZDX_HOME", zdx_home.path())
+            .env("ZDX_GO", go)
+            .env("ZDX_TELEGRAM_BOT_TOKEN", "123:test-token")
+            .args([
+                "telegram",
+                "send-message",
+                "--chat-id",
+                "-100123",
+                "--text",
+                " ",
+            ]);
+        cmd
+    };
+    send(&zdx_home.path().join("missing-zdx-go"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("sending to Telegram needs it"));
+
+    let Some(go) = crate::fixtures::go_test_bin() else {
+        return;
+    };
+    send(&go)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("text must not be empty"));
+}
+
 /// `set-setting` checks the change against every layer before it writes, a
 /// dry run writes nothing, the JSON names the file and which workspaces read
 /// it, and `reset-setting` removes the key again. `workspaces --json` then

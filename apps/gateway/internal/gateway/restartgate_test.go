@@ -18,7 +18,7 @@ import (
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/bot"
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // blockingCheck is a run-queued-restart runner that blocks until answered.

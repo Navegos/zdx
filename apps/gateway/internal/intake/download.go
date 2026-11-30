@@ -5,7 +5,7 @@ import (
 	"errors"
 	"time"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // download fetches a Telegram file, trying again on a network or server

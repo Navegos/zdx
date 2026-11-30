@@ -1,18 +1,11 @@
 //! Telegram command handlers.
 //!
-//! Thin CLI shim over `zdx_engine::telegram`, the shared outbound core also
-//! used by the native `telegram` tool.
+//! Thin CLI shim over `zdx_engine::telegram`, the outbound core (sends run
+//! through `zdx-go telegram`) also used by the native `telegram` tool.
 
 use anyhow::Result;
 use zdx_engine::config::Config;
-use zdx_engine::telegram::{
-    ParseMode, PostDetails, SentMessage, TelegramOutbound, record_post, resolve_bot_token,
-};
-
-fn client(config: &Config, bot_token: Option<&str>) -> Result<TelegramOutbound> {
-    let token = resolve_bot_token(config, bot_token)?;
-    Ok(TelegramOutbound::new(token))
-}
+use zdx_engine::telegram::{PostDetails, SentMessage, record_post, resolve_bot_token};
 
 /// Thread of the agent run calling this command, when it runs inside one.
 fn source_thread_id() -> Option<String> {
@@ -27,9 +20,8 @@ pub async fn create_topic(
     chat_id: i64,
     name: &str,
 ) -> Result<()> {
-    let message_thread_id = client(config, bot_token.as_deref())?
-        .create_forum_topic(chat_id, name)
-        .await?;
+    let token = resolve_bot_token(config, bot_token.as_deref())?;
+    let message_thread_id = zdx_engine::telegram::create_topic(&token, chat_id, name).await?;
     println!("{message_thread_id}");
     Ok(())
 }
@@ -45,14 +37,15 @@ pub async fn send_message(
     context: Option<&str>,
     json: bool,
 ) -> Result<()> {
-    let sent = client(config, bot_token.as_deref())?
-        .send_message(
-            chat_id,
-            text,
-            message_thread_id,
-            ParseMode::parse(parse_mode)?,
-        )
-        .await?;
+    let token = resolve_bot_token(config, bot_token.as_deref())?;
+    let sent = zdx_engine::telegram::send_message(
+        &token,
+        chat_id,
+        message_thread_id,
+        text,
+        Some(parse_mode),
+    )
+    .await?;
     let source = source_thread_id();
     let recorded = record_post(
         &sent,
@@ -78,11 +71,12 @@ pub async fn send_document(
     json: bool,
 ) -> Result<()> {
     let path = std::path::Path::new(path);
-    let sent = client(config, bot_token.as_deref())?
-        .send_document(chat_id, path, caption, message_thread_id)
-        .await?;
-    let source = source_thread_id();
     let file = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let token = resolve_bot_token(config, bot_token.as_deref())?;
+    let sent =
+        zdx_engine::telegram::send_document(&token, chat_id, message_thread_id, &file, caption)
+            .await?;
+    let source = source_thread_id();
     let recorded = record_post(
         &sent,
         PostDetails {

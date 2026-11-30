@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // fakeBotAPI serves getFile and file fetches like Telegram: "flaky" answers

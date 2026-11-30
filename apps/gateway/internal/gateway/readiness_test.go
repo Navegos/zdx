@@ -10,7 +10,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/bot"
 	"github.com/tallesborges/zdx/apps/gateway/internal/commands"
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // serve refuses to start while Missing is not empty, so every dependency

@@ -3,26 +3,22 @@
 //! Posts into a Telegram chat or forum topic other than the current
 //! conversation: create a topic, send a message, send a document.
 //!
-//! Wraps `crate::telegram`, the same shared core behind the `zdx telegram`
-//! CLI subcommands, so agents without a shell can reach the same capability.
+//! Wraps `crate::telegram` (which sends through `zdx-go telegram`), the same
+//! core behind the `zdx telegram` CLI subcommands, so agents without a shell
+//! can reach the same capability.
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::{ToolContext, ToolDefinition};
 use crate::core::events::ToolOutput;
-use crate::telegram::{
-    MAX_CAPTION_CHARS, MAX_MESSAGE_CHARS, ParseMode, PostDetails, SentMessage, TelegramOutbound,
-    record_post, resolve_bot_token,
-};
+use crate::telegram::{OutboundError, PostDetails, SentMessage, record_post, resolve_bot_token};
 
 /// Returns the tool definition for the telegram tool.
 pub fn definition() -> ToolDefinition {
     ToolDefinition {
         name: "Telegram".to_string(),
-        description: format!(
-            "Post into a Telegram chat or forum topic other than the current conversation: send a message, send a file, or create a forum topic. Use when the user asks to send something to another topic, group, or chat (\"manda isso pro tópico X\", \"post this summary in group Z\", \"create a new topic with the trip info\"). Do NOT use it to reply in the current conversation — that is just your normal answer.\n\nResolving `chat_id`: never guess it. Prefer a named profile in the Telegram Workspaces block or `$ZDX_HOME/config.toml` `[telegram.profiles.<name>]`; otherwise read it off an attachment path (`$ZDX_HOME/telegram/<chat_id>/...`); otherwise ask the user. Supergroup ids are negative (`-100...`) — keep the minus sign. `message_thread_id` is the forum topic id; omit it to post in the group's General topic.\n\nFormatting: `parse_mode` defaults to `html`, and the text is sent raw — the Markdown conversion used on the normal reply path does not run here, and one unsupported tag rejects the whole message. Supported tags: b, strong, i, em, u, s, code, pre, a href, blockquote, tg-spoiler. Not supported: headings, ul/ol/li, tables, br, div, span. Use plain newlines and bullet characters, and escape literal &, <, and >. Use `parse_mode: \"plain\"` when the text is not marked up. If the content is a table, a diagram, or longer than a couple of screens, write a file and use `send_document` instead of fighting the markup.\n\nLimits: message body {MAX_MESSAGE_CHARS} characters, caption {MAX_CAPTION_CHARS}. Split long content by section into several calls rather than truncating it.\n\nA send returns the posted `message_id` and, in a supergroup, its `url` (a `t.me/c` message link). Use that link when you need to point at the post; never build one from the topic id.\n\nWhat happens when the user answers there: each delivered message or file is recorded in the destination chat or topic's own thread, with this thread's id and the optional `context`. A later message there, a reply or an ordinary one, runs with that record, so the agent knows what was posted and where it came from. Put in `context` what a later answer needs and the message does not show (amounts, source notes, ids); it is not posted. That thread does not see this thread's history beyond the record; say so instead of implying more.\n\nPosting is externally visible and cannot be cleanly unsent. Send without confirming only when the user named the destination in the current turn; otherwise confirm the target chat and topic first, especially for chats with other people in them."
-        ),
+        description: "Post into a Telegram chat or forum topic other than the current conversation: send a message, send a file, or create a forum topic. Use when the user asks to send something to another topic, group, or chat (\"manda isso pro tópico X\", \"post this summary in group Z\", \"create a new topic with the trip info\"). Do NOT use it to reply in the current conversation — that is just your normal answer.\n\nResolving `chat_id`: never guess it. Prefer a named profile in the Telegram Workspaces block or `$ZDX_HOME/config.toml` `[telegram.profiles.<name>]`; otherwise read it off an attachment path (`$ZDX_HOME/telegram/<chat_id>/...`); otherwise ask the user. Supergroup ids are negative (`-100...`) — keep the minus sign. `message_thread_id` is the forum topic id; omit it to post in the group's General topic.\n\nFormatting: `parse_mode` defaults to `html`, and the text is sent raw — the Markdown conversion used on the normal reply path does not run here, and one unsupported tag rejects the whole message. Supported tags: b, strong, i, em, u, s, code, pre, a href, blockquote, tg-spoiler. Not supported: headings, ul/ol/li, tables, br, div, span. Use plain newlines and bullet characters, and escape literal &, <, and >. Use `parse_mode: \"plain\"` when the text is not marked up. If the content is a table, a diagram, or longer than a couple of screens, write a file and use `send_document` instead of fighting the markup.\n\nLimits: message body 4096 characters, caption 1024. Split long content by section into several calls rather than truncating it.\n\nA send returns the posted `message_id` and, in a supergroup, its `url` (a `t.me/c` message link). Use that link when you need to point at the post; never build one from the topic id.\n\nWhat happens when the user answers there: each delivered message or file is recorded in the destination chat or topic's own thread, with this thread's id and the optional `context`. A later message there, a reply or an ordinary one, runs with that record, so the agent knows what was posted and where it came from. Put in `context` what a later answer needs and the message does not show (amounts, source notes, ids); it is not posted. That thread does not see this thread's history beyond the record; say so instead of implying more.\n\nPosting is externally visible and cannot be cleanly unsent. Send without confirming only when the user named the destination in the current turn; otherwise confirm the target chat and topic first, especially for chats with other people in them.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {
@@ -104,17 +100,6 @@ fn missing(field: &str, action: &str) -> ToolOutput {
     )
 }
 
-fn resolve_parse_mode(mode: Option<&str>) -> Result<ParseMode, ToolOutput> {
-    let mode = mode.map(str::trim).filter(|mode| !mode.is_empty());
-    ParseMode::parse(mode.unwrap_or("html")).map_err(|err| {
-        ToolOutput::failure(
-            "invalid_input",
-            "Invalid parse_mode",
-            Some(format!("{err:#}")),
-        )
-    })
-}
-
 /// Executes the telegram tool and returns a structured envelope.
 pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
     let input: TelegramInput = match serde_json::from_value(input.clone()) {
@@ -139,7 +124,6 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
             );
         }
     };
-    let client = TelegramOutbound::new(token);
     let action = input.action.trim();
 
     match action {
@@ -147,16 +131,16 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
             let Some(text) = input.text.as_deref() else {
                 return missing("text", action);
             };
-            let parse_mode = match resolve_parse_mode(input.parse_mode.as_deref()) {
-                Ok(mode) => mode,
-                Err(output) => return output,
-            };
-
-            match client
-                .send_message(input.chat_id, text, input.message_thread_id, parse_mode)
-                .await
+            match crate::telegram::send_message(
+                &token,
+                input.chat_id,
+                input.message_thread_id,
+                text,
+                input.parse_mode.as_deref(),
+            )
+            .await
             {
-                Ok(sent) => delivered(&sent, &input, ctx, Some(text), None),
+                Ok(sent) => delivered(&sent, &input, ctx, Some(text.trim()), None),
                 Err(err) => failure(&err),
             }
         }
@@ -171,16 +155,17 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
             let caption = input
                 .caption
                 .as_deref()
-                .filter(|caption| !caption.trim().is_empty());
+                .map(str::trim)
+                .filter(|caption| !caption.is_empty());
 
-            match client
-                .send_document(
-                    input.chat_id,
-                    &resolved.resolved_path,
-                    caption,
-                    input.message_thread_id,
-                )
-                .await
+            match crate::telegram::send_document(
+                &token,
+                input.chat_id,
+                input.message_thread_id,
+                &resolved.resolved_path,
+                caption,
+            )
+            .await
             {
                 Ok(sent) => delivered(&sent, &input, ctx, caption, Some(&resolved.resolved_path)),
                 Err(err) => failure(&err),
@@ -191,7 +176,7 @@ pub async fn execute(input: &Value, ctx: &ToolContext) -> ToolOutput {
                 return missing("name", action);
             };
 
-            match client.create_forum_topic(input.chat_id, name).await {
+            match crate::telegram::create_topic(&token, input.chat_id, name).await {
                 Ok(message_thread_id) => ToolOutput::success(json!({
                     "created": true,
                     "chat_id": input.chat_id,
@@ -262,6 +247,16 @@ fn sent_json(
 }
 
 fn failure(err: &anyhow::Error) -> ToolOutput {
+    if err
+        .downcast_ref::<OutboundError>()
+        .is_some_and(|err| err.class == "invalid")
+    {
+        return ToolOutput::failure(
+            "invalid_input",
+            "Invalid Telegram request",
+            Some(format!("{err:#}")),
+        );
+    }
     ToolOutput::failure(
         "execution_failed",
         "Telegram request failed",
@@ -320,24 +315,29 @@ mod tests {
         }
     }
 
+    /// Through the real sender, which validates before any network call.
     #[tokio::test]
     async fn blank_optional_parse_mode_and_token_use_defaults() {
-        for mode in [None, Some(""), Some(" \t\n")] {
-            assert_eq!(resolve_parse_mode(mode).unwrap(), ParseMode::Html);
+        if !zdx_tools::go_helper::available_for_tests() {
+            return;
         }
         let mut config = crate::config::Config::default();
-        config.telegram.bot_token = Some("test-token".to_string());
+        config.telegram.bot_token = Some("123:test-token".to_string());
         let ctx = ctx().with_config(&config);
         let omitted = execute(
             &json!({ "action": "send_message", "chat_id": -100, "text": "" }),
             &ctx,
         )
         .await;
-        assert!(matches!(
-            &omitted,
-            ToolOutput::Failure { error, .. }
-                if error.details.as_deref() == Some("text must not be empty")
-        ));
+        assert!(
+            matches!(
+                &omitted,
+                ToolOutput::Failure { error, .. }
+                    if error.code == "invalid_input"
+                        && error.details.as_deref() == Some("text must not be empty")
+            ),
+            "{omitted:?}"
+        );
 
         for blank in ["", " \t\n"] {
             let output = execute(
@@ -352,29 +352,19 @@ mod tests {
         }
 
         let invalid = execute(
-            &json!({ "action": "send_message", "chat_id": -100, "text": "", "parse_mode": "rst" }),
+            &json!({ "action": "send_message", "chat_id": -100, "text": "hi", "parse_mode": "rst" }),
             &ctx,
         )
         .await;
-        assert!(matches!(
-            invalid,
-            ToolOutput::Failure { error, .. } if error.message == "Invalid parse_mode"
-        ));
-    }
-
-    #[tokio::test]
-    async fn rejects_invalid_parse_mode() {
-        let output = execute(
-            &json!({
-                "action": "send_message",
-                "chat_id": -100,
-                "text": "hi",
-                "parse_mode": "rst"
-            }),
-            &ctx(),
-        )
-        .await;
-        assert!(!output.is_ok());
+        assert!(
+            matches!(
+                &invalid,
+                ToolOutput::Failure { error, .. }
+                    if error.message == "Invalid Telegram request"
+                        && error.details.as_deref().is_some_and(|d| d.contains("invalid parse mode: rst"))
+            ),
+            "{invalid:?}"
+        );
     }
 
     #[test]

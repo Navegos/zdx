@@ -20,8 +20,8 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/miniapp"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
 	"github.com/tallesborges/zdx/apps/shared/quota"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 	"github.com/tallesborges/zdx/apps/shared/version"
 )
 

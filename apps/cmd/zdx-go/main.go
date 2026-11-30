@@ -14,6 +14,7 @@
 //	service  the launchd lifecycle of the services (`zdx service`)
 //	acp      the Agent Client Protocol agent for editors (`zdx acp`)
 //	media    local image work Rust asks for (JSON on stdin; run by zdx)
+//	telegram outbound Telegram sends Rust asks for (JSON on stdin; run by zdx)
 //	coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
 //	version  print the zdx version this binary was built with
 package main
@@ -32,6 +33,7 @@ import (
 	media "github.com/tallesborges/zdx/apps/shared/media/cli"
 	quota "github.com/tallesborges/zdx/apps/shared/quota/cli"
 	service "github.com/tallesborges/zdx/apps/shared/service/cli"
+	telegram "github.com/tallesborges/zdx/apps/shared/telegram/cli"
 	"github.com/tallesborges/zdx/apps/shared/version"
 	tui "github.com/tallesborges/zdx/apps/tui/cli"
 )
@@ -47,6 +49,7 @@ const usage = `usage: zdx-go <command> ARGS
   service  the launchd lifecycle of the services (zdx service)
   acp      the Agent Client Protocol agent for editors (zdx acp)
   media    local image work Rust asks for (JSON on stdin; run by zdx)
+  telegram outbound Telegram sends Rust asks for (JSON on stdin; run by zdx)
   coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
   version  print the zdx version this binary was built with
 
@@ -62,6 +65,7 @@ var commands = map[string]func([]string) int{
 	"service":     service.Main,
 	"acp":         acp.Main,
 	"media":       media.Main,
+	"telegram":    telegram.Main,
 	"coordinator": coordinator.Main,
 }
 

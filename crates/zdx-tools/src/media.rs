@@ -37,9 +37,6 @@ pub const MAX_PROVIDER_IMAGE_BYTES: usize = 3_932_160; // 3.75 MiB
 /// The request and reply version of `zdx-go media` (its `cli.Protocol`).
 const PROTOCOL: u64 = 1;
 
-/// Environment variable naming the `zdx-go` binary (absolute path).
-const PROGRAM_ENV: &str = "ZDX_GO";
-
 /// Why the helper gave no result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MediaError {
@@ -72,37 +69,9 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
-/// The helper program: `$ZDX_GO`, else the `zdx-go` next to this executable
-/// (its pair: `~/.local/bin`, or an engine generation's directory), else
-/// `~/.local/bin/zdx-go`.
+/// The helper program ([`crate::go_helper::program`]).
 fn program() -> Result<PathBuf, MediaError> {
-    let sibling = || {
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| Some(exe.parent()?.join("zdx-go")))
-            .filter(|path| path.is_file())
-    };
-    let program = match std::env::var_os(PROGRAM_ENV) {
-        Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => sibling().unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map_or_else(|| PathBuf::from("."), PathBuf::from)
-                .join(".local/bin/zdx-go")
-        }),
-    };
-    if !program.is_absolute() {
-        return Err(MediaError::Unavailable(format!(
-            "{PROGRAM_ENV} must be an absolute path to a zdx-go binary (got {})",
-            program.display()
-        )));
-    }
-    if !program.is_file() {
-        return Err(MediaError::Unavailable(format!(
-            "zdx-go not found at {}: local image processing needs it. Build and install it with `just go-install`, or set {PROGRAM_ENV} to a zdx-go binary",
-            program.display()
-        )));
-    }
-    Ok(program)
+    crate::go_helper::program("local image processing").map_err(MediaError::Unavailable)
 }
 
 /// Runs one request and returns the reply object (without `error`).
@@ -397,25 +366,14 @@ pub fn marks(
         .collect()
 }
 
-/// Whether tests may run the real helper: `ZDX_GO` names a built `zdx-go`
-/// (`just test-go` sets it). Tests that need pixels return early without it,
-/// so the Rust build and `cargo test` need no Go, unless
-/// `ZDX_GO_TEST_REQUIRED` is set (`just test-go`, `just ci`): then a missing
-/// helper fails the test, so a gate never passes by skipping it.
+/// Whether tests may run the real helper
+/// ([`crate::go_helper::available_for_tests`]).
 ///
 /// # Panics
 /// When the helper is missing and `ZDX_GO_TEST_REQUIRED` is set.
 #[must_use]
 pub fn helper_for_tests() -> bool {
-    let available = std::env::var_os(PROGRAM_ENV).is_some() && program().is_ok();
-    if !available {
-        assert!(
-            std::env::var_os("ZDX_GO_TEST_REQUIRED").is_none_or(|v| v.is_empty()),
-            "{PROGRAM_ENV} does not name a built zdx-go (ZDX_GO_TEST_REQUIRED is set)"
-        );
-        eprintln!("skipped: set {PROGRAM_ENV} to a built zdx-go to run image tests");
-    }
-    available
+    crate::go_helper::available_for_tests()
 }
 
 #[cfg(all(test, unix))]
