@@ -13,6 +13,7 @@
 //	git      the Git views as JSON (`zdx git`)
 //	service  the launchd lifecycle of the services (`zdx service`)
 //	acp      the Agent Client Protocol agent for editors (`zdx acp`)
+//	media    local image work Rust asks for (JSON on stdin; run by zdx)
 //	coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
 //	version  print the zdx version this binary was built with
 package main
@@ -28,6 +29,7 @@ import (
 	monitor "github.com/tallesborges/zdx/apps/monitor/cli"
 	git "github.com/tallesborges/zdx/apps/shared/gitview/cli"
 	jobs "github.com/tallesborges/zdx/apps/shared/jobs/cli"
+	media "github.com/tallesborges/zdx/apps/shared/media/cli"
 	quota "github.com/tallesborges/zdx/apps/shared/quota/cli"
 	service "github.com/tallesborges/zdx/apps/shared/service/cli"
 	"github.com/tallesborges/zdx/apps/shared/version"
@@ -44,6 +46,7 @@ const usage = `usage: zdx-go <command> ARGS
   git      the Git views as JSON (zdx git)
   service  the launchd lifecycle of the services (zdx service)
   acp      the Agent Client Protocol agent for editors (zdx acp)
+  media    local image work Rust asks for (JSON on stdin; run by zdx)
   coordinator  pilot: one turn through a pinned Rust runner (not run by zdx)
   version  print the zdx version this binary was built with
 
@@ -58,6 +61,7 @@ var commands = map[string]func([]string) int{
 	"git":         git.Main,
 	"service":     service.Main,
 	"acp":         acp.Main,
+	"media":       media.Main,
 	"coordinator": coordinator.Main,
 }
 
