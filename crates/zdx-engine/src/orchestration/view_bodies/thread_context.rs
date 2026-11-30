@@ -138,7 +138,7 @@ mod tests {
 
     #[tokio::test]
     async fn reports_the_last_reading_and_keeps_unknowns() {
-        let home = crate::test_support::temp_zdx_home();
+        let home = crate::test_support::temp_zdx_home_in_env();
         let views = EngineViews::local(home.path().to_path_buf());
 
         let known = format!("ctx-known-{}", uuid::Uuid::new_v4());

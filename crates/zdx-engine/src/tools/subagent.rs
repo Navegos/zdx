@@ -1651,7 +1651,16 @@ mod tests {
         assert_eq!(second.error_info().unwrap().0, "thread_busy");
 
         drop(first);
-        assert!(ChildThread::open(root.path(), &options, Some(&id)).is_ok());
+        // A child that a parallel test forks shares every open file until it
+        // execs, so the lock can outlive the drop for a moment.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ChildThread::open(root.path(), &options, Some(&id)).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the thread was never released"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     /// An answer names the thread that holds it; a failure names it only

@@ -451,6 +451,14 @@ pub mod paths {
         None
     }
 
+    #[cfg(any(test, feature = "testing"))]
+    thread_local! {
+        /// The calling test's own home, set by `test_support::temp_zdx_home`
+        /// so parallel tests do not share the process-wide `ZDX_HOME`.
+        pub(crate) static TEST_ZDX_HOME: std::cell::RefCell<Option<PathBuf>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     /// Returns the ZDX home directory.
     ///
     /// Checks `ZDX_HOME` env var first, falls back to ~/.zdx
@@ -458,6 +466,10 @@ pub mod paths {
     /// # Panics
     /// Panics if the home directory cannot be determined.
     pub fn zdx_home() -> PathBuf {
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(home) = TEST_ZDX_HOME.with_borrow(Clone::clone) {
+            return home;
+        }
         if let Ok(home) = std::env::var("ZDX_HOME") {
             return PathBuf::from(home);
         }

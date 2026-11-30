@@ -202,7 +202,25 @@ fn lease_path(thread_id: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
+
+    /// Takes the lease once it is free again. A child that a parallel test
+    /// forks shares every open file until it execs, so the lock can outlive
+    /// the drop for a moment.
+    fn acquire_once_released(thread_id: &str) -> ThreadRunLease {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match ThreadRunLease::try_acquire(thread_id) {
+                Ok(lease) => return lease,
+                Err(err) if is_busy(&err) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => panic!("{err:#}"),
+            }
+        }
+    }
 
     /// A duplicate of the holder's descriptor (what a child inherits)
     /// adopts the lease; the lock stays until both copies are closed. A
@@ -223,7 +241,7 @@ mod tests {
         let err = ThreadRunLease::try_acquire("thread-a").unwrap_err();
         assert!(is_busy(&err), "the parent still holds it: {err:#}");
         drop(parent);
-        assert!(ThreadRunLease::try_acquire("thread-a").is_ok());
+        acquire_once_released("thread-a");
 
         let other = ThreadRunLease::try_acquire("thread-b").unwrap();
         // SAFETY: as above.
@@ -242,6 +260,6 @@ mod tests {
         assert!(ThreadRunLease::held_here("thread-a"));
         drop(first);
         assert!(!ThreadRunLease::held_here("thread-a"));
-        assert!(ThreadRunLease::try_acquire("thread-a").is_ok());
+        acquire_once_released("thread-a");
     }
 }

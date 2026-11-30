@@ -1390,11 +1390,8 @@ mod tests {
 
     #[test]
     fn test_read_bundled_skill_via_env_var_path() {
-        let _temp = crate::test_support::temp_zdx_home();
+        let _temp = crate::test_support::temp_zdx_home_in_env();
         let bundled_root = crate::skills::ensure_bundled_skills_materialized().unwrap();
-        unsafe {
-            std::env::set_var("ZDX_HOME", bundled_root.parent().unwrap().as_os_str());
-        }
 
         let ctx = zdx_tools::ToolContext::new(std::env::current_dir().unwrap(), None);
         let input = json!({"file_path": "${ZDX_HOME}/bundled-skills/memory/SKILL.md"});

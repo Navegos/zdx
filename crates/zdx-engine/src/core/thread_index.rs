@@ -118,15 +118,24 @@ CREATE INDEX IF NOT EXISTS idx_thread_meta_parent
 CREATE INDEX IF NOT EXISTS idx_thread_meta_worker_mirror
     ON thread_meta(alias_to) WHERE worker_topic = 1;";
 
-/// Process-wide `threads.sqlite` handle.
+/// Process-wide `threads.sqlite` handle, keyed by its path.
 ///
 /// Opening runs pragmas plus schema setup, so every entry point shares one
-/// connection instead of paying that per call.
-static CONNECTION: Mutex<Option<Connection>> = Mutex::new(None);
+/// connection instead of paying that per call. The key reopens the handle
+/// when `ZDX_HOME` resolves elsewhere (parallel unit tests each have their
+/// own home).
+static CONNECTION: Mutex<Option<(PathBuf, Connection)>> = Mutex::new(None);
 
-/// Last completed incremental sync, used to keep read paths off the
-/// filesystem walk when they are called repeatedly.
-static LAST_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
+/// Last completed incremental sync and the database it synced, used to keep
+/// read paths off the filesystem walk when they are called repeatedly.
+static LAST_SYNC: Mutex<Option<SyncStamp>> = Mutex::new(None);
+
+/// When a sync of one database (`Connection::path`) completed.
+type SyncStamp = (String, Instant);
+
+fn conn_key(conn: &Connection) -> String {
+    conn.path().unwrap_or_default().to_string()
+}
 
 /// How long a completed sync keeps read paths from walking the threads
 /// directory again.
@@ -152,16 +161,19 @@ pub fn reset_cache_for_test() {
 
 fn with_conn<T>(f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
     let mut guard = CONNECTION.lock().unwrap_or_else(PoisonError::into_inner);
-    if guard.is_none() {
-        let path = db_path();
+    let path = db_path();
+    if guard
+        .as_ref()
+        .is_none_or(|(open_path, _)| *open_path != path)
+    {
         let conn = if crate::observe::active() {
             open_observed(&path)?
         } else {
             open(&path)?
         };
-        *guard = Some(conn);
+        *guard = Some((path, conn));
     }
-    f(guard.as_ref().expect("connection opened above"))
+    f(&guard.as_ref().expect("connection opened above").1)
 }
 
 /// A sync riding along with a read that takes longer than this is reported at
@@ -182,7 +194,7 @@ enum SyncScope {
 
 /// Last completed sync per scope, so a cheap metadata sync cannot satisfy the
 /// freshness window of a reader that needs content indexed.
-static LAST_META_SYNC: Mutex<Option<Instant>> = Mutex::new(None);
+static LAST_META_SYNC: Mutex<Option<SyncStamp>> = Mutex::new(None);
 
 /// Runs the incremental sync unless one of at least `scope` finished within
 /// [`SYNC_INTERVAL`].
@@ -201,7 +213,10 @@ fn sync_if_stale(conn: &Connection, scope: SyncScope) -> Result<()> {
     };
     {
         let last = slot.lock().unwrap_or_else(PoisonError::into_inner);
-        if last.is_some_and(|at| at.elapsed() < SYNC_INTERVAL) {
+        if last
+            .as_ref()
+            .is_some_and(|(key, at)| *key == conn_key(conn) && at.elapsed() < SYNC_INTERVAL)
+        {
             return Ok(());
         }
     }
@@ -1117,13 +1132,13 @@ fn sync_scoped(conn: &Connection, scope: SyncScope) -> Result<ThreadCacheSyncSum
     // caller can advance one clock without the other. A full sync refreshed
     // metadata too, so it satisfies both windows; a metadata sync must never
     // advance the full one.
-    let now = Instant::now();
+    let stamp = (conn_key(conn), Instant::now());
+    if scope == SyncScope::Full {
+        *LAST_SYNC.lock().unwrap_or_else(PoisonError::into_inner) = Some(stamp.clone());
+    }
     *LAST_META_SYNC
         .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(now);
-    if scope == SyncScope::Full {
-        *LAST_SYNC.lock().unwrap_or_else(PoisonError::into_inner) = Some(now);
-    }
+        .unwrap_or_else(PoisonError::into_inner) = Some(stamp);
     Ok(summary)
 }
 
