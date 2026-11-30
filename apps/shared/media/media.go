@@ -12,7 +12,8 @@
 // drawn for the agent). Encoders differ from the Rust ones, so bytes differ;
 // dimensions, formats, and decisions are the same.
 //
-// Formats: PNG, JPEG, GIF (first frame), and WebP (still images). Every
+// Formats: PNG, JPEG, GIF (first frame), and WebP (an animated one's first
+// frame on its canvas, as the Rust decoder read it). Every
 // decode checks the header first and refuses an image whose decoded pixels
 // would exceed a byte bound before any pixel is decoded.
 package media
@@ -333,7 +334,7 @@ func decode(data []byte, maxDecodedBytes uint64) (decoded, error) {
 	case GIF:
 		img, err = decodeGIF(data, h)
 	case WebP:
-		img, err = webp.Decode(bytes.NewReader(data))
+		img, err = decodeWebP(data, h)
 	}
 	if err != nil {
 		return decoded{}, fmt.Errorf("%w: %v", ErrUnreadable, err)

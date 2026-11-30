@@ -128,7 +128,7 @@ Search results carry the canonical source path (plus `thread_id` for thread hits
 
 ## Image pixel work
 
-One Go package, `apps/shared/media`, does every local change to image pixels: header reads, bounded decoding, EXIF orientation, resizing, cropping, drawing annotation marks, and re-encoding (PNG, JPEG, GIF first frame, still WebP). Rust moves image bytes, MIME types, and base64 to and from providers and never decodes pixels; the workspace has no `image` crate.
+One Go package, `apps/shared/media`, does every local change to image pixels: header reads, bounded decoding, EXIF orientation, resizing, cropping, drawing annotation marks, and re-encoding (PNG, JPEG, GIF first frame, WebP with an animated file's first frame). Rust moves image bytes, MIME types, and base64 to and from providers and never decodes pixels; the workspace has no `image` crate.
 
 - Go callers import the package: the gateway prepares reply photos for `sendPhoto` in process (`bot.LocalPhotos`, `media.TelegramPhoto`).
 - Rust callers run the paired helper `zdx-go media` (`zdx_tools::media`): one process per call, one JSON request on stdin and one reply on stdout, bytes as base64, no network or service. The program is `$ZDX_GO`, else the `zdx-go` next to the running `zdx` (the pair a deploy or an engine generation installs), else `~/.local/bin/zdx-go`; a missing or other-protocol helper is a clear error. Only image paths start it: the read tool's provider clamp, incoming chat images (`prepare_image`, `InputImage::from_file`), `prepare_photo`, and artifact annotation (canonical copy, marks, note-image size checks). Text-only runs never need it.

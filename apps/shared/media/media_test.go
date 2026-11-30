@@ -13,6 +13,7 @@ import (
 	"image/png"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/tallesborges/zdx/apps/shared/sandbox"
@@ -587,6 +588,66 @@ func TestYCbCrRowsMatchTheStandardConversion(t *testing.T) {
 					t.Fatalf("%v at %d,%d: %v, want %v", ratio, x, y, got, want)
 				}
 			}
+		}
+	}
+}
+
+// Lossy WebP is BT.601 limited-range YUV with fancy chroma upsampling;
+// the decoded pixels equal libwebp's (`dwebp`, which wrote the PNGs).
+func TestLossyWebPDecodesToLibwebpPixels(t *testing.T) {
+	for _, name := range []string{"lossy_37x23", "lossy_alpha_41x21"} {
+		d, err := decode(testdata(t, name+".webp"), 0)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		want, err := png.Decode(bytes.NewReader(testdata(t, name+".libwebp.png")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, ref := toNRGBA(d.img), toNRGBA(want)
+		if !bytes.Equal(got.Pix, ref.Pix) {
+			t.Errorf("%s: pixels differ from libwebp", name)
+		}
+	}
+}
+
+// An animated WebP decodes to its first frame on the canvas, as the Rust
+// decoder read it: the frame at its offset, the rest of an opaque canvas
+// black. It is decodable, so it passes through when it fits, and every
+// operation that changes pixels uses that frame.
+func TestAnimatedWebPDecodesItsFirstFrame(t *testing.T) {
+	data := testdata(t, "anim_firstoffset_320x160.webp")
+	d, err := decode(data, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := toNRGBA(d.img)
+	if m.Rect.Dx() != 320 || m.Rect.Dy() != 160 || d.Alpha {
+		t.Fatalf("%v alpha %v", m.Rect, d.Alpha)
+	}
+	// Frame 1: the red left 200x100 of the source, at (60, 30).
+	if p := m.NRGBAAt(70, 40); p != (color.NRGBA{220, 20, 20, 255}) {
+		t.Fatalf("inside the frame: %v", p)
+	}
+	if p := m.NRGBAAt(10, 10); p != (color.NRGBA{0, 0, 0, 255}) {
+		t.Fatalf("outside the frame: %v", p)
+	}
+	if !Decodable(data) {
+		t.Fatal("not decodable")
+	}
+	if _, ok := Fit(data, edge, budget); !ok {
+		t.Fatal("an animated WebP over the edge is not shrunk")
+	}
+	for _, name := range []string{"anim_alpha_240x120.webp", "anim_lossy_320x160.webp"} {
+		c, err := Canonical(testdata(t, name), canonicalLimits)
+		if err != nil || c.SourceFormat != "WebP" {
+			t.Fatalf("%s: %+v %v", name, c, err)
+		}
+		if strings.Contains(name, "alpha") != (c.MIME == "image/png") {
+			t.Fatalf("%s: %s", name, c.MIME)
+		}
+		if _, err := PreparePhoto(testdata(t, name), name, "image/webp", TelegramPhoto); err != nil {
+			t.Fatalf("%s: %v", name, err)
 		}
 	}
 }
