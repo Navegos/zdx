@@ -1027,7 +1027,8 @@ func (s *Server) stopWorkers() {
 }
 
 // openProfileThread has the runner open t's persistent-profile thread
-// (create it when it does not exist); the error reply to send, or nil.
+// (create it when it does not exist) and keeps the profile the runner
+// names for status; the error reply to send, or nil.
 func (s *Server) openProfileThread(t Turn, profile, model *string) map[string]any {
 	req := map[string]any{"op": "coordinator_open_profile_thread", "thread_id": t.ThreadID, "root": t.Root}
 	if profile != nil {
@@ -1037,32 +1038,47 @@ func (s *Server) openProfileThread(t Turn, profile, model *string) map[string]an
 		req["model"] = *model
 	}
 	line, _ := json.Marshal(req)
-	return s.threadOpened(line)
+	opened, refusal := s.threadOpened(line)
+	if refusal == nil && opened != "" {
+		s.setProfile(t.ThreadID, opened)
+	}
+	return refusal
 }
 
-// threadOpened has the runner answer a thread-opening line; the error
-// reply to send, or nil.
-func (s *Server) threadOpened(line []byte) map[string]any {
+// setProfile records threadID's persistent profile for status.
+func (s *Server) setProfile(threadID, profile string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.profiles == nil {
+		s.profiles = map[string]string{}
+	}
+	s.profiles[threadID] = profile
+}
+
+// threadOpened has the runner answer a thread-opening line: the profile
+// the runner names for an opened profile thread ("" for an ordinary one,
+// or a runner that names none), and the error reply to send, or nil.
+func (s *Server) threadOpened(line []byte) (string, map[string]any) {
 	reply, err := s.runThreadOp(context.Background(), line, nil, false)
 	if err != nil {
-		return errorReply("internal", "%v", err)
+		return "", errorReply("internal", "%v", err)
 	}
 	var answer struct {
 		Reply   string  `json:"reply"`
 		Message string  `json:"message"`
 		Code    *string `json:"code"`
+		Profile string  `json:"profile"`
 	}
 	if json.Unmarshal(reply, &answer) != nil {
-		return errorReply("internal", "the runner's answer cannot be read")
+		return "", errorReply("internal", "the runner's answer cannot be read")
 	}
 	if answer.Reply != "thread_opened" {
-		// Relayed as the runner answered it: the engine service's own
-		// refusal, its code or none.
+		// Relayed as the runner answered it: its refusal, its code or none.
 		out := map[string]any{"reply": "error", "message": answer.Message, "code": nil}
 		if answer.Code != nil {
 			out["code"] = *answer.Code
 		}
-		return out
+		return "", out
 	}
-	return nil
+	return answer.Profile, nil
 }

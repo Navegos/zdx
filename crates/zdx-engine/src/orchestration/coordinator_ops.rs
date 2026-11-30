@@ -289,17 +289,19 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             let root = root
                 .canonicalize()
                 .with_context(|| format!("project root does not exist: {}", root.display()))?;
-            let id = tokio::task::spawn_blocking(move || {
-                super::turns::open_profile_thread(
+            let (id, profile) = tokio::task::spawn_blocking(move || {
+                let id = super::turns::open_profile_thread(
                     Some(&thread_id),
                     &root,
                     profile.as_deref(),
                     model.as_deref(),
-                )
+                )?;
+                let profile = crate::core::thread_persistence::read_persistent_profile(&id)?;
+                anyhow::Ok((id, profile))
             })
             .await
             .context("open the thread")??;
-            Ok(json!({"reply": "thread_opened", "thread_id": id}))
+            Ok(json!({"reply": "thread_opened", "thread_id": id, "profile": profile}))
         }
         op @ (CoordinatorOp::OpenOrdinaryThread { .. } | CoordinatorOp::LastUserMessage { .. }) => {
             thread_input(op).await

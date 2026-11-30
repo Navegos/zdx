@@ -128,6 +128,7 @@ async fn test_orchestrator_send_wait_runs_the_turn_in_the_service() {
     let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
     assert_eq!(status["settled"], true);
     assert_eq!(status["threads"][0]["thread_id"], "issue-1");
+    assert_eq!(status["threads"][0]["profile"], "orchestrator");
     assert_eq!(status["threads"][0]["state"], "idle");
 
     service.kill().await.unwrap();
@@ -550,6 +551,16 @@ async fn test_orchestrator_send_ordinary_runs_a_routed_agent_turn() {
         .assert()
         .failure()
         .stderr(predicates::str::contains("not a persistent-profile"));
+    let status = crate::fixtures::zdx_cmd()
+        .env("ZDX_HOME", zdx_home.path())
+        .args(["engine", "status", "--thread", thread, "--json"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+    assert!(status["threads"][0]["profile"].is_null(), "{status}");
 
     // Views come from the service (its status lists them) with the Mini App
     // route bodies.
