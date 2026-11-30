@@ -49,7 +49,10 @@ type Upload struct {
 // MediaSend are the options of a file send.
 type MediaSend struct {
 	// Caption is HTML; on a parse refusal it is repaired, then sent plain.
-	Caption          *string
+	Caption *string
+	// PlainCaption sends Caption as plain text with no parse mode, in one
+	// request (no repair or fallback). For outbound sends.
+	PlainCaption     bool
 	ReplyMarkup      *InlineKeyboardMarkup
 	ReplyToMessageID *int64
 	MessageThreadID  *int64
@@ -101,8 +104,9 @@ func sniffMime(data []byte, fallback string) string {
 
 // SendFile uploads a file. With a caption it sends HTML and, on a parse
 // refusal, the repaired caption, then the caption as plain text; each is a
-// new request because the earlier one was refused. Oversized files are
-// refused before any request.
+// new request because the earlier one was refused. With PlainCaption the
+// caption goes once as plain text. Oversized files are refused before any
+// request.
 func (c *Client) SendFile(ctx context.Context, chatID int64, m FileMethod, file Upload, opts MediaSend) (*Message, error) {
 	if len(file.Data) > MaxDocumentBytes {
 		return nil, fmt.Errorf("%s exceeds Telegram limit (%d bytes > %d bytes)", m.Field, len(file.Data), MaxDocumentBytes)
@@ -113,6 +117,9 @@ func (c *Client) SendFile(ctx context.Context, chatID int64, m FileMethod, file 
 	}
 	if caption == "" {
 		return c.sendFileRaw(ctx, chatID, m, file, opts, nil, false)
+	}
+	if opts.PlainCaption {
+		return c.sendFileRaw(ctx, chatID, m, file, opts, &caption, false)
 	}
 	msg, err := c.sendFileRaw(ctx, chatID, m, file, opts, &caption, true)
 	if err == nil || !IsHTMLParseError(err) {

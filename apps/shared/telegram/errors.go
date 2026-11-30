@@ -1,8 +1,8 @@
-// Package telegram is the gateway's Telegram Bot API client: transport,
+// Package telegram is the one Telegram Bot API client of zdx: transport,
 // per-chat pacing, flood-wait handling, and delivery-outcome classification.
-// It mirrors crates/zdx-bot/src/telegram/mod.rs and
-// crates/zdx-engine/src/telegram/flood.rs. Tokens and message bodies are
-// never logged or put in errors.
+// The gateway uses it for the bot, and `zdx-go telegram` (telegram/cli) for
+// the outbound sends of `zdx telegram` and the Telegram tool. Tokens and
+// message bodies are never logged or put in errors.
 package telegram
 
 import (

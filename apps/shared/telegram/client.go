@@ -85,6 +85,7 @@ type Client struct {
 	mode    SendMode
 	clock   Clock
 	log     *slog.Logger
+	name    string
 	// Repair rewrites HTML Telegram refused to parse; nil skips the repair
 	// step and falls back to plain text directly.
 	Repair func(string) string
@@ -96,6 +97,9 @@ type Options struct {
 	HTTP    *http.Client
 	Clock   Clock
 	Logger  *slog.Logger
+	// Name is the `client` of each call's log line: "gateway" by default,
+	// "outbound" for `zdx-go telegram`.
+	Name string
 }
 
 // NewClient returns an Immediate-mode client.
@@ -108,6 +112,10 @@ func NewClient(token string, opts Options) *Client {
 		mode:    Immediate,
 		clock:   opts.Clock,
 		log:     opts.Logger,
+		name:    opts.Name,
+	}
+	if c.name == "" {
+		c.name = "gateway"
 	}
 	if c.http == nil {
 		dialer := &net.Dialer{Timeout: ConnectTimeout}
@@ -340,7 +348,7 @@ func resultMessageID(v json.RawMessage) *int64 {
 // Bodies and tokens are never logged.
 func (c *Client) logCall(spec callSpec, attempt int, waited, duration time.Duration, messageID *int64, err error) {
 	attrs := []any{
-		"client", "gateway", "pid", os.Getpid(), "bot", BotIdentity(c.token), "method", spec.method,
+		"client", c.name, "pid", os.Getpid(), "bot", BotIdentity(c.token), "method", spec.method,
 		"chat", optional(spec.chat), "topic", optional(spec.topic), "attempt", attempt,
 		"waited_ms", waited.Milliseconds(), "duration_ms", duration.Milliseconds(),
 	}
@@ -458,6 +466,17 @@ func (c *Client) SendText(ctx context.Context, s TextSend) (*Message, error) {
 	plain := req
 	plain.ParseMode = nil
 	return postJSON[*Message](ctx, c, spec, plain)
+}
+
+// SendRawText sends text exactly as given, with parseMode ("" for none), in
+// one request: no repair and no plain-text fallback, so a parse refusal is
+// returned. For outbound sends, whose caller chose the markup.
+func (c *Client) SendRawText(ctx context.Context, chatID int64, text string, topic *int64, parseMode string) (*Message, error) {
+	req := sendMessageRequest{ChatID: chatID, Text: text, MessageThreadID: topic}
+	if parseMode != "" {
+		req.ParseMode = &parseMode
+	}
+	return postJSON[*Message](ctx, c, newMessageSpec("sendMessage", chatID, topic), req)
 }
 
 // EditMessageText edits a message's HTML text. A nil markup keeps the

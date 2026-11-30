@@ -1,80 +1,36 @@
-//! Outbound Telegram Bot API calls: create a forum topic, send a message, send
-//! a document.
+//! Outbound Telegram: create a forum topic, send a message, send a
+//! document, for the `zdx telegram` CLI subcommands and the native
+//! `telegram` tool.
 //!
-//! This is the shared core behind the `zdx telegram` CLI subcommands and the
-//! native `telegram` tool, so both resolve tokens and talk to Telegram the same
-//! way. It is deliberately narrow: only the three outbound operations those
-//! surfaces expose.
-//!
-//! The Telegram bot (the Go gateway, `apps/gateway`) has its own client for
-//! the long-poll loop, message editing, callbacks, and media types. This
-//! client uses [`flood`] for error classification, flood-wait retries, and
-//! per-call logging. It has no pacing gate: it runs in other processes (and
-//! beside the bot), so it cannot see the bot's per-chat state.
-
-pub mod flood;
+//! Rust resolves the bot token from config and records each delivered post
+//! in the destination conversation's thread ([`record_post`]; Rust is the
+//! one writer of thread files). Talking to Telegram is the Go client's: each
+//! send runs `zdx-go telegram <command>` (`apps/shared/telegram/cli`) with
+//! the token in its environment, one JSON request on stdin, and one JSON
+//! reply (the receipt, or an error with its delivery class) on stdout. That
+//! client validates the request, applies Telegram's limits, retries explicit
+//! flood refusals, never resends an ambiguous send, and logs one
+//! `Telegram call` line (`client=outbound`) per attempt on its stderr, which
+//! is forwarded here to the zdx log.
 
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::process::Stdio;
 
 use anyhow::{Context, Result, bail};
-use flood::{CallRecord, FailureClass, RetryPolicy, TelegramTransportError};
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
 
 use crate::config::Config;
 
-const CONNECT_TIMEOUT_SECS: u64 = 10;
-const HTTP_TIMEOUT_SECS: u64 = 60;
+/// The request and reply version of `zdx-go telegram` (its `cli.Protocol`).
+const PROTOCOL: u64 = 1;
 
-/// Telegram's hard limit on a message body.
-pub const MAX_MESSAGE_CHARS: usize = 4096;
-/// Telegram's hard limit on a document caption.
-pub const MAX_CAPTION_CHARS: usize = 1024;
-/// Telegram's upload limit for a document sent by a bot through
-/// `api.telegram.org` (the only Bot API server this client talks to).
-pub const MAX_DOCUMENT_BYTES: u64 = 50 * 1024 * 1024;
-
-/// Message formatting mode accepted by the CLI and the tool.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ParseMode {
-    Html,
-    Markdown,
-    MarkdownV2,
-    Plain,
-}
-
-impl ParseMode {
-    /// Parses a user-facing parse-mode name.
-    ///
-    /// # Errors
-    /// Returns an error if the name is not recognized.
-    pub fn parse(value: &str) -> Result<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "html" => Ok(Self::Html),
-            "markdown" => Ok(Self::Markdown),
-            "markdown-v2" | "markdownv2" => Ok(Self::MarkdownV2),
-            "plain" | "none" => Ok(Self::Plain),
-            other => bail!(
-                "invalid parse mode: {other} (expected html, markdown, markdown-v2, or plain)"
-            ),
-        }
-    }
-
-    #[must_use]
-    fn api_value(self) -> Option<&'static str> {
-        match self {
-            Self::Html => Some("HTML"),
-            Self::Markdown => Some("Markdown"),
-            Self::MarkdownV2 => Some("MarkdownV2"),
-            Self::Plain => None,
-        }
-    }
-}
+/// Environment variable that carries the bot token to `zdx-go telegram`.
+const TOKEN_ENV: &str = "ZDX_TELEGRAM_BOT_TOKEN";
 
 /// Receipt for one message Telegram accepted: the ids from its answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SentMessage {
     pub chat_id: i64,
     /// Forum topic the message landed in; `None` for the General topic or a
@@ -84,33 +40,6 @@ pub struct SentMessage {
     /// `t.me/c` link to the message; `None` where Telegram has no such link
     /// (private chats and basic groups).
     pub url: Option<String>,
-}
-
-impl SentMessage {
-    fn from_result(chat_id: i64, sent: &SentResult) -> Self {
-        let message_thread_id = if sent.is_topic_message {
-            sent.message_thread_id
-        } else {
-            None
-        };
-        Self {
-            chat_id,
-            message_thread_id,
-            message_id: sent.message_id,
-            url: message_link(chat_id, message_thread_id, sent.message_id),
-        }
-    }
-}
-
-/// The fields of Telegram's `Message` answer that a send receipt needs.
-/// `message_thread_id` names a forum topic only when `is_topic_message` is
-/// set; on other messages it is a reply thread.
-#[derive(Deserialize)]
-struct SentResult {
-    message_id: i64,
-    message_thread_id: Option<i64>,
-    #[serde(default)]
-    is_topic_message: bool,
 }
 
 /// Thread id of the bot conversation for a chat or forum topic:
@@ -217,265 +146,204 @@ pub fn record_post(sent: &SentMessage, details: PostDetails<'_>) -> Result<Optio
     Ok(Some(target))
 }
 
-/// Builds the `t.me/c` link to one message in a supergroup:
-/// `https://t.me/c/<internal_id>/<topic_id>/<message_id>` inside a forum
-/// topic, `https://t.me/c/<internal_id>/<message_id>` otherwise.
+/// A send `zdx-go telegram` refused or could not complete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundError {
+    /// What it means for delivery: `invalid` and `not_sent` sent nothing,
+    /// `rejected` and `flood_wait` were refused by Telegram, `unknown` may
+    /// have been delivered and must not be sent again.
+    pub class: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for OutboundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for OutboundError {}
+
+/// Sends a text message and returns Telegram's receipt for it. `parse_mode`
+/// is `html` (the default), `markdown`, `markdown-v2`, or `plain`; the text
+/// goes as given, without repair or a plain-text fallback.
 ///
-/// Supergroup chat ids carry the `-100` prefix that `t.me/c` links omit.
-/// Private chats (positive ids) and basic groups have no such link.
-#[must_use]
-pub fn message_link(
+/// # Errors
+/// An [`OutboundError`] when the sender refused the request or the send
+/// failed; another error when the sender could not run.
+pub async fn send_message(
+    token: &str,
     chat_id: i64,
     message_thread_id: Option<i64>,
-    message_id: i64,
-) -> Option<String> {
-    let chat = chat_id.to_string();
-    let internal = chat.strip_prefix("-100").filter(|id| !id.is_empty())?;
-    if message_id <= 0 {
-        return None;
-    }
-    Some(match message_thread_id.filter(|topic| *topic > 0) {
-        Some(topic) => format!("https://t.me/c/{internal}/{topic}/{message_id}"),
-        None => format!("https://t.me/c/{internal}/{message_id}"),
-    })
+    text: &str,
+    parse_mode: Option<&str>,
+) -> Result<SentMessage> {
+    let reply = call(
+        token,
+        "send-message",
+        json!({
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "text": text,
+            "parse_mode": parse_mode.unwrap_or_default(),
+        }),
+    )
+    .await?;
+    receipt(reply)
 }
 
-/// Minimal outbound Telegram Bot API client.
-#[derive(Clone)]
-pub struct TelegramOutbound {
-    http: reqwest::Client,
-    base_url: String,
-    token: String,
+/// Sends a local file as a document, with an optional plain-text caption,
+/// and returns Telegram's receipt for it.
+///
+/// # Errors
+/// As [`send_message`]. A file over Telegram's 50 MB bot limit is refused
+/// from its size before it is read, as not sent.
+pub async fn send_document(
+    token: &str,
+    chat_id: i64,
+    message_thread_id: Option<i64>,
+    path: &Path,
+    caption: Option<&str>,
+) -> Result<SentMessage> {
+    let reply = call(
+        token,
+        "send-document",
+        json!({
+            "chat_id": chat_id,
+            "message_thread_id": message_thread_id,
+            "path": path,
+            "caption": caption.unwrap_or_default(),
+        }),
+    )
+    .await?;
+    receipt(reply)
 }
 
-impl TelegramOutbound {
-    #[must_use]
-    pub fn new(token: String) -> Self {
-        let http = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(CONNECT_TIMEOUT_SECS))
-            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            http,
-            base_url: "https://api.telegram.org".to_string(),
-            token,
-        }
+/// Creates a forum topic and returns its `message_thread_id`.
+///
+/// # Errors
+/// As [`send_message`].
+pub async fn create_topic(token: &str, chat_id: i64, name: &str) -> Result<i64> {
+    let reply = call(
+        token,
+        "create-topic",
+        json!({"chat_id": chat_id, "name": name}),
+    )
+    .await?;
+    reply["message_thread_id"]
+        .as_i64()
+        .context("the telegram reply has no message_thread_id")
+}
+
+fn receipt(reply: Value) -> Result<SentMessage> {
+    serde_json::from_value(reply).context("the telegram reply is not a send receipt")
+}
+
+async fn call(token: &str, command: &str, request: Value) -> Result<Value> {
+    let program =
+        zdx_tools::go_helper::program("sending to Telegram").map_err(|message| OutboundError {
+            class: "not_sent".to_string(),
+            message,
+        })?;
+    call_at(&program, token, command, request).await
+}
+
+/// Runs `program telegram <command>` on one request and returns the reply
+/// object (without `error`).
+async fn call_at(program: &Path, token: &str, command: &str, mut request: Value) -> Result<Value> {
+    request["protocol"] = json!(PROTOCOL);
+    let line = serde_json::to_vec(&request).context("encode the telegram request")?;
+    let mut child = tokio::process::Command::new(program)
+        .args(["telegram", command])
+        .env(TOKEN_ENV, token)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| OutboundError {
+            class: "not_sent".to_string(),
+            message: format!("start {} telegram: {err}", program.display()),
+        })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        // A sender that exits before reading answers on stdout anyway.
+        let _ = stdin.write_all(&line).await;
     }
-
-    /// Creates a forum topic and returns its `message_thread_id`.
-    ///
-    /// # Errors
-    /// Returns an error if the name is empty or the request fails.
-    pub async fn create_forum_topic(&self, chat_id: i64, name: &str) -> Result<i64> {
-        let name = name.trim();
-        if name.is_empty() {
-            bail!("topic name must not be empty");
-        }
-
-        let value: Value = self
-            .post(
-                "createForumTopic",
-                chat_id,
-                None,
-                &serde_json::json!({
-                    "chat_id": chat_id,
-                    "name": name,
-                }),
-            )
-            .await?;
-
-        value
-            .get("message_thread_id")
-            .and_then(Value::as_i64)
-            .context("Telegram createForumTopic response had no message_thread_id")
-    }
-
-    /// Sends a text message and returns Telegram's receipt for it.
-    ///
-    /// # Errors
-    /// Returns an error if the text is empty, exceeds Telegram's limit, or the
-    /// request fails.
-    pub async fn send_message(
-        &self,
-        chat_id: i64,
-        text: &str,
-        message_thread_id: Option<i64>,
-        parse_mode: ParseMode,
-    ) -> Result<SentMessage> {
-        let text = text.trim();
-        if text.is_empty() {
-            bail!("text must not be empty");
-        }
-        let chars = text.chars().count();
-        if chars > MAX_MESSAGE_CHARS {
-            bail!(
-                "message is {chars} characters; Telegram's limit is {MAX_MESSAGE_CHARS}. Split it into several messages by section, or send a file instead"
-            );
-        }
-
-        let mut body = serde_json::json!({ "chat_id": chat_id, "text": text });
-        if let Some(thread) = message_thread_id {
-            body["message_thread_id"] = thread.into();
-        }
-        if let Some(mode) = parse_mode.api_value() {
-            body["parse_mode"] = mode.into();
-        }
-
-        let sent: SentResult = self
-            .post("sendMessage", chat_id, message_thread_id, &body)
-            .await?;
-        Ok(SentMessage::from_result(chat_id, &sent))
-    }
-
-    /// Sends a local file as a document and returns Telegram's receipt for it.
-    ///
-    /// # Errors
-    /// Returns an error if the file is missing, the caption is too long, the
-    /// file is over [`MAX_DOCUMENT_BYTES`], or the request fails. The size is
-    /// checked from the file's metadata before it is read, and again on the
-    /// bytes read, in case the file grew in between; either refusal means
-    /// nothing was sent.
-    pub async fn send_document(
-        &self,
-        chat_id: i64,
-        path: &Path,
-        caption: Option<&str>,
-        message_thread_id: Option<i64>,
-    ) -> Result<SentMessage> {
-        if !path.is_file() {
-            bail!("file not found: {}", path.display());
-        }
-        if let Some(caption) = caption {
-            let chars = caption.chars().count();
-            if chars > MAX_CAPTION_CHARS {
-                bail!(
-                    "caption is {chars} characters; Telegram's limit is {MAX_CAPTION_CHARS}. Put the detail in a separate message instead"
-                );
-            }
-        }
-
-        let len = std::fs::metadata(path)
-            .with_context(|| format!("read document {}", path.display()))?
-            .len();
-        check_document_size(len)?;
-        let bytes =
-            std::fs::read(path).with_context(|| format!("read document {}", path.display()))?;
-        check_document_size(bytes.len() as u64)?;
-        let file_name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("document.bin")
-            .to_string();
-        let mime = infer::get(&bytes).map_or_else(
-            || "application/octet-stream".to_string(),
-            |kind| kind.mime_type().to_string(),
-        );
-
-        let caption = caption.map(str::trim).filter(|c| !c.is_empty());
-        let sent: SentResult = self
-            .send_with_retry("sendDocument", chat_id, message_thread_id, || {
-                let part = reqwest::multipart::Part::bytes(bytes.clone())
-                    .file_name(file_name.clone())
-                    .mime_str(&mime)
-                    .context("build Telegram document part")?;
-                let mut form = reqwest::multipart::Form::new()
-                    .text("chat_id", chat_id.to_string())
-                    .part("document", part);
-                if let Some(caption) = caption {
-                    form = form.text("caption", caption.to_string());
-                }
-                if let Some(thread) = message_thread_id {
-                    form = form.text("message_thread_id", thread.to_string());
-                }
-                Ok(self.http.post(self.url("sendDocument")).multipart(form))
-            })
-            .await?;
-        Ok(SentMessage::from_result(chat_id, &sent))
-    }
-
-    fn url(&self, method: &str) -> String {
-        format!("{}/bot{}/{}", self.base_url, self.token, method)
-    }
-
-    async fn post<T: DeserializeOwned, B: Serialize>(
-        &self,
-        method: &str,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        body: &B,
-    ) -> Result<T> {
-        self.send_with_retry(method, chat_id, message_thread_id, || {
-            Ok(self.http.post(self.url(method)).json(body))
-        })
+    let output = child
+        .wait_with_output()
         .await
-    }
+        .with_context(|| format!("run {} telegram", program.display()))?;
 
-    /// Sends a request, retrying only explicit flood refusals within
-    /// [`RetryPolicy::IMPORTANT`]. Ambiguous failures (timeouts, unreadable
-    /// answers) are returned as-is: the message may already be in the chat.
-    async fn send_with_retry<T: DeserializeOwned>(
-        &self,
-        method: &str,
-        chat_id: i64,
-        message_thread_id: Option<i64>,
-        build: impl Fn() -> Result<reqwest::RequestBuilder>,
-    ) -> Result<T> {
-        let policy = RetryPolicy::IMPORTANT;
-        let first_attempt = Instant::now();
-        let mut waited = Duration::ZERO;
-        let mut attempt = 0u32;
-        loop {
-            attempt += 1;
-            let started = Instant::now();
-            let result = self
-                .send_once(method, build())
-                .await
-                .and_then(|value| flood::decode_result::<T>(method, value));
-            let record = CallRecord {
-                client: "outbound",
-                bot: flood::bot_identity(&self.token),
-                method,
-                chat: Some(chat_id),
-                topic: message_thread_id,
-                new_message: method != "createForumTopic",
-                attempt,
-                waited,
-                duration: started.elapsed(),
-            };
-            flood::log_call(&record, result.as_ref().map(|(message_id, _)| *message_id));
-            let err = match result {
-                Ok((_, decoded)) => return Ok(decoded),
-                Err(err) => err,
-            };
-            let FailureClass::FloodWait(retry_after) = flood::classify(&err) else {
-                return Err(err);
-            };
-            let Some(delay) =
-                policy.delay_before_retry(attempt, first_attempt.elapsed(), retry_after)
-            else {
-                return Err(err);
-            };
-            tokio::time::sleep(delay).await;
-            waited = delay;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut attempted = false;
+    let mut detail = None;
+    for line in stderr
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        if forward_log(line) {
+            attempted = true;
+        } else if detail.is_none() {
+            detail = Some(line.to_string());
         }
     }
 
-    async fn send_once(
-        &self,
-        method: &str,
-        request: Result<reqwest::RequestBuilder>,
-    ) -> Result<Value> {
-        let response = request?
-            .send()
-            .await
-            .map_err(|err| TelegramTransportError::from_reqwest(method, err))?;
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|err| TelegramTransportError::from_reqwest(method, err))?;
-        flood::parse_response(method, &bytes)
+    let reply: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+    let Some(reply) = reply.filter(|reply| reply["protocol"] == json!(PROTOCOL)) else {
+        let detail = detail
+            .unwrap_or_else(|| format!("{} without a protocol {PROTOCOL} reply", output.status));
+        let (class, outcome) = if attempted {
+            ("unknown", "and the message may have been delivered")
+        } else {
+            ("not_sent", "(is it from another build?)")
+        };
+        return Err(OutboundError {
+            class: class.to_string(),
+            message: format!(
+                "{} telegram gave no usable answer {outcome}: {detail}",
+                program.display()
+            ),
+        }
+        .into());
+    };
+    if let Some(error) = reply.get("error") {
+        let text = |key: &str| error[key].as_str().unwrap_or_default().to_string();
+        return Err(OutboundError {
+            class: text("class"),
+            message: text("message"),
+        }
+        .into());
     }
+    Ok(reply)
+}
+
+/// Logs one `Telegram call` line of the sender (Go `slog` text: `time=…
+/// level=… msg=… key=value…`) through tracing. Returns `false` for any other
+/// line, which is not logged here.
+fn forward_log(line: &str) -> bool {
+    let Some((_, rest)) = line
+        .strip_prefix("time=")
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    let Some((level, rest)) = rest
+        .strip_prefix("level=")
+        .and_then(|rest| rest.split_once(' '))
+    else {
+        return false;
+    };
+    if !rest.starts_with("msg=\"Telegram call") {
+        return false;
+    }
+    match level {
+        "ERROR" => tracing::error!(target: "zdx::telegram", "{rest}"),
+        "WARN" => tracing::warn!(target: "zdx::telegram", "{rest}"),
+        "DEBUG" => tracing::debug!(target: "zdx::telegram", "{rest}"),
+        _ => tracing::info!(target: "zdx::telegram", "{rest}"),
+    }
+    true
 }
 
 /// Resolves the bot token from an explicit override, config, then environment.
@@ -606,15 +474,6 @@ pub fn gateway_settings(
     })
 }
 
-fn check_document_size(len: u64) -> Result<()> {
-    if len > MAX_DOCUMENT_BYTES {
-        bail!(
-            "document is {len} bytes; Telegram's limit for bots is {MAX_DOCUMENT_BYTES} bytes (50 MB). Send a smaller file or share it another way"
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -658,111 +517,40 @@ mod tests {
         assert!(layers.iter().all(|path| path.is_absolute()));
     }
 
-    #[test]
-    fn parses_known_parse_modes() {
-        assert_eq!(ParseMode::parse("html").unwrap(), ParseMode::Html);
-        assert_eq!(ParseMode::parse("HTML").unwrap(), ParseMode::Html);
-        assert_eq!(
-            ParseMode::parse("markdown-v2").unwrap(),
-            ParseMode::MarkdownV2
-        );
-        assert_eq!(ParseMode::parse("plain").unwrap(), ParseMode::Plain);
-        assert!(ParseMode::parse("rst").is_err());
+    #[cfg(unix)]
+    fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join("fake-zdx-go");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
     }
 
-    #[test]
-    fn plain_sends_no_parse_mode() {
-        assert_eq!(ParseMode::Plain.api_value(), None);
-        assert_eq!(ParseMode::Html.api_value(), Some("HTML"));
-    }
-
-    #[test]
-    fn surfaces_telegram_api_errors() {
-        let body = br#"{"ok":false,"description":"chat not found"}"#;
-        let err = flood::parse_response("sendMessage", body).unwrap_err();
-        assert!(format!("{err:#}").contains("chat not found"));
-    }
-
-    #[test]
-    fn decodes_ok_results() {
-        let body = br#"{"ok":true,"result":{"message_thread_id":42}}"#;
-        let value: Value = flood::parse_response("createForumTopic", body).unwrap();
-        assert_eq!(value["message_thread_id"], 42);
-    }
-
-    #[test]
-    fn message_links_follow_t_me_c_forms() {
-        assert_eq!(
-            message_link(-1_001_234_567_890, Some(17), 4242).as_deref(),
-            Some("https://t.me/c/1234567890/17/4242")
-        );
-        assert_eq!(
-            message_link(-1_001_234_567_890, None, 4242).as_deref(),
-            Some("https://t.me/c/1234567890/4242")
-        );
-        assert_eq!(message_link(123_456, Some(17), 4242), None);
-        assert_eq!(message_link(-4_242, None, 7), None);
-    }
-
-    /// Serves one canned Telegram answer on a local port and returns the raw
-    /// request it received.
-    pub(super) fn one_shot_server(
-        response_body: &'static str,
-    ) -> (String, std::thread::JoinHandle<String>) {
-        use std::io::{Read, Write};
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
-        let base_url = format!("http://{}", listener.local_addr().expect("addr"));
-        let handle = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept");
-            let mut request = Vec::new();
-            let mut buf = [0u8; 8192];
-            let header_end = loop {
-                let read = stream.read(&mut buf).expect("read");
-                assert!(read > 0, "client closed before headers ended");
-                request.extend_from_slice(&buf[..read]);
-                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                    break pos + 4;
-                }
-            };
-            let headers = String::from_utf8_lossy(&request[..header_end]).to_ascii_lowercase();
-            let content_length: usize = headers
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length:"))
-                .map_or(0, |value| value.trim().parse().expect("content-length"));
-            while request.len() < header_end + content_length {
-                let read = stream.read(&mut buf).expect("read body");
-                assert!(read > 0, "client closed before body ended");
-                request.extend_from_slice(&buf[..read]);
-            }
-            write!(
-                stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
-                response_body.len()
-            )
-            .expect("write");
-            String::from_utf8_lossy(&request).into_owned()
-        });
-        (base_url, handle)
-    }
-
-    fn client_for(base_url: String) -> TelegramOutbound {
-        TelegramOutbound {
-            base_url,
-            ..TelegramOutbound::new("123:test-token".to_string())
-        }
-    }
-
+    /// The request goes on stdin with the protocol, the token only in the
+    /// environment, and the receipt comes back from stdout.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn send_message_returns_telegram_message_id_and_topic_link() {
-        let (base_url, server) = one_shot_server(
-            r#"{"ok":true,"result":{"message_id":4242,"message_thread_id":17,"is_topic_message":true,"chat":{"id":-1001234567890}}}"#,
+    async fn the_sender_gets_the_token_in_its_environment_and_returns_the_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            &format!(
+                r#"cat > "{dir}/request"; printf '%s' "${TOKEN_ENV}" > "{dir}/token"; echo "$@" > "{dir}/args"
+echo 'time=2026-01-01T00:00:00Z level=INFO msg="Telegram call" client=outbound' >&2
+echo '{{"protocol":1,"chat_id":-1001234567890,"message_thread_id":17,"message_id":4242,"url":"https://t.me/c/1234567890/17/4242"}}'"#,
+                dir = dir.path().display()
+            ),
         );
-        let sent = client_for(base_url)
-            .send_message(-1_001_234_567_890, "hello", Some(17), ParseMode::Html)
-            .await
-            .expect("send");
+        let reply = call_at(
+            &program,
+            "123:test-token",
+            "send-message",
+            json!({"chat_id": -1_001_234_567_890_i64, "text": "hello"}),
+        )
+        .await
+        .expect("reply");
         assert_eq!(
-            sent,
+            receipt(reply).expect("receipt"),
             SentMessage {
                 chat_id: -1_001_234_567_890,
                 message_thread_id: Some(17),
@@ -770,86 +558,85 @@ mod tests {
                 url: Some("https://t.me/c/1234567890/17/4242".to_string()),
             }
         );
-        let request = server.join().expect("server");
-        assert!(request.starts_with("POST /bot123:test-token/sendMessage "));
-        assert!(request.contains(r#""message_thread_id":17"#));
-        assert!(request.contains(r#""parse_mode":"HTML""#));
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+        assert_eq!(read("token"), "123:test-token");
+        assert_eq!(read("args").trim(), "telegram send-message");
+        let request: Value = serde_json::from_str(&read("request")).unwrap();
+        assert_eq!(request["protocol"], 1);
+        assert_eq!(request["text"], "hello");
     }
 
-    #[tokio::test]
-    async fn send_document_returns_telegram_message_id() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("report.txt");
-        std::fs::write(&path, "report body").expect("write file");
-        let (base_url, server) = one_shot_server(
-            r#"{"ok":true,"result":{"message_id":99,"chat":{"id":-1001234567890},"document":{"file_id":"x"}}}"#,
-        );
-        let sent = client_for(base_url)
-            .send_document(-1_001_234_567_890, &path, Some("caption"), None)
-            .await
-            .expect("send");
-        assert_eq!(sent.message_id, 99);
-        assert_eq!(sent.message_thread_id, None);
-        assert_eq!(sent.url.as_deref(), Some("https://t.me/c/1234567890/99"));
-        let request = server.join().expect("server");
-        assert!(request.starts_with("POST /bot123:test-token/sendDocument "));
-        assert!(request.contains("report body"));
-    }
-
-    /// Over the limit: refused from the file size alone, before the file is
-    /// read (it is unreadable, mode 000) and before any request, as not sent.
-    /// The same check runs on the bytes read; exactly the limit is allowed.
     #[cfg(unix)]
     #[tokio::test]
-    async fn oversized_documents_are_refused_before_reading_or_sending() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("big.bin");
-        let file = std::fs::File::create(&path).expect("create");
-        file.set_len(MAX_DOCUMENT_BYTES + 1).expect("sparse size");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
-        // Nothing listens here: any request would fail as a transport error.
-        let err = client_for("http://127.0.0.1:9".to_string())
-            .send_document(-1_001_234_567_890, &path, None, None)
-            .await
-            .expect_err("over the limit");
-        assert_eq!(
-            format!("{err:#}"),
-            format!(
-                "document is {} bytes; Telegram's limit for bots is {MAX_DOCUMENT_BYTES} bytes (50 MB). Send a smaller file or share it another way",
-                MAX_DOCUMENT_BYTES + 1
-            )
+    async fn a_refusal_keeps_its_class_and_a_missing_reply_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = script(
+            dir.path(),
+            r#"cat >/dev/null; echo '{"protocol":1,"error":{"class":"rejected","message":"Telegram API error for sendMessage (400): Bad Request: chat not found"}}'; exit 1"#,
         );
-        assert!(matches!(flood::classify(&err), FailureClass::NotSent));
+        let err = call_at(&program, "t", "send-message", json!({}))
+            .await
+            .unwrap_err();
+        let err = err.downcast_ref::<OutboundError>().expect("outbound error");
+        assert_eq!(err.class, "rejected");
+        assert!(err.message.contains("chat not found"), "{err}");
 
-        assert!(check_document_size(MAX_DOCUMENT_BYTES).is_ok());
-        assert!(check_document_size(MAX_DOCUMENT_BYTES + 1).is_err());
+        let old = script(
+            dir.path(),
+            "cat >/dev/null; echo 'zdx-go: unknown command \"telegram\"' >&2; echo usage >&2; exit 2",
+        );
+        let err = call_at(&old, "t", "send-message", json!({}))
+            .await
+            .unwrap_err();
+        let err = err.downcast_ref::<OutboundError>().expect("outbound error");
+        assert_eq!(err.class, "not_sent");
+        assert!(err.message.contains("another build"), "{err}");
+        assert!(
+            err.message.ends_with("unknown command \"telegram\""),
+            "{err}"
+        );
+
+        let crashed = script(
+            dir.path(),
+            r#"cat >/dev/null; echo 'time=x level=INFO msg="Telegram call" outcome=ok' >&2; exit 3"#,
+        );
+        let err = call_at(&crashed, "t", "send-message", json!({}))
+            .await
+            .unwrap_err();
+        let err = err.downcast_ref::<OutboundError>().expect("outbound error");
+        assert_eq!(err.class, "unknown", "a call was made: {err}");
+        assert!(err.message.contains("may have been delivered"), "{err}");
     }
 
+    /// The real sender refuses an invalid request before any network call.
     #[tokio::test]
-    async fn reply_thread_is_not_reported_as_topic() {
-        let (base_url, server) = one_shot_server(
-            r#"{"ok":true,"result":{"message_id":8,"message_thread_id":3,"chat":{"id":-1001234567890}}}"#,
-        );
-        let sent = client_for(base_url)
-            .send_message(-1_001_234_567_890, "hello", None, ParseMode::Plain)
+    async fn the_real_sender_refuses_invalid_requests() {
+        if !zdx_tools::go_helper::available_for_tests() {
+            return;
+        }
+        for err in [
+            send_message("123:t", -100, None, " \n", None).await,
+            send_message("123:t", -100, None, "hi", Some("rst")).await,
+        ] {
+            let err = err.unwrap_err();
+            let err = err.downcast_ref::<OutboundError>().expect("outbound error");
+            assert_eq!(err.class, "invalid", "{err}");
+        }
+        let err = send_message("123:t", -100, None, "", None)
             .await
-            .expect("send");
-        assert_eq!(sent.message_thread_id, None);
-        assert_eq!(sent.url.as_deref(), Some("https://t.me/c/1234567890/8"));
-        server.join().expect("server");
+            .unwrap_err();
+        assert_eq!(err.to_string(), "text must not be empty");
+        let err = create_topic("123:t", -100, " ").await.unwrap_err();
+        assert_eq!(err.to_string(), "topic name must not be empty");
     }
 
-    #[tokio::test]
-    async fn answer_without_message_id_is_an_error_not_an_invented_id() {
-        let (base_url, server) = one_shot_server(r#"{"ok":true,"result":true}"#);
-        let err = client_for(base_url)
-            .send_message(-1_001_234_567_890, "hello", None, ParseMode::Plain)
-            .await
-            .expect_err("missing message_id must fail");
-        assert!(matches!(flood::classify(&err), FailureClass::Unknown));
-        server.join().expect("server");
+    #[test]
+    fn only_call_lines_are_forwarded() {
+        assert!(forward_log(
+            r#"time=2026-01-01T00:00:00Z level=WARN msg="Telegram call" client=outbound outcome=rejected"#
+        ));
+        assert!(!forward_log("zdx-go: unknown command"));
+        assert!(!forward_log(r#"time=x level=INFO msg="something else""#));
     }
 }
 
@@ -877,29 +664,21 @@ mod record_tests {
             chat_id: -1_001_234_567_890,
             message_thread_id: topic,
             message_id,
-            url: message_link(-1_001_234_567_890, topic, message_id),
+            url: Some(match topic {
+                Some(topic) => format!("https://t.me/c/1234567890/{topic}/{message_id}"),
+                None => format!("https://t.me/c/1234567890/{message_id}"),
+            }),
         }
     }
 
     /// The shared path behind the CLI and the tool: a delivered message lands
     /// in the destination conversation's thread with its context and sender,
     /// and replay turns it into the note for the next user message.
-    #[tokio::test]
-    async fn a_delivered_message_is_recorded_in_the_destination_thread() {
+    #[test]
+    fn a_delivered_message_is_recorded_in_the_destination_thread() {
         let _home = crate::test_support::temp_zdx_home();
-        let (base_url, server) = super::tests::one_shot_server(
-            r#"{"ok":true,"result":{"message_id":70,"message_thread_id":69,"is_topic_message":true,"chat":{"id":-1001234567890}}}"#,
-        );
-        let client = TelegramOutbound {
-            base_url,
-            ..TelegramOutbound::new("123:test-token".to_string())
-        };
         let text = "⏰ Pay the cleaner: due 30/10";
-        let sent = client
-            .send_message(-1_001_234_567_890, text, Some(69), ParseMode::Html)
-            .await
-            .expect("send");
-        server.join().expect("server");
+        let sent = sent(Some(69), 70);
 
         let recorded = record_post(
             &sent,
