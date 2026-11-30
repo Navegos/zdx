@@ -8,7 +8,7 @@ import (
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // TopicHooks are what opening a topic from General needs from the commands

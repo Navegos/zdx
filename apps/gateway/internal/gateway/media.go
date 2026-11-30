@@ -9,7 +9,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/intake"
 	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // ServiceAttachments loads message files through the Bot API, saves them

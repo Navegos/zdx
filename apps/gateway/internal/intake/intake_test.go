@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Tests mirror crates/zdx-bot/src/ingest/mod.rs tests with synthetic fakes:

@@ -14,7 +14,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/intake"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // TopicKind is how a topic's thread runs, as Rust reports it.

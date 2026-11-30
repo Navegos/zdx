@@ -8,7 +8,7 @@ import (
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // StagingTTL is how long a staged command waits for input. A stale session

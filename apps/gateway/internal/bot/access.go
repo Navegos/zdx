@@ -9,7 +9,7 @@ package bot
 import (
 	"log/slog"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Allowlist is the resolved Telegram access list: allowed user ids, and

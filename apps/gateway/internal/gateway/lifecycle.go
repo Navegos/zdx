@@ -15,7 +15,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/commands"
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
 	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // CommandRunner runs one zdx CLI command and returns its stdout. A

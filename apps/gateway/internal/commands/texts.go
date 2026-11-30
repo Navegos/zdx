@@ -5,7 +5,7 @@ import (
 	"strings"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 var esc = render.EscapeHTML

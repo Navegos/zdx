@@ -11,7 +11,7 @@ import (
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Handler runs the commands, staged commands, pickers, launcher and thread

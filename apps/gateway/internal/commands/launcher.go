@@ -9,7 +9,7 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // UnsetupTopicNotice is posted into a launcher orchestrator topic that

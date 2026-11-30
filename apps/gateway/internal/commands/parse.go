@@ -17,7 +17,7 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Command is a built-in bot command (Rust BotCommand). /model and /queue

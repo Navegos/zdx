@@ -4,7 +4,7 @@ import (
 	"context"
 	"time"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Message is one incoming chat message, as the bot hands it over.

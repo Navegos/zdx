@@ -18,7 +18,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/bot"
 	"github.com/tallesborges/zdx/apps/gateway/internal/commands"
 	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // fakeCLI answers zdx service commands from a script and records them.

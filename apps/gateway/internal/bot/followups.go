@@ -5,7 +5,7 @@ import (
 	"sync"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // Followups holds the suggestions shown on each buttons message, keyed by

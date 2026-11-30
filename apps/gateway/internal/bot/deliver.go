@@ -13,8 +13,8 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/conversation"
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
 	"github.com/tallesborges/zdx/apps/shared/media"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // ReplyPlanner turns a turn's final text into a delivery plan. workers are

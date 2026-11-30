@@ -24,7 +24,7 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/intake"
 	"github.com/tallesborges/zdx/apps/gateway/internal/render"
 	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // realRust is one isolated engine service (the Go coordinator with a real

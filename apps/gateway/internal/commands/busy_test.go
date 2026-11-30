@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
+	"github.com/tallesborges/zdx/apps/shared/telegram"
 )
 
 // gate blocks a fake until released and tells when it was reached.
