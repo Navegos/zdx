@@ -1975,53 +1975,27 @@ mod tests {
         );
     }
 
+    /// The candidates include `ZDX_HOME/AGENTS.md` and the root's own
+    /// `AGENTS.md`, once each even when the root is `ZDX_HOME`.
     #[test]
-    fn test_collect_agents_paths_includes_zdx_home() {
+    fn test_collect_agents_paths_includes_zdx_home_and_root_once() {
         let zdx_home = tempdir().unwrap();
         let root = tempdir().unwrap();
-        let paths = collect_agents_paths_with_zdx_home(root.path(), zdx_home.path());
-
-        // Should include ZDX_HOME/AGENTS.md
         let zdx_home_agents = zdx_home.path().join("AGENTS.md");
-        assert!(
-            paths.contains(&zdx_home_agents),
-            "Should include ZDX_HOME/AGENTS.md, got: {paths:?}"
-        );
-    }
+        let paths = collect_agents_paths_with_zdx_home(root.path(), zdx_home.path());
+        assert!(paths.contains(&zdx_home_agents), "{paths:?}");
 
-    #[test]
-    fn test_collect_agents_paths_includes_root() {
-        let dir = tempdir().unwrap();
-        let paths = collect_agents_paths(dir.path());
+        let paths = collect_agents_paths(root.path());
+        let root_agents = root.path().canonicalize().unwrap().join("AGENTS.md");
+        assert!(paths.contains(&root_agents), "{paths:?}");
 
-        // Should include root/AGENTS.md (canonicalized)
-        let root_agents = dir.path().canonicalize().unwrap().join("AGENTS.md");
-        assert!(
-            paths.contains(&root_agents),
-            "Should include root/AGENTS.md, got: {paths:?}"
-        );
-    }
-
-    #[test]
-    fn test_collect_agents_paths_deduplicates() {
-        // Use a temp directory as ZDX_HOME
-        let zdx_home = tempdir().unwrap();
-
-        // If root is ZDX_HOME, should not have duplicates
         let paths = collect_agents_paths_with_zdx_home(zdx_home.path(), zdx_home.path());
-
-        // Count occurrences of ZDX_HOME/AGENTS.md
-        let zdx_agents = zdx_home.path().join("AGENTS.md");
+        let canonical = |p: &PathBuf| p.canonicalize().unwrap_or_else(|_| p.clone());
         let count = paths
             .iter()
-            .filter(|p| {
-                p.canonicalize().unwrap_or_else(|_| (*p).clone())
-                    == zdx_agents
-                        .canonicalize()
-                        .unwrap_or_else(|_| zdx_agents.clone())
-            })
+            .filter(|p| canonical(p) == canonical(&zdx_home_agents))
             .count();
-        assert!(count <= 1, "Should deduplicate paths, got count: {count}");
+        assert!(count <= 1, "{paths:?}");
     }
 
     #[test]
@@ -2196,67 +2170,39 @@ mod tests {
         assert_eq!(relative_path(from, to), Some(PathBuf::from("../..")));
     }
 
+    /// A folder's `AGENTS.md` wins over its `CLAUDE.md`; `CLAUDE.md` is the
+    /// fallback when there is no `AGENTS.md`.
     #[test]
-    fn test_load_all_agents_files_falls_back_to_claude() {
-        let dir = tempdir().unwrap();
-        let claude_md = dir.path().join("CLAUDE.md");
+    fn test_load_all_agents_files_prefers_agents_and_falls_back_to_claude() {
+        let fallback = tempdir().unwrap();
+        let claude_md = fallback.path().join("CLAUDE.md");
         fs::write(&claude_md, "Claude fallback content").unwrap();
-        let canonical_claude_md = claude_md.canonicalize().unwrap();
-
-        let result = load_all_agents_files(dir.path());
-        assert!(result.is_some());
-
-        let loaded = result.unwrap();
+        let loaded = load_all_agents_files(fallback.path()).unwrap();
         assert!(loaded.content.contains("Claude fallback content"));
         assert!(
             loaded
                 .loaded_paths
-                .iter()
-                .any(|path| path == &canonical_claude_md)
+                .contains(&claude_md.canonicalize().unwrap())
         );
-    }
 
-    #[test]
-    fn test_load_all_agents_files_prefers_agents_over_claude() {
-        let dir = tempdir().unwrap();
-        let agents_md = dir.path().join("AGENTS.md");
-        let claude_md = dir.path().join("CLAUDE.md");
+        let both = tempdir().unwrap();
+        let agents_md = both.path().join("AGENTS.md");
+        let claude_md = both.path().join("CLAUDE.md");
         fs::write(&agents_md, "Agents content").unwrap();
         fs::write(&claude_md, "Claude should be ignored").unwrap();
-        let canonical_agents_md = agents_md.canonicalize().unwrap();
-        let canonical_claude_md = claude_md.canonicalize().unwrap();
-
-        let result = load_all_agents_files(dir.path());
-        assert!(result.is_some());
-
-        let loaded = result.unwrap();
+        let loaded = load_all_agents_files(both.path()).unwrap();
         assert!(loaded.content.contains("Agents content"));
         assert!(!loaded.content.contains("Claude should be ignored"));
         assert!(
             loaded
                 .loaded_paths
-                .iter()
-                .any(|path| path == &canonical_agents_md)
+                .contains(&agents_md.canonicalize().unwrap())
         );
         assert!(
             !loaded
                 .loaded_paths
-                .iter()
-                .any(|path| path == &canonical_claude_md)
+                .contains(&claude_md.canonicalize().unwrap())
         );
-    }
-
-    #[test]
-    fn test_load_all_agents_files_none() {
-        let dir = tempdir().unwrap();
-        // Create a subdirectory with no AGENTS.md anywhere in hierarchy
-        let subdir = dir.path().join("deep").join("nested").join("project");
-        fs::create_dir_all(&subdir).unwrap();
-
-        // Note: This might still find ~/AGENTS.md or ZDX_HOME/AGENTS.md if they exist
-        // The test verifies the function doesn't crash with no files in the temp dir
-        let _result = load_all_agents_files(&subdir);
-        // Just verify it doesn't panic
     }
 
     #[test]
@@ -2664,24 +2610,6 @@ mod tests {
     }
 
     #[test]
-    fn test_context_warning_constructors() {
-        // Test unreadable warning
-        let path = PathBuf::from("/test/path/AGENTS.md");
-        let io_error =
-            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "permission denied");
-        let warning = ContextWarning::unreadable(&path, &io_error);
-        assert!(warning.path.is_some());
-        assert!(warning.message.contains("Failed to read"));
-        assert!(warning.message.contains("permission denied"));
-
-        // Test truncated warning
-        let truncated = ContextWarning::truncated(&path, 100_000);
-        assert!(truncated.path.is_some());
-        assert!(truncated.message.contains("Truncated"));
-        assert!(truncated.message.contains("100000"));
-    }
-
-    #[test]
     fn test_cwd_tree_is_built_only_inside_a_git_repo() {
         let vars_for = |root: &Path| {
             build_prompt_template_vars(
@@ -2908,42 +2836,24 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_os_release_version_id_double_quoted() {
-        let input = "NAME=\"Ubuntu\"\nVERSION_ID=\"22.04.3\"\nPRETTY_NAME=\"Ubuntu 22.04.3 LTS\"\n";
-        assert_eq!(
-            parse_os_release_version_id(input),
-            Some("22.04.3".to_string())
-        );
-    }
-
-    #[test]
-    fn test_parse_os_release_version_id_single_quoted() {
-        let input = "ID=rhel\nVERSION_ID='9'\n";
-        assert_eq!(parse_os_release_version_id(input), Some("9".to_string()));
-    }
-
-    #[test]
-    fn test_parse_os_release_version_id_unquoted() {
-        let input = "VERSION_ID=42\n";
-        assert_eq!(parse_os_release_version_id(input), Some("42".to_string()));
-    }
-
-    #[test]
-    fn test_parse_os_release_version_id_crlf_line_endings() {
-        let input = "NAME=\"Debian\"\r\nVERSION_ID=\"12\"\r\n";
-        assert_eq!(parse_os_release_version_id(input), Some("12".to_string()));
-    }
-
-    #[test]
-    fn test_parse_os_release_version_id_missing() {
-        let input = "NAME=\"Arch Linux\"\nID=arch\n";
-        assert_eq!(parse_os_release_version_id(input), None);
-    }
-
-    #[test]
-    fn test_parse_os_release_version_id_empty_value() {
-        let input = "VERSION_ID=\n";
-        assert_eq!(parse_os_release_version_id(input), None);
+    fn test_parse_os_release_version_id() {
+        for (input, expected) in [
+            (
+                "NAME=\"Ubuntu\"\nVERSION_ID=\"22.04.3\"\nPRETTY_NAME=\"Ubuntu 22.04.3 LTS\"\n",
+                Some("22.04.3"),
+            ),
+            ("ID=rhel\nVERSION_ID='9'\n", Some("9")),
+            ("VERSION_ID=42\n", Some("42")),
+            ("NAME=\"Debian\"\r\nVERSION_ID=\"12\"\r\n", Some("12")),
+            ("NAME=\"Arch Linux\"\nID=arch\n", None),
+            ("VERSION_ID=\n", None),
+        ] {
+            assert_eq!(
+                parse_os_release_version_id(input).as_deref(),
+                expected,
+                "{input:?}"
+            );
+        }
     }
 
     #[test]

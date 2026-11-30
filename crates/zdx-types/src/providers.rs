@@ -566,17 +566,45 @@ fn is_zero(value: &u32) -> bool {
 mod tests {
     use super::*;
 
+    /// Without structured evidence, overloads, rate limits, timeouts, and
+    /// transport failures are retried; request, parse, and invalid-request
+    /// errors are not.
     #[test]
-    fn test_retryable_overloaded() {
-        let err = ProviderError::api_error("overloaded_error", "API is temporarily overloaded");
-        assert_eq!(err.code.as_deref(), Some("overloaded_error"));
-        assert!(err.is_retryable());
-    }
-
-    #[test]
-    fn test_retryable_rate_limit() {
-        assert!(ProviderError::api_error("rate_limit_error", "Rate limit").is_retryable());
-        assert!(ProviderError::http_status(429, "").is_retryable());
+    fn test_retryable_classification() {
+        let overloaded =
+            ProviderError::api_error("overloaded_error", "API is temporarily overloaded");
+        assert_eq!(overloaded.code.as_deref(), Some("overloaded_error"));
+        for (err, retryable) in [
+            (overloaded, true),
+            (
+                ProviderError::api_error("rate_limit_error", "Rate limit"),
+                true,
+            ),
+            (ProviderError::http_status(429, ""), true),
+            (ProviderError::timeout("Connection timed out"), true),
+            (
+                ProviderError::transport("error sending request for url"),
+                true,
+            ),
+            (
+                ProviderError::new(
+                    ProviderErrorKind::HttpStatus,
+                    "fetch failed: socket hang up",
+                ),
+                true,
+            ),
+            (ProviderError::request("builder error"), false),
+            (
+                ProviderError::new(ProviderErrorKind::Parse, "Invalid JSON"),
+                false,
+            ),
+            (
+                ProviderError::api_error("invalid_request", "Bad model"),
+                false,
+            ),
+        ] {
+            assert_eq!(err.is_retryable(), retryable, "{err:?}");
+        }
     }
 
     #[test]
@@ -674,26 +702,6 @@ mod tests {
         .unwrap();
         assert_eq!(restored.status, None);
         assert_eq!(restored.code, None);
-    }
-
-    #[test]
-    fn test_retryable_timeout_and_network() {
-        assert!(ProviderError::timeout("Connection timed out").is_retryable());
-        assert!(ProviderError::transport("error sending request for url").is_retryable());
-        assert!(
-            ProviderError::new(
-                ProviderErrorKind::HttpStatus,
-                "fetch failed: socket hang up"
-            )
-            .is_retryable()
-        );
-    }
-
-    #[test]
-    fn test_not_retryable() {
-        assert!(!ProviderError::request("builder error").is_retryable());
-        assert!(!ProviderError::new(ProviderErrorKind::Parse, "Invalid JSON").is_retryable());
-        assert!(!ProviderError::api_error("invalid_request", "Bad model").is_retryable());
     }
 
     #[test]

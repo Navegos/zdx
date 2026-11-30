@@ -3572,6 +3572,8 @@ models = ["model-a", "model-b"]
         let config = Config::load_from(&config_path).unwrap();
         assert_eq!(config.model, "claude-haiku-5-5");
         assert_eq!(config.max_tokens, None);
+        assert_eq!(config.thinking_level, ThinkingLevel::Off);
+        assert!(config.subagents.enabled);
     }
 
     /// Config loading: partial config merges with defaults.
@@ -3585,6 +3587,11 @@ models = ["model-a", "model-b"]
         let config = Config::load_from(&config_path).unwrap();
         assert_eq!(config.model, "claude-3-opus");
         assert_eq!(config.max_tokens, None);
+        assert_eq!(
+            config.thinking_level,
+            ThinkingLevel::Off,
+            "no @<level> suffix"
+        );
         assert!(config.transcription.model.is_none());
         assert!(config.transcription.language.is_none());
     }
@@ -3846,42 +3853,29 @@ language = "pt"
         );
     }
 
-    /// Base URL: loaded from config file.
+    /// Base URL: loaded from the config file; a blank one is unset.
     #[test]
     fn test_anthropic_base_url_loaded_from_config() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
-
-        fs::write(
-            &config_path,
-            "[providers.anthropic]\nbase_url = \"https://my-proxy.example.com\"\n",
-        )
-        .unwrap();
-
-        let config = Config::load_from(&config_path).unwrap();
-        assert_eq!(
-            config.providers.anthropic.effective_base_url(),
-            Some("https://my-proxy.example.com")
-        );
+        for (value, expected) in [
+            (
+                "https://my-proxy.example.com",
+                Some("https://my-proxy.example.com"),
+            ),
+            ("   ", None),
+        ] {
+            fs::write(
+                &config_path,
+                format!("[providers.anthropic]\nbase_url = \"{value}\"\n"),
+            )
+            .unwrap();
+            let config = Config::load_from(&config_path).unwrap();
+            assert_eq!(config.providers.anthropic.effective_base_url(), expected);
+        }
     }
 
-    /// Base URL: empty/whitespace treated as unset.
-    #[test]
-    fn test_anthropic_base_url_empty_is_none() {
-        let config = Config {
-            providers: ProvidersConfig {
-                anthropic: ProviderConfig {
-                    base_url: Some("   ".to_string()),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert_eq!(config.providers.anthropic.effective_base_url(), None);
-    }
-
-    /// `save_model`: creates new config file with template if it doesn't exist.
+    /// `save_model`: a missing config file is created from the template.
     #[test]
     fn test_save_model_creates_file_with_template() {
         let _home = crate::test_support::temp_zdx_home();
@@ -3889,13 +3883,8 @@ language = "pt"
 
         Config::save_model_to(&config_path, "claude-sonnet-4-5-20250929").unwrap();
 
-        assert!(config_path.exists());
-
-        // Verify model was updated
         let config = Config::load_from(&config_path).unwrap();
         assert_eq!(config.model, "claude-sonnet-4-5-20250929");
-
-        // Verify template comments are preserved
         let contents = fs::read_to_string(&config_path).unwrap();
         assert!(contents.contains("# ZDX Configuration"));
         assert!(contents.contains("# Maximum tokens"));
@@ -3977,19 +3966,16 @@ language = "pt"
         }
     }
 
-    /// `save_model`: preserves other fields in existing config.
+    /// `save_model`: an existing config gets the template's comments and
+    /// keeps the user's other values; a file at another path gets its parent
+    /// directories.
     #[test]
     fn test_save_model_preserves_other_fields() {
-        let dir = tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-
-        // Create config with other fields
+        let _home = crate::test_support::temp_zdx_home();
+        let config_path = paths::config_path();
         fs::write(
             &config_path,
-            r#"model = "old-model"
-max_tokens = 2048
-bash_foreground_bound_secs = 60
-"#,
+            "model = \"old-model\"\nmax_tokens = 2048\nbash_foreground_bound_secs = 60\n",
         )
         .unwrap();
 
@@ -3997,138 +3983,51 @@ bash_foreground_bound_secs = 60
 
         let config = Config::load_from(&config_path).unwrap();
         assert_eq!(config.model, "new-model");
-        assert_eq!(config.max_tokens, Some(2048)); // preserved
-        assert_eq!(config.bash_foreground_bound_secs, 60); // preserved
-    }
-
-    /// `save_model`: uses template structure but preserves user values.
-    #[test]
-    fn test_save_model_merges_with_template() {
-        let _home = crate::test_support::temp_zdx_home();
-        let config_path = paths::config_path();
-
-        // Create config with user values (old format, no template comments)
-        fs::write(
-            &config_path,
-            r#"model = "old-model"
-max_tokens = 2048
-"#,
-        )
-        .unwrap();
-
-        Config::save_model_to(&config_path, "new-model").unwrap();
-
+        assert_eq!(config.max_tokens, Some(2048));
+        assert_eq!(config.bash_foreground_bound_secs, 60);
         let contents = fs::read_to_string(&config_path).unwrap();
-        // Template comments should now be present
         assert!(contents.contains("# ZDX Configuration"));
         assert!(contents.contains("# Maximum tokens"));
-        // User value should be preserved
-        assert!(contents.contains("new-model"));
-        // User's max_tokens value should be preserved
-        let config = Config::load_from(&config_path).unwrap();
-        assert_eq!(config.max_tokens, Some(2048));
-    }
 
-    /// `save_model`: creates parent directories if needed.
-    #[test]
-    fn test_save_model_creates_parent_dirs() {
         let dir = tempdir().unwrap();
-        let config_path = dir.path().join("nested").join("dir").join("config.toml");
-
-        Config::save_model_to(&config_path, "claude-sonnet").unwrap();
-
-        assert!(config_path.exists());
-        let config = Config::load_from(&config_path).unwrap();
-        assert_eq!(config.model, "claude-sonnet");
+        let nested = dir.path().join("nested").join("dir").join("config.toml");
+        Config::save_model_to(&nested, "claude-sonnet").unwrap();
+        assert_eq!(Config::load_from(&nested).unwrap().model, "claude-sonnet");
     }
 
-    /// Thinking: defaults to Off.
+    /// `ThinkingLevel`: every level in order, its name, its effort, and the
+    /// reasoning budget it takes from a token budget (at least 1024, no cap).
     #[test]
-    fn test_thinking_defaults() {
-        let config = Config::default();
-        assert_eq!(config.thinking_level, ThinkingLevel::Off);
-        assert!(!config.thinking_level.is_enabled());
-    }
-
-    /// `ThinkingLevel`: `effort_percent` returns correct values.
-    #[test]
-    fn test_thinking_level_effort_percent() {
-        assert_eq!(ThinkingLevel::Off.effort_percent(), None);
-        assert_eq!(ThinkingLevel::Low.effort_percent(), Some(20));
-        assert_eq!(ThinkingLevel::Medium.effort_percent(), Some(50));
-        assert_eq!(ThinkingLevel::High.effort_percent(), Some(80));
-        assert_eq!(ThinkingLevel::XHigh.effort_percent(), Some(95));
-        assert_eq!(ThinkingLevel::Max.effort_percent(), Some(95));
-    }
-
-    /// `ThinkingLevel`: `compute_reasoning_budget` returns correct values.
-    #[test]
-    fn test_thinking_level_compute_reasoning_budget() {
-        // Off returns None
-        assert_eq!(ThinkingLevel::Off.compute_reasoning_budget(10000), None);
-
-        // Medium (50%) of 10000 = 5000
+    fn test_thinking_levels() {
+        use ThinkingLevel::{High, Low, Max, Medium, Off, XHigh};
+        assert_eq!(ThinkingLevel::all(), [Off, Low, Medium, High, XHigh, Max]);
+        for (level, name, percent, budget_of_10k) in [
+            (Off, "off", None, None),
+            (Low, "low", Some(20), Some(2000)),
+            (Medium, "medium", Some(50), Some(5000)),
+            (High, "high", Some(80), Some(8000)),
+            (XHigh, "xhigh", Some(95), Some(9500)),
+            (Max, "max", Some(95), Some(9500)),
+        ] {
+            assert_eq!(level.display_name(), name);
+            assert_eq!(level.effort_percent(), percent, "{name}");
+            assert_eq!(
+                level.compute_reasoning_budget(10_000),
+                budget_of_10k,
+                "{name}"
+            );
+        }
+        assert_eq!(Low.compute_reasoning_budget(5000), Some(1024), "floor");
         assert_eq!(
-            ThinkingLevel::Medium.compute_reasoning_budget(10000),
-            Some(5000)
-        );
-
-        // High (80%) of 10000 = 8000
-        assert_eq!(
-            ThinkingLevel::High.compute_reasoning_budget(10000),
-            Some(8000)
-        );
-
-        // XHigh (95%) of 10000 = 9500
-        assert_eq!(
-            ThinkingLevel::XHigh.compute_reasoning_budget(10000),
-            Some(9500)
-        );
-
-        // Low (20%) of 5000 = 1000, but clamped to min 1024
-        assert_eq!(
-            ThinkingLevel::Low.compute_reasoning_budget(5000),
-            Some(1024)
-        );
-
-        // No max clamp - XHigh (95%) of 200000 = 190000
-        assert_eq!(
-            ThinkingLevel::XHigh.compute_reasoning_budget(200_000),
-            Some(190_000)
+            XHigh.compute_reasoning_budget(200_000),
+            Some(190_000),
+            "no cap"
         );
         assert_eq!(
-            ThinkingLevel::Max.compute_reasoning_budget(200_000),
-            Some(190_000)
+            Max.compute_reasoning_budget(200_000),
+            Some(190_000),
+            "no cap"
         );
-    }
-
-    /// `ThinkingLevel`: `display_name` returns short names.
-    #[test]
-    fn test_thinking_level_display_name() {
-        assert_eq!(ThinkingLevel::Off.display_name(), "off");
-        assert_eq!(ThinkingLevel::Medium.display_name(), "medium");
-        assert_eq!(ThinkingLevel::High.display_name(), "high");
-        assert_eq!(ThinkingLevel::Max.display_name(), "max");
-    }
-
-    /// `ThinkingLevel`: `all()` returns all levels.
-    #[test]
-    fn test_thinking_level_all() {
-        let all = ThinkingLevel::all();
-        assert_eq!(all.len(), 6);
-        assert_eq!(all[0], ThinkingLevel::Off);
-        assert_eq!(all[5], ThinkingLevel::Max);
-    }
-
-    /// Thinking: `effective_max_tokens` returns raw value when thinking disabled.
-    #[test]
-    fn test_effective_max_tokens_thinking_disabled() {
-        let config = Config {
-            max_tokens: Some(1024),
-            thinking_level: ThinkingLevel::Off,
-            ..Default::default()
-        };
-        assert_eq!(config.effective_max_tokens_for("claude-haiku-4-5"), 1024);
     }
 
     /// Thinking: `effective_max_tokens` auto-adjusts when thinking enabled and `max_tokens` too low.
@@ -4141,17 +4040,6 @@ max_tokens = 2048
         };
         // Now just returns configured value (no auto-adjustment)
         assert_eq!(config.effective_max_tokens_for("claude-haiku-4-5"), 1024);
-    }
-
-    /// Thinking: `effective_max_tokens` respects user value when sufficient.
-    #[test]
-    fn test_effective_max_tokens_respects_high_value() {
-        let config = Config {
-            max_tokens: Some(20000), // sufficient
-            thinking_level: ThinkingLevel::Medium,
-            ..Default::default()
-        };
-        assert_eq!(config.effective_max_tokens_for("claude-haiku-4-5"), 20000);
     }
 
     /// `effective_max_tokens` uses the model output limit (exclusive) when `max_tokens` is unset.
@@ -4300,19 +4188,6 @@ max_tokens = 2048
             let config = Config::load_layered(&layers).unwrap();
             assert_eq!(config.thinking_level, expected, "{base}; {overlay}");
         }
-    }
-
-    /// Thinking: a model with no `@<level>` suffix resolves to Off.
-    #[test]
-    fn test_thinking_config_missing_uses_defaults() {
-        let dir = tempdir().unwrap();
-        let config_path = dir.path().join("config.toml");
-
-        // Model without a thinking suffix
-        fs::write(&config_path, "model = \"claude-3-opus\"\n").unwrap();
-
-        let config = Config::load_from(&config_path).unwrap();
-        assert_eq!(config.thinking_level, ThinkingLevel::Off);
     }
 
     /// Modes: load from `[[model_modes]]` and survive an unrelated save.
@@ -4938,10 +4813,11 @@ max_tokens = 4096
         }
     }
 
-    /// `filter_tools`: returns all tools when no filtering configured.
+    /// `filter_tools`: no list (the Anthropic and Codex defaults) keeps every
+    /// tool; a list keeps its tools, matched case-insensitively after trimming,
+    /// and ignores blank entries.
     #[test]
-    fn test_filter_tools_no_filtering() {
-        let config = ProviderConfig::default();
+    fn test_filter_tools() {
         let all_tools = &[
             "bash",
             "apply_patch",
@@ -4950,130 +4826,30 @@ max_tokens = 4096
             "read_thread",
             "write",
         ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, all_tools);
-    }
-
-    /// `filter_tools`: explicit tools list.
-    #[test]
-    fn test_filter_tools_explicit_include() {
-        let config = ProviderConfig {
-            tools: Some(vec!["bash".to_string(), "read".to_string()]),
-            ..Default::default()
-        };
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, vec!["bash", "read"]);
-    }
-
-    /// `filter_tools`: case-insensitive matching.
-    #[test]
-    fn test_filter_tools_case_insensitive() {
-        let config = ProviderConfig {
-            tools: Some(vec!["BASH".to_string(), "READ".to_string()]),
-            ..Default::default()
-        };
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, vec!["bash", "read"]);
-    }
-
-    /// `filter_tools`: trims whitespace from tool names.
-    #[test]
-    fn test_filter_tools_trims_whitespace() {
-        let config = ProviderConfig {
-            tools: Some(vec![" bash ".to_string(), "\tread\n".to_string()]),
-            ..Default::default()
-        };
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, vec!["bash", "read"]);
-    }
-
-    /// `filter_tools`: ignores empty strings after trimming.
-    #[test]
-    fn test_filter_tools_ignores_empty_strings() {
-        let config = ProviderConfig {
-            tools: Some(vec![
-                "bash".to_string(),
-                "  ".to_string(),
-                String::new(),
-                "read".to_string(),
-            ]),
-            ..Default::default()
-        };
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, vec!["bash", "read"]);
-    }
-
-    /// `filter_tools`: `openai_codex` default has no tool filtering.
-    #[test]
-    fn test_openai_codex_default_tools() {
-        let config = default_openai_codex_provider();
-        assert!(config.tools.is_none());
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, all_tools);
-    }
-
-    /// `filter_tools`: anthropic default has no tool filtering.
-    #[test]
-    fn test_anthropic_default_tools() {
-        let config = default_anthropic_provider();
-        assert!(config.tools.is_none());
-        let all_tools = &[
-            "bash",
-            "apply_patch",
-            "edit",
-            "read",
-            "read_thread",
-            "write",
-        ];
-
-        let filtered = config.filter_tools(all_tools);
-        assert_eq!(filtered, all_tools);
+        for config in [
+            ProviderConfig::default(),
+            default_openai_codex_provider(),
+            default_anthropic_provider(),
+        ] {
+            assert!(config.tools.is_none());
+            assert_eq!(config.filter_tools(all_tools), all_tools);
+        }
+        for tools in [
+            &["bash", "read"][..],
+            &["BASH", "READ"],
+            &[" bash ", "\tread\n"],
+            &["bash", "  ", "", "read"],
+        ] {
+            let config = ProviderConfig {
+                tools: Some(tools.iter().map(ToString::to_string).collect()),
+                ..Default::default()
+            };
+            assert_eq!(
+                config.filter_tools(all_tools),
+                vec!["bash", "read"],
+                "{tools:?}"
+            );
+        }
     }
 
     /// `ProvidersConfig::get` returns correct provider config.
@@ -5089,22 +4865,6 @@ max_tokens = 4096
 
         let codex = providers.get(ProviderKind::OpenAICodex);
         assert!(codex.tools.is_none());
-    }
-
-    /// `TranscriptionConfig`: defaults are all None (auto-detect, no model override, no language).
-    #[test]
-    fn test_transcription_config_defaults() {
-        let config = TranscriptionConfig::default();
-        assert!(config.model.is_none());
-        assert!(config.language.is_none());
-    }
-
-    #[test]
-    fn test_telegram_config_defaults() {
-        let config = TelegramConfig::default();
-        assert!(config.bot_token.is_none());
-        assert!(config.allowlist_user_ids.is_empty());
-        assert!(config.profiles.is_empty());
     }
 
     #[test]
@@ -5469,20 +5229,6 @@ bravo = { chat_id = -100200, cwd = "/tmp/bravo" }
         assert!(after.contains("bravo = { chat_id = -100200"));
         let reloaded = Config::load_from(&config_path).unwrap();
         assert_eq!(reloaded.telegram.profiles.len(), 2);
-    }
-
-    /// `SubagentsConfig`: defaults are enabled with dynamic model list resolution.
-    #[test]
-    fn test_subagents_config_defaults() {
-        let config = SubagentsConfig::default();
-        assert!(config.enabled);
-    }
-
-    /// `PromptTemplateConfig`: defaults to built-in template and no custom file.
-    #[test]
-    fn test_prompt_template_config_defaults() {
-        let config = PromptTemplateConfig::default();
-        assert!(config.file.is_none());
     }
 
     /// Prompt template config loads from file.

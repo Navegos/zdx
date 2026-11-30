@@ -474,43 +474,65 @@ mod tests {
         );
     }
 
+    /// Frontmatter gives the description; without it the whole file is the
+    /// prompt. Malformed or unterminated frontmatter warns and falls back to
+    /// the body (or the whole file); a UTF-8 BOM is skipped.
     #[test]
     fn test_load_custom_commands_parses_frontmatter() {
         let user = tempdir().unwrap();
         let project = tempdir().unwrap();
-        write_md(
-            user.path(),
-            "review",
-            "---\ndescription: Review code for bugs\n---\nReview this code carefully.\n",
+        for (name, content) in [
+            (
+                "review",
+                "---\ndescription: Review code for bugs\n---\nReview this code carefully.\n",
+            ),
+            ("plain", "Hello from custom command"),
+            (
+                "weird",
+                "---\nthis is: : not yaml\n  bad indent\n---\nactual prompt body\n",
+            ),
+            ("open", "---\ndescription: never closed\nbody here"),
+            ("bom", "\u{feff}---\ndescription: With BOM\n---\nbody\n"),
+        ] {
+            write_md(user.path(), name, content);
+        }
+
+        let result =
+            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
+        assert_eq!(result.commands.len(), 5);
+        let command = |name: &str| {
+            result
+                .commands
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("no {name}"))
+        };
+        let warned = |text: &str| result.warnings.iter().any(|w| w.message.contains(text));
+
+        let review = command("review");
+        assert_eq!(review.description.as_deref(), Some("Review code for bugs"));
+        assert_eq!(review.content, "Review this code carefully.");
+        assert_eq!(review.source, CustomCommandSource::User);
+        assert!(!review.is_executable);
+
+        assert_eq!(command("plain").description, None);
+        assert_eq!(command("plain").content, "Hello from custom command");
+
+        assert_eq!(command("weird").description, None);
+        assert_eq!(command("weird").content, "actual prompt body");
+        assert!(warned("Failed to parse YAML frontmatter"));
+
+        let open = command("open");
+        assert_eq!(open.description, None);
+        assert!(
+            open.content.contains("description: never closed")
+                && open.content.contains("body here")
         );
+        assert!(warned("Unterminated YAML frontmatter"));
 
-        let result =
-            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
-
-        assert_eq!(result.commands.len(), 1);
-        let cmd = &result.commands[0];
-        assert_eq!(cmd.name, "review");
-        assert_eq!(cmd.description.as_deref(), Some("Review code for bugs"));
-        assert_eq!(cmd.content, "Review this code carefully.");
-        assert_eq!(cmd.source, CustomCommandSource::User);
-        assert!(!cmd.is_executable);
-        assert!(result.warnings.is_empty());
-    }
-
-    #[test]
-    fn test_load_custom_commands_no_frontmatter() {
-        let user = tempdir().unwrap();
-        let project = tempdir().unwrap();
-        write_md(user.path(), "test", "Hello from custom command");
-
-        let result =
-            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
-
-        assert_eq!(result.commands.len(), 1);
-        let cmd = &result.commands[0];
-        assert_eq!(cmd.name, "test");
-        assert_eq!(cmd.description, None);
-        assert_eq!(cmd.content, "Hello from custom command");
+        assert_eq!(command("bom").description.as_deref(), Some("With BOM"));
+        assert_eq!(command("bom").content, "body");
+        assert_eq!(result.warnings.len(), 2, "{:?}", result.warnings);
     }
 
     #[test]
@@ -556,58 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_custom_commands_malformed_frontmatter_falls_back_to_body() {
-        let user = tempdir().unwrap();
-        let project = tempdir().unwrap();
-        write_md(
-            user.path(),
-            "weird",
-            "---\nthis is: : not yaml\n  bad indent\n---\nactual prompt body\n",
-        );
-
-        let result =
-            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
-
-        assert_eq!(result.commands.len(), 1);
-        let cmd = &result.commands[0];
-        assert_eq!(cmd.name, "weird");
-        assert_eq!(cmd.description, None);
-        assert_eq!(cmd.content, "actual prompt body");
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.message.contains("Failed to parse YAML frontmatter"))
-        );
-    }
-
-    #[test]
-    fn test_load_custom_commands_unterminated_frontmatter_uses_full_body() {
-        let user = tempdir().unwrap();
-        let project = tempdir().unwrap();
-        write_md(
-            user.path(),
-            "open",
-            "---\ndescription: never closed\nbody here",
-        );
-
-        let result =
-            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
-
-        assert_eq!(result.commands.len(), 1);
-        let cmd = &result.commands[0];
-        assert_eq!(cmd.description, None);
-        assert!(cmd.content.contains("description: never closed"));
-        assert!(cmd.content.contains("body here"));
-        assert!(
-            result
-                .warnings
-                .iter()
-                .any(|w| w.message.contains("Unterminated YAML frontmatter"))
-        );
-    }
-
-    #[test]
     fn test_load_custom_commands_ignores_non_md_files() {
         let user = tempdir().unwrap();
         let project = tempdir().unwrap();
@@ -621,24 +591,6 @@ mod tests {
 
         let names: Vec<&str> = result.commands.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, vec!["kept"]);
-    }
-
-    #[test]
-    fn test_load_custom_commands_handles_utf8_bom() {
-        let user = tempdir().unwrap();
-        let project = tempdir().unwrap();
-        write_md(
-            user.path(),
-            "bom",
-            "\u{feff}---\ndescription: With BOM\n---\nbody\n",
-        );
-
-        let result =
-            load_custom_commands_from_dirs(user.path(), &project.path().join("missing"), BUILTINS);
-
-        assert_eq!(result.commands.len(), 1);
-        assert_eq!(result.commands[0].description.as_deref(), Some("With BOM"));
-        assert_eq!(result.commands[0].content, "body");
     }
 
     #[test]
@@ -838,9 +790,11 @@ mod tests {
         assert!(state.warnings.is_empty());
     }
 
+    /// A user command shadows a bundled one of the same name, and a bundled
+    /// command named like a built-in is skipped, both without a warning.
     #[test]
-    fn test_load_bundled_commands_user_shadows_silently() {
-        let assets: &[BundledFile] = &[("plan.md", b"bundled body")];
+    fn test_load_bundled_commands_yield_silently() {
+        let assets: &[BundledFile] = &[("plan.md", b"bundled body"), ("quit.md", b"bundled body")];
 
         let user = tempdir().unwrap();
         write_md(user.path(), "plan", "user body");
@@ -857,23 +811,7 @@ mod tests {
         assert_eq!(state.commands.len(), 1);
         assert_eq!(state.commands[0].source, CustomCommandSource::User);
         assert_eq!(state.commands[0].content, "user body");
-        assert!(state.warnings.is_empty(), "shadowing bundled must not warn");
-    }
-
-    #[test]
-    fn test_load_bundled_commands_skips_builtin_collision_silently() {
-        let assets: &[BundledFile] = &[("quit.md", b"bundled body")];
-
-        let mut state = LoadState {
-            commands: Vec::new(),
-            warnings: Vec::new(),
-            command_indices: HashMap::new(),
-            builtin_names: BUILTINS,
-        };
-        load_bundled_commands(assets, &mut state);
-
-        assert!(state.commands.is_empty());
-        assert!(state.warnings.is_empty());
+        assert!(state.warnings.is_empty(), "{:?}", state.warnings);
     }
 
     #[test]

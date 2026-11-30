@@ -769,42 +769,35 @@ fn test_format_transcript_keeps_large_tool_output_verbatim() {
     assert!(!transcript.contains("… truncated …"));
 }
 
+/// Stored reasoning events read back with each provider's replay token; a
+/// Gemini token written before the `model` field reads with an empty one.
 #[test]
 fn test_reasoning_event_deserialization() {
-    let json = r#"{"type":"reasoning","text":"sum","replay":{"provider":"openai","id":"r1","encrypted_content":"enc"},"ts":"2024-01-01T00:00:00Z"}"#;
-    let event: ThreadEvent = serde_json::from_str(json).unwrap();
-    match event {
-        ThreadEvent::Reasoning { text, replay, .. } => {
-            assert_eq!(text, Some("sum".to_string()));
-            assert_eq!(
-                replay,
-                Some(crate::providers::ReplayToken::OpenAI {
-                    id: "r1".to_string(),
-                    encrypted_content: "enc".to_string(),
-                    origin: String::new(),
-                })
-            );
-        }
-        _ => panic!("Expected Reasoning event"),
-    }
-}
-
-#[test]
-fn test_gemini_reasoning_event_deserialization() {
-    let json = r#"{"type":"reasoning","text":"thought summary","replay":{"provider":"gemini","signature":"base64sig"},"ts":"2024-01-01T00:00:00Z"}"#;
-    let event: ThreadEvent = serde_json::from_str(json).unwrap();
-    match event {
-        ThreadEvent::Reasoning { text, replay, .. } => {
-            assert_eq!(text, Some("thought summary".to_string()));
-            assert_eq!(
-                replay,
-                Some(crate::providers::ReplayToken::Gemini {
-                    signature: "base64sig".to_string(),
-                    model: String::new(),
-                })
-            );
-        }
-        _ => panic!("Expected Reasoning event"),
+    for (json, expected_text, expected_replay) in [
+        (
+            r#"{"type":"reasoning","text":"sum","replay":{"provider":"openai","id":"r1","encrypted_content":"enc"},"ts":"2024-01-01T00:00:00Z"}"#,
+            "sum",
+            crate::providers::ReplayToken::OpenAI {
+                id: "r1".to_string(),
+                encrypted_content: "enc".to_string(),
+                origin: String::new(),
+            },
+        ),
+        (
+            r#"{"type":"reasoning","text":"thought summary","replay":{"provider":"gemini","signature":"base64sig"},"ts":"2024-01-01T00:00:00Z"}"#,
+            "thought summary",
+            crate::providers::ReplayToken::Gemini {
+                signature: "base64sig".to_string(),
+                model: String::new(),
+            },
+        ),
+    ] {
+        let ThreadEvent::Reasoning { text, replay, .. } = serde_json::from_str(json).unwrap()
+        else {
+            panic!("Expected Reasoning event: {json}");
+        };
+        assert_eq!(text.as_deref(), Some(expected_text));
+        assert_eq!(replay, Some(expected_replay));
     }
 }
 
@@ -1201,36 +1194,41 @@ fn test_format_transcript_with_reasoning() {
     assert!(transcript.contains("Analyzing the request..."));
 }
 
+/// The stored usage event's fields, both ways.
 #[test]
 fn test_usage_event_serialization() {
     let usage = ThreadEvent::usage(Usage::new(1000, 500, 2000, 100), None, None, None, None);
     let json = serde_json::to_string(&usage).unwrap();
-    assert!(json.contains("\"type\":\"usage\""));
-    assert!(json.contains("\"input_tokens\":1000"));
-    assert!(json.contains("\"output_tokens\":500"));
-    assert!(json.contains("\"cache_read_tokens\":2000"));
-    assert!(json.contains("\"cache_write_tokens\":100"));
-}
+    for field in [
+        "\"type\":\"usage\"",
+        "\"input_tokens\":1000",
+        "\"output_tokens\":500",
+        "\"cache_read_tokens\":2000",
+        "\"cache_write_tokens\":100",
+    ] {
+        assert!(json.contains(field), "{json}");
+    }
 
-#[test]
-fn test_usage_event_deserialization() {
     let json = r#"{"type":"usage","input_tokens":1000,"output_tokens":500,"cache_read_tokens":2000,"cache_write_tokens":100,"ts":"2024-01-01T00:00:00Z"}"#;
-    let event: ThreadEvent = serde_json::from_str(json).unwrap();
-    match event {
-        ThreadEvent::Usage {
+    let ThreadEvent::Usage {
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        ..
+    } = serde_json::from_str(json).unwrap()
+    else {
+        panic!("Expected Usage event");
+    };
+    assert_eq!(
+        (
             input_tokens,
             output_tokens,
             cache_read_tokens,
-            cache_write_tokens,
-            ..
-        } => {
-            assert_eq!(input_tokens, 1000);
-            assert_eq!(output_tokens, 500);
-            assert_eq!(cache_read_tokens, 2000);
-            assert_eq!(cache_write_tokens, 100);
-        }
-        _ => panic!("Expected Usage event"),
-    }
+            cache_write_tokens
+        ),
+        (1000, 500, 2000, 100)
+    );
 }
 
 #[test]
@@ -2811,18 +2809,26 @@ async fn test_checkpoint_persistence_survives_crash_simulation() {
     assert_eq!(tool_result_ids, vec!["t1"]);
 }
 
+/// The pending-topic-title flag and the alias live in the meta line and can
+/// be set and cleared.
 #[test]
-fn test_pending_topic_title_roundtrip() {
+fn test_pending_topic_title_and_alias_roundtrip() {
     let _temp = setup_temp_zdx_home();
 
     let thread_id = unique_thread_id("pending-topic-title");
     let mut thread = Thread::with_id(thread_id.clone()).unwrap();
-
     assert!(!read_thread_pending_topic_title(&thread_id).unwrap());
+    assert_eq!(read_thread_alias(&thread_id).unwrap(), None);
 
     thread.set_pending_topic_title(true).unwrap();
+    thread
+        .set_alias(Some("source-thread-123".to_string()))
+        .unwrap();
     assert!(read_thread_pending_topic_title(&thread_id).unwrap());
-
+    assert_eq!(
+        read_thread_alias(&thread_id).unwrap().as_deref(),
+        Some("source-thread-123")
+    );
     let events = thread.read_events().unwrap();
     assert!(matches!(
         events[0],
@@ -2833,30 +2839,8 @@ fn test_pending_topic_title_roundtrip() {
     ));
 
     thread.set_pending_topic_title(false).unwrap();
-    assert!(!read_thread_pending_topic_title(&thread_id).unwrap());
-}
-
-#[test]
-fn test_alias_roundtrip() {
-    let _temp = setup_temp_zdx_home();
-
-    let thread_id = unique_thread_id("alias");
-    let mut thread = Thread::with_id(thread_id.clone()).unwrap();
-
-    assert_eq!(read_thread_alias(&thread_id).unwrap(), None);
-
-    thread
-        .set_alias(Some("source-thread-123".to_string()))
-        .unwrap();
-    assert_eq!(
-        read_thread_alias(&thread_id).unwrap(),
-        Some("source-thread-123".to_string())
-    );
-
-    let events = thread.read_events().unwrap();
-    assert!(matches!(events[0], ThreadEvent::Meta { .. }));
-
     thread.set_alias(None).unwrap();
+    assert!(!read_thread_pending_topic_title(&thread_id).unwrap());
     assert_eq!(read_thread_alias(&thread_id).unwrap(), None);
 }
 

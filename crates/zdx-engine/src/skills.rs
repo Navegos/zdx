@@ -1023,14 +1023,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bundled_skill_access_path_uses_env_var() {
-        assert_eq!(
-            bundled_skill_access_path("memory/SKILL.md"),
-            "${ZDX_HOME}/bundled-skills/memory/SKILL.md"
-        );
-    }
-
-    #[test]
     fn test_materialize_bundled_skills_writes_expected_assets() {
         let dir = tempdir().unwrap();
         let root =
@@ -1231,10 +1223,14 @@ mod tests {
         );
     }
 
+    /// A bundled skill is shown at its `${ZDX_HOME}` path. Pure path math: no
+    /// materialization, so it never races on the shared real home.
     #[test]
     fn test_skill_access_path_uses_bundled_env_var_path() {
-        // Pure path math: no materialization, so it never races on the shared
-        // real `$ZDX_HOME/bundled-skills`.
+        assert_eq!(
+            bundled_skill_access_path("memory/SKILL.md"),
+            "${ZDX_HOME}/bundled-skills/memory/SKILL.md"
+        );
         let root = bundled_skills_dir();
         let skill = Skill {
             name: "memory".to_string(),
@@ -1243,7 +1239,6 @@ mod tests {
             base_dir: root.join("memory"),
             source: SkillSource::BuiltIn,
         };
-
         assert_eq!(
             skill_access_path(&skill),
             "${ZDX_HOME}/bundled-skills/memory/SKILL.md"

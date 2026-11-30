@@ -1392,75 +1392,47 @@ mod tests {
         assert_eq!(result.unmatched_patterns, vec!["xiaomi/mimo-v2-flash"]);
     }
 
+    /// `default_models.toml` rows carry a bare id and a `provider` field; a
+    /// `provider:id` lookup matches them with their own display name. A meta
+    /// provider falls back to the underlying model, also for a `-thinking`
+    /// variant.
     #[test]
     fn test_lookup_default_model_uses_provider_field() {
-        // This tests that lookup_default_model correctly matches models where
-        // the record.id has no prefix but record.provider specifies the provider.
-        // e.g., default_models.toml has: id = "claude-haiku-5-5", provider = "anthropic"
-        // and we look up "anthropic:claude-haiku-5-5"
-
-        let result = lookup_default_model("anthropic:claude-haiku-5-5");
-        assert!(result.is_some(), "Should find anthropic model in defaults");
-
-        let model = result.unwrap();
+        let model = lookup_default_model("anthropic:claude-haiku-5-5").expect("anthropic default");
         assert_eq!(model.provider, "anthropic");
         assert_eq!(model.display_name, "Claude Haiku 5.5");
-        // Should NOT be "(custom)" since it's in default_models.toml
-        assert!(
-            !model.display_name.contains("custom"),
-            "Should use display_name from defaults, not '(custom)'"
-        );
-    }
 
-    #[test]
-    fn test_lookup_default_model_xiaomi() {
-        // Also test xiaomi which has similar structure
-        let result = lookup_default_model("xiaomi:mimo-v2.6-flash");
-        assert!(result.is_some(), "Should find xiaomi model in defaults");
-
-        let model = result.unwrap();
+        let model = lookup_default_model("xiaomi:mimo-v2.6-flash").expect("xiaomi default");
         assert_eq!(model.provider, "xiaomi");
         assert!(!model.display_name.contains("custom"));
+
+        assert!(lookup_default_model("opencode-go:glm-5.3").is_some());
+        assert!(lookup_default_model("opencode-go:glm-5.3-thinking").is_some());
     }
 
+    /// `zdx models update` fetches every provider it keeps models for, each
+    /// under its models.dev api id and its model prefix.
     #[test]
-    fn test_lookup_default_model_meta_provider_uses_underlying_defaults() {
-        let result = lookup_default_model("opencode-go:glm-5.3");
-        assert!(result.is_some(), "Should find glm model for opencode-go");
-    }
-
-    #[test]
-    fn test_lookup_default_model_meta_provider_normalizes_thinking_suffix() {
-        let result = lookup_default_model("opencode-go:glm-5.3-thinking");
-        assert!(
-            result.is_some(),
-            "Should map -thinking variant to base model default"
-        );
-    }
-
-    #[test]
-    fn test_provider_specs_includes_opencode_go() {
+    fn test_provider_specs_includes_every_kept_provider() {
         let config = config::Config::default();
         let specs = provider_specs(&config);
-
-        assert!(specs.iter().any(|s| {
-            s.provider_id == "opencode-go"
-                && s.api_id == "opencode-go"
-                && s.prefix == Some("opencode-go")
-        }));
-    }
-
-    #[test]
-    fn test_provider_specs_includes_meta() {
-        let config = config::Config::default();
-        let specs = provider_specs(&config);
-
-        assert!(
-            specs.iter().any(|s| {
-                s.provider_id == "meta" && s.api_id == "meta" && s.prefix == Some("meta")
-            }),
-            "provider_specs must include meta so `zdx models update` keeps Muse Spark"
-        );
+        for (provider_id, api_id) in [
+            ("opencode-go", "opencode-go"),
+            ("meta", "meta"),
+            ("xiaomi", "xiaomi"),
+            ("xiaomi-plan", "xiaomi"),
+            ("alibaba", "alibaba"),
+            ("qwen-code", "alibaba-coding-plan"),
+        ] {
+            assert!(
+                specs.iter().any(|s| {
+                    s.provider_id == provider_id
+                        && s.api_id == api_id
+                        && s.prefix == Some(provider_id)
+                }),
+                "provider_specs must include {provider_id} ({api_id})"
+            );
+        }
     }
 
     #[test]
@@ -1531,48 +1503,6 @@ mod tests {
         assert_eq!(model.capabilities.output_limit, 65_536);
         assert!(model.capabilities.reasoning);
         assert!(model.capabilities.input_images);
-    }
-
-    #[test]
-    fn test_provider_specs_includes_both_xiaomi_variants() {
-        let config = config::Config::default();
-        let specs = provider_specs(&config);
-
-        assert!(
-            specs.iter().any(|s| {
-                s.provider_id == "xiaomi" && s.api_id == "xiaomi" && s.prefix == Some("xiaomi")
-            }),
-            "provider_specs must include xiaomi"
-        );
-        assert!(
-            specs.iter().any(|s| {
-                s.provider_id == "xiaomi-plan"
-                    && s.api_id == "xiaomi"
-                    && s.prefix == Some("xiaomi-plan")
-            }),
-            "provider_specs must include xiaomi-plan so `zdx models update` keeps Plan models"
-        );
-    }
-
-    #[test]
-    fn test_provider_specs_includes_alibaba_and_qwen_code() {
-        let config = config::Config::default();
-        let specs = provider_specs(&config);
-
-        assert!(
-            specs.iter().any(|s| {
-                s.provider_id == "alibaba" && s.api_id == "alibaba" && s.prefix == Some("alibaba")
-            }),
-            "provider_specs must include alibaba"
-        );
-        assert!(
-            specs.iter().any(|s| {
-                s.provider_id == "qwen-code"
-                    && s.api_id == "alibaba-coding-plan"
-                    && s.prefix == Some("qwen-code")
-            }),
-            "provider_specs must include qwen-code (models.dev api_id alibaba-coding-plan)"
-        );
     }
 
     #[test]
@@ -1692,23 +1622,7 @@ mod tests {
             model_api_hint("opencode-go", Some("moonshotai"), &model).as_deref(),
             Some("openai-completions")
         );
-    }
-
-    #[test]
-    fn test_model_api_hint_non_meta_provider_is_none() {
-        let model = ModelEntry {
-            id: "gpt-5".to_string(),
-            name: "GPT-5".to_string(),
-            tool_call: true,
-            reasoning: true,
-            cost: CostEntry::default(),
-            limit: LimitEntry::default(),
-            modalities: ModalitiesEntry::default(),
-            provider: Some(ModelProviderEntry {
-                npm: Some("@ai-sdk/openai".to_string()),
-            }),
-        };
-
+        // Not a meta provider: no hint.
         assert_eq!(model_api_hint("openai", Some("openai"), &model), None);
     }
 

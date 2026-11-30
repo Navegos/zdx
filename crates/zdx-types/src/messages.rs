@@ -725,22 +725,53 @@ mod tests {
         );
     }
 
-    /// Test: `ReplayToken::Gemini` serialization round-trips correctly with
-    /// the new `model` field.
+    /// The serialized shapes of replay tokens and text blocks (stored in
+    /// thread files) and their round trip; `ChatContentBlock::text` has no
+    /// replay token.
     #[test]
-    fn test_replay_token_gemini_with_model_roundtrip() {
-        let token = ReplayToken::Gemini {
+    fn test_replay_tokens_and_text_blocks_round_trip() {
+        let gemini = ReplayToken::Gemini {
             signature: "base64_encoded_thought_signature".to_string(),
             model: "gemini-3-pro-preview".to_string(),
         };
+        let redacted = ReplayToken::AnthropicRedacted {
+            data: "encrypted_blob_xyz==".to_string(),
+        };
+        for (token, fields) in [
+            (
+                gemini,
+                &[
+                    r#""provider":"gemini""#,
+                    r#""signature":"base64_encoded_thought_signature""#,
+                    r#""model":"gemini-3-pro-preview""#,
+                ][..],
+            ),
+            (
+                redacted,
+                &[
+                    r#""provider":"anthropic_redacted""#,
+                    r#""data":"encrypted_blob_xyz==""#,
+                ][..],
+            ),
+        ] {
+            let json = serde_json::to_string(&token).unwrap();
+            for field in fields {
+                assert!(json.contains(field), "{json}");
+            }
+            assert_eq!(serde_json::from_str::<ReplayToken>(&json).unwrap(), token);
+        }
 
-        let json = serde_json::to_string(&token).unwrap();
-        assert!(json.contains(r#""provider":"gemini""#));
-        assert!(json.contains(r#""signature":"base64_encoded_thought_signature""#));
-        assert!(json.contains(r#""model":"gemini-3-pro-preview""#));
-
-        let parsed: ReplayToken = serde_json::from_str(&json).unwrap();
-        assert_eq!(token, parsed);
+        let block = ChatContentBlock::text("hi");
+        assert!(matches!(&block, ChatContentBlock::Text { text, replay: None } if text == "hi"));
+        let json = serde_json::to_string(&block).unwrap();
+        assert!(
+            json.contains(r#""type":"text""#) && json.contains(r#""text":"hi""#),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_str::<ChatContentBlock>(&json).unwrap(),
+            block
+        );
     }
 
     /// Test: old `ReplayToken::Gemini` JSON without a `model` field still
@@ -758,22 +789,6 @@ mod tests {
                 model: String::new(),
             }
         );
-    }
-
-    /// Test: `ReplayToken::AnthropicRedacted` serialization round-trips correctly.
-    #[test]
-    fn test_replay_token_anthropic_redacted_roundtrip() {
-        let token = ReplayToken::AnthropicRedacted {
-            data: "encrypted_blob_xyz==".to_string(),
-        };
-
-        let json = serde_json::to_string(&token).unwrap();
-
-        assert!(json.contains(r#""provider":"anthropic_redacted""#));
-        assert!(json.contains(r#""data":"encrypted_blob_xyz==""#));
-
-        let parsed: ReplayToken = serde_json::from_str(&json).unwrap();
-        assert_eq!(token, parsed);
     }
 
     /// Test: `IdOrigin` defaults to `Synthesized` so old transcripts (which
@@ -794,20 +809,6 @@ mod tests {
         };
         assert_eq!(id_origin, IdOrigin::Synthesized);
         assert_eq!(replay, None);
-    }
-
-    /// Test: `ChatContentBlock::text(...)` constructor produces the
-    /// `Text { text, replay: None }` shape expected by non-Gemini call sites.
-    #[test]
-    fn test_chat_content_block_text_constructor_helper() {
-        let block = ChatContentBlock::text("hello");
-        match block {
-            ChatContentBlock::Text { text, replay } => {
-                assert_eq!(text, "hello");
-                assert_eq!(replay, None);
-            }
-            _ => panic!("expected Text variant"),
-        }
     }
 
     /// The runtime-context projection prepends the persisted block to the user
@@ -855,18 +856,6 @@ mod tests {
             panic!("expected text content");
         };
         assert_eq!(text, "hi", "blank context must not alter the wire text");
-    }
-
-    /// Test: new `ChatContentBlock::Text` struct variant round-trips JSON
-    /// with the explicit `text` field.
-    #[test]
-    fn test_chat_content_block_text_struct_variant_roundtrip() {
-        let block = ChatContentBlock::text("hi");
-        let json = serde_json::to_string(&block).unwrap();
-        assert!(json.contains(r#""type":"text""#));
-        assert!(json.contains(r#""text":"hi""#));
-        let parsed: ChatContentBlock = serde_json::from_str(&json).unwrap();
-        assert_eq!(block, parsed);
     }
 
     #[test]

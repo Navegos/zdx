@@ -822,24 +822,18 @@ mod tests {
         assert!(matches!(output, ToolOutput::Canceled { .. }));
     }
 
+    /// The prompt names the parent thread only when there is one and the child
+    /// can read threads.
     #[test]
-    fn test_build_delegated_prompt_without_thread_id_returns_original_prompt() {
+    fn test_build_delegated_prompt() {
         assert_eq!(
             build_delegated_prompt("diagnose this", true, None),
             "diagnose this"
         );
-    }
-
-    #[test]
-    fn test_build_delegated_prompt_without_read_thread_access_returns_original_prompt() {
         assert_eq!(
             build_delegated_prompt("diagnose this", false, Some("thread-123")),
             "diagnose this"
         );
-    }
-
-    #[test]
-    fn test_build_delegated_prompt_with_thread_id_prefixes_prompt() {
         let prompt = build_delegated_prompt("diagnose this", true, Some("thread-123"));
         assert!(prompt.starts_with(
             "This task was delegated from thread thread-123. If important context is missing or ambiguous, consult that thread before making assumptions."
@@ -847,52 +841,35 @@ mod tests {
         assert!(prompt.ends_with("\n\ndiagnose this"));
     }
 
+    /// A child with an explicit tool list reads threads only when the list
+    /// names `read_thread`.
     #[test]
     fn test_child_has_read_thread_access_for_explicit_subagent_tools() {
-        let definition = subagents::SubagentDefinition {
-            name: "oracle".to_string(),
-            description: "desc".to_string(),
-            path: std::path::PathBuf::from("oracle.md"),
-            source: subagents::SubagentSource::BuiltIn,
-            allowed_subagents: None,
-            model: None,
-            thinking_level: None,
-            tools: Some(vec!["read".to_string(), "read_thread".to_string()]),
-            skills: None,
-            auto_loaded_skills: None,
-            background_commands: false,
-            prompt_body: "body".to_string(),
-        };
-
-        assert!(child_has_read_thread_access(
-            &definition,
-            &crate::config::Config::default(),
-            "anthropic:claude-sonnet-4-5"
-        ));
-    }
-
-    #[test]
-    fn test_child_has_read_thread_access_for_explicit_subagent_tools_without_read_thread() {
-        let definition = subagents::SubagentDefinition {
-            name: "helper".to_string(),
-            description: "desc".to_string(),
-            path: std::path::PathBuf::from("helper.md"),
-            source: subagents::SubagentSource::BuiltIn,
-            allowed_subagents: None,
-            model: None,
-            thinking_level: None,
-            tools: Some(vec!["read".to_string(), "glob".to_string()]),
-            skills: None,
-            auto_loaded_skills: None,
-            background_commands: false,
-            prompt_body: "body".to_string(),
-        };
-
-        assert!(!child_has_read_thread_access(
-            &definition,
-            &crate::config::Config::default(),
-            "anthropic:claude-sonnet-4-5"
-        ));
+        for (tools, expected) in [(["read", "read_thread"], true), (["read", "glob"], false)] {
+            let definition = subagents::SubagentDefinition {
+                name: "helper".to_string(),
+                description: "desc".to_string(),
+                path: std::path::PathBuf::from("helper.md"),
+                source: subagents::SubagentSource::BuiltIn,
+                allowed_subagents: None,
+                model: None,
+                thinking_level: None,
+                tools: Some(tools.iter().map(ToString::to_string).collect()),
+                skills: None,
+                auto_loaded_skills: None,
+                background_commands: false,
+                prompt_body: "body".to_string(),
+            };
+            assert_eq!(
+                child_has_read_thread_access(
+                    &definition,
+                    &crate::config::Config::default(),
+                    "anthropic:claude-sonnet-4-5"
+                ),
+                expected,
+                "{tools:?}"
+            );
+        }
     }
 
     #[test]
@@ -1410,27 +1387,19 @@ mod tests {
         assert_eq!(chosen.as_deref(), Some("openai:gpt-5.2"));
     }
 
+    /// A model must be in the available list, where a provider alias counts
+    /// as the same provider; an empty list allows nothing.
     #[test]
     fn test_validate_model_supported() {
         let mut ctx = ToolContext::new(std::path::PathBuf::from("."), None);
+        assert!(validate_model_supported("openai:gpt-5.2", &ctx).is_some());
+
         ctx.subagent_available_models = vec!["codex:gpt-5.3-codex".to_string()];
-
         assert!(validate_model_supported("codex:gpt-5.3-codex", &ctx).is_none());
         assert!(validate_model_supported("openai:gpt-5.2", &ctx).is_some());
-    }
 
-    #[test]
-    fn test_validate_model_supported_accepts_provider_alias_equivalence() {
-        let mut ctx = ToolContext::new(std::path::PathBuf::from("."), None);
         ctx.subagent_available_models = vec!["openai-codex:gpt-5.3-codex".to_string()];
-
         assert!(validate_model_supported("codex:gpt-5.3-codex", &ctx).is_none());
-    }
-
-    #[test]
-    fn test_validate_model_supported_fails_when_available_models_empty() {
-        let ctx = ToolContext::new(std::path::PathBuf::from("."), None);
-        assert!(validate_model_supported("openai:gpt-5.2", &ctx).is_some());
     }
 
     #[test]

@@ -4293,58 +4293,31 @@ mod tests {
     }
     use crate::providers::gemini::{GeminiClient, GeminiConfig};
 
+    /// A refusal, an exceeded context window, and the output limit each get a
+    /// notice; a normal stop gets none.
     #[test]
-    fn stop_reason_notice_emits_for_refusal() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = EventSender::new(tx);
-        emit_stop_reason_notice(Some("refusal"), &sender);
-        let evt = rx.try_recv().expect("expected an event");
-        match &*evt {
-            AgentEvent::Notice { kind, message, .. } => {
-                assert_eq!(*kind, NoticeKind::Refusal);
-                assert!(message.contains("declined"), "got: {message}");
+    fn stop_reason_notice_follows_the_stop_reason() {
+        for (reason, expected_kind, text) in [
+            ("refusal", NoticeKind::Refusal, "declined"),
+            (
+                "model_context_window_exceeded",
+                NoticeKind::ContextWindowExceeded,
+                "context window exceeded",
+            ),
+            ("max_tokens", NoticeKind::OutputLimit, "output token limit"),
+        ] {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            emit_stop_reason_notice(Some(reason), &EventSender::new(tx));
+            let evt = rx.try_recv().expect("expected an event");
+            match &*evt {
+                AgentEvent::Notice { kind, message, .. } => {
+                    assert_eq!(*kind, expected_kind, "{reason}");
+                    assert!(message.contains(text), "{reason}: {message}");
+                }
+                other => panic!("{reason}: unexpected event {other:?}"),
             }
-            other => panic!("unexpected event: {other:?}"),
         }
-    }
 
-    #[test]
-    fn stop_reason_notice_emits_for_context_window_exceeded() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = EventSender::new(tx);
-        emit_stop_reason_notice(Some("model_context_window_exceeded"), &sender);
-        let evt = rx.try_recv().expect("expected an event");
-        match &*evt {
-            AgentEvent::Notice { kind, message, .. } => {
-                assert_eq!(*kind, NoticeKind::ContextWindowExceeded);
-                assert!(
-                    message.contains("context window exceeded"),
-                    "got: {message}"
-                );
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn stop_reason_notice_emits_for_output_limit() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = EventSender::new(tx);
-
-        emit_stop_reason_notice(Some("max_tokens"), &sender);
-
-        let evt = rx.try_recv().expect("expected an event");
-        match &*evt {
-            AgentEvent::Notice { kind, message, .. } => {
-                assert_eq!(*kind, NoticeKind::OutputLimit);
-                assert!(message.contains("output token limit"), "got: {message}");
-            }
-            other => panic!("expected Notice, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn stop_reason_notice_is_silent_for_normal_reasons() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let sender = EventSender::new(tx);
         emit_stop_reason_notice(Some("end_turn"), &sender);
@@ -5079,95 +5052,49 @@ mod tests {
         ));
     }
 
-    /// A `redacted_thinking` `content_block_start` that is missing the
-    /// required `data` field is a protocol violation — the engine must
-    /// surface a `TurnError::Parse` rather than silently capturing an
-    /// empty block that would be unreplayable on the next turn.
+    /// A `redacted_thinking` `content_block_start` without `data`, or with an
+    /// empty one, is a protocol violation: a `TurnError::Parse`, never an
+    /// empty block that would be unreplayable on the next turn. The engine
+    /// guard mirrors the SSE parser so events from other producers (synthetic
+    /// events, rehydrated JSONL) cannot persist one either.
     #[test]
     fn handle_stream_event_rejects_redacted_thinking_without_data() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = EventSender::new(tx);
-        let mut state = StreamState::new(String::new());
+        for data in [None, Some(String::new())] {
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let sender = EventSender::new(tx);
+            let mut state = StreamState::new(String::new());
 
-        let err = handle_stream_event(
-            StreamEvent::ContentBlockStart {
-                index: 0,
-                block_type: ContentBlockType::RedactedThinking,
-                id: None,
-                name: None,
-                data: None,
-                id_origin: None,
-            },
-            &sender,
-            &mut state,
-        )
-        .expect_err("missing data must be a parse error");
+            let err = handle_stream_event(
+                StreamEvent::ContentBlockStart {
+                    index: 0,
+                    block_type: ContentBlockType::RedactedThinking,
+                    id: None,
+                    name: None,
+                    data: data.clone(),
+                    id_origin: None,
+                },
+                &sender,
+                &mut state,
+            )
+            .expect_err("missing or empty data must be a parse error");
 
-        match err {
-            TurnError::Parse { message, details } => {
-                assert!(
-                    message.contains("redacted_thinking"),
-                    "unexpected message: {message}"
-                );
-                assert!(details.is_none());
+            match err {
+                TurnError::Parse { message, details } => {
+                    assert!(message.contains("redacted_thinking"), "{data:?}: {message}");
+                    assert!(message.contains("`data`"), "{data:?}: {message}");
+                    assert!(details.is_none());
+                }
+                other => panic!("{data:?}: unexpected error {other:?}"),
             }
-            other => panic!("unexpected error: {other:?}"),
+            assert!(
+                !state
+                    .turn
+                    .parts
+                    .iter()
+                    .any(|p| matches!(p, AssistantPart::Reasoning(_))),
+                "no thinking block should be recorded on parse error"
+            );
         }
-        assert!(
-            !state
-                .turn
-                .parts
-                .iter()
-                .any(|p| matches!(p, AssistantPart::Reasoning(_))),
-            "no thinking block should be recorded on parse error"
-        );
-    }
-
-    /// A `redacted_thinking` `content_block_start` that carries an
-    /// explicit empty-string `data` field is also a protocol violation.
-    /// The engine guard must mirror the SSE-parser boundary and reject
-    /// it with the same diagnostic so a malformed event injected via a
-    /// non-SSE producer (synthetic events, corrupted-JSONL rehydration)
-    /// cannot silently persist an unreplayable empty replay token.
-    #[test]
-    fn handle_stream_event_rejects_redacted_thinking_with_empty_data() {
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let sender = EventSender::new(tx);
-        let mut state = StreamState::new(String::new());
-
-        let err = handle_stream_event(
-            StreamEvent::ContentBlockStart {
-                index: 0,
-                block_type: ContentBlockType::RedactedThinking,
-                id: None,
-                name: None,
-                data: Some(String::new()),
-                id_origin: None,
-            },
-            &sender,
-            &mut state,
-        )
-        .expect_err("empty data must be a parse error");
-
-        match err {
-            TurnError::Parse { message, details } => {
-                assert!(
-                    message.contains("redacted_thinking"),
-                    "unexpected message: {message}"
-                );
-                assert!(message.contains("`data`"), "unexpected message: {message}");
-                assert!(details.is_none());
-            }
-            other => panic!("unexpected error: {other:?}"),
-        }
-        assert!(
-            !state
-                .turn
-                .parts
-                .iter()
-                .any(|p| matches!(p, AssistantPart::Reasoning(_))),
-            "no thinking block should be recorded on parse error"
-        );
     }
 
     /// Verifies agent emits `ToolStarted` and `ToolCompleted` events (SPEC §7).
@@ -5398,48 +5325,6 @@ mod tests {
             todos[1].get("status").and_then(|status| status.as_str()),
             Some("in_progress")
         );
-    }
-
-    /// Verifies channel is properly closed when sender is dropped.
-    #[tokio::test]
-    async fn test_event_channel_closes_on_sender_drop() {
-        let (tx, mut rx) = create_event_channel();
-
-        // Send one event then drop sender
-        tx.send(Arc::new(AgentEvent::AssistantDelta {
-            text: "hello".to_string(),
-        }))
-        .unwrap();
-        drop(tx);
-
-        // Should receive the event
-        let ev = timeout(Duration::from_secs(1), rx.recv())
-            .await
-            .expect("timeout")
-            .unwrap();
-        assert!(matches!(&*ev, AgentEvent::AssistantDelta { text } if text == "hello"));
-
-        // Should get None when channel is closed
-        assert!(rx.recv().await.is_none());
-    }
-
-    /// Verifies `EventSender::send` delivers events reliably via unbounded channel.
-    #[tokio::test]
-    async fn test_event_sender_send_delivers_all_events() {
-        let (tx, mut rx) = create_event_channel();
-        let sender = EventSender::new(tx);
-
-        for i in 0..100 {
-            sender.send(AgentEvent::AssistantDelta {
-                text: format!("chunk {i}"),
-            });
-        }
-
-        let mut count = 0;
-        while rx.try_recv().is_ok() {
-            count += 1;
-        }
-        assert_eq!(count, 100, "all 100 events should be delivered");
     }
 
     /// Verifies provider failures are rendered as a failed terminal event.

@@ -941,16 +941,15 @@ api = "openai-completions"
     #[test]
     fn wildcard_match_exact_and_star() {
         assert!(wildcard_match("basic-model", "basic-model"));
+        assert!(
+            wildcard_match("Basic-Model", "basic-model"),
+            "case-insensitive"
+        );
         assert!(wildcard_match("*", "anything"));
         assert!(wildcard_match("gpt-5*", "gpt-5.5"));
         assert!(wildcard_match("*:exacto", "claude-sonnet-4-5:exacto"));
         assert!(!wildcard_match("basic-model", "basic-model-pro"));
         assert!(!wildcard_match("gpt-5*", "claude-sonnet"));
-    }
-
-    #[test]
-    fn wildcard_match_is_case_insensitive() {
-        assert!(wildcard_match("Basic-Model", "basic-model"));
     }
 
     #[test]
@@ -967,13 +966,12 @@ api = "openai-completions"
         assert_eq!(bare_model_id("xiaomi", "openai:gpt-5"), "openai:gpt-5");
     }
 
+    /// An empty list matches every model; a list matches its literal and
+    /// wildcard entries; a list of only blank entries matches nothing.
     #[test]
-    fn model_id_matches_patterns_empty_list_matches_everything() {
+    fn model_id_patterns_match_literals_and_wildcards() {
         assert!(model_id_matches_patterns("basic-model-pro", &[]));
-    }
 
-    #[test]
-    fn model_id_matches_patterns_literal_and_wildcard() {
         let patterns = vec!["basic-model-pro".to_string(), "basic-model".to_string()];
         assert!(model_id_matches_patterns("basic-model-pro", &patterns));
         assert!(model_id_matches_patterns("basic-model", &patterns));
@@ -982,15 +980,9 @@ api = "openai-completions"
         let wildcard = vec!["*:exacto".to_string()];
         assert!(model_id_matches_patterns("anything:exacto", &wildcard));
         assert!(!model_id_matches_patterns("anything:free", &wildcard));
-    }
 
-    #[test]
-    fn model_id_matches_patterns_ignores_blank_entries() {
-        let patterns = vec![String::new(), "   ".to_string()];
-        // Treated as "no usable patterns": only blank entries should not silently match
-        // because the empty-list rule already covers the "no filter" case. Blank-only
-        // lists are treated like an empty list.
-        assert!(!model_id_matches_patterns("basic-model", &patterns));
+        let blank = vec![String::new(), "   ".to_string()];
+        assert!(!model_id_matches_patterns("basic-model", &blank));
     }
 }
 

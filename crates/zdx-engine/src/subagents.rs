@@ -1035,6 +1035,8 @@ mod tests {
         );
     }
 
+    /// The orchestrator is reserved: it never resolves as a subagent and is
+    /// not listed among them.
     #[test]
     fn orchestrator_is_not_invokable_as_a_subagent() {
         let root = tempdir().unwrap();
@@ -1059,6 +1061,9 @@ mod tests {
             load_builtin_orchestrator().unwrap().name,
             ORCHESTRATOR_SUBAGENT_NAME
         );
+
+        let summaries = list_summaries(root.path()).unwrap();
+        assert!(summaries.iter().all(|s| s.name != "orchestrator"));
     }
 
     #[test]
@@ -1281,13 +1286,6 @@ mod tests {
     }
 
     #[test]
-    fn orchestrator_is_hidden_from_subagent_summaries() {
-        let root = tempdir().unwrap();
-        let summaries = list_summaries(root.path()).unwrap();
-        assert!(summaries.iter().all(|s| s.name != "orchestrator"));
-    }
-
-    #[test]
     fn orchestrator_renders_discovered_skills_catalog() {
         // Rendering a prompt materializes bundled skills into $ZDX_HOME.
         let _home = crate::test_support::temp_zdx_home();
@@ -1469,14 +1467,29 @@ mod tests {
         assert_eq!(definition.description, "Project override");
     }
 
+    /// A definition needs a description; a standalone `thinking_level` (the
+    /// level belongs in the model's `@<level>`) and unknown tools are refused.
     #[test]
-    fn parse_subagent_requires_description() {
+    fn parse_subagent_refuses_invalid_definitions() {
         let dir = tempdir().unwrap();
-        let file = dir.path().join("broken.md");
-        fs::write(&file, "---\n---\nBody").unwrap();
-
-        let err = parse_subagent_file(&file, SubagentSource::User).unwrap_err();
-        assert!(err.to_string().contains("description is required"));
+        for (name, content, message) in [
+            ("broken", "---\n---\nBody", "description is required"),
+            (
+                "legacy",
+                "---\ndescription: Legacy\nmodel: openai:gpt-5\nthinking_level: high\n---\nPrompt",
+                "thinking_level",
+            ),
+            (
+                "bad-tools",
+                "---\ndescription: Bad tools\ntools:\n  - reed\n---\nPrompt",
+                "Unknown tool(s): reed",
+            ),
+        ] {
+            let file = dir.path().join(format!("{name}.md"));
+            fs::write(&file, content).unwrap();
+            let err = parse_subagent_file(&file, SubagentSource::User).unwrap_err();
+            assert!(format!("{err:#}").contains(message), "{name}: {err:#}");
+        }
     }
 
     #[test]
@@ -1501,20 +1514,6 @@ mod tests {
             Some(vec!["read".to_string(), "grep".to_string()])
         );
         assert_eq!(definition.prompt_body, "Search prompt");
-    }
-
-    #[test]
-    fn parse_subagent_rejects_standalone_thinking_level() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("legacy.md");
-        fs::write(
-            &file,
-            "---\ndescription: Legacy\nmodel: openai:gpt-5\nthinking_level: high\n---\nPrompt",
-        )
-        .unwrap();
-
-        let err = parse_subagent_file(&file, SubagentSource::User).unwrap_err();
-        assert!(format!("{err:#}").contains("thinking_level"));
     }
 
     #[test]
@@ -1573,20 +1572,6 @@ mod tests {
 
         let definition = parse_subagent_file(&file, SubagentSource::User).unwrap();
         assert_eq!(definition.name, "task");
-    }
-
-    #[test]
-    fn parse_subagent_rejects_unknown_tool_names() {
-        let dir = tempdir().unwrap();
-        let file = dir.path().join("bad-tools.md");
-        fs::write(
-            &file,
-            "---\ndescription: Bad tools\ntools:\n  - reed\n---\nPrompt",
-        )
-        .unwrap();
-
-        let err = parse_subagent_file(&file, SubagentSource::User).unwrap_err();
-        assert!(err.to_string().contains("Unknown tool(s): reed"));
     }
 
     #[test]
