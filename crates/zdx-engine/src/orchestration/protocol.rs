@@ -227,10 +227,6 @@ pub enum Request {
     PrepareImage {
         path: PathBuf,
     },
-    /// A file made ready for `sendPhoto` ([`crate::telegram::photo`]).
-    PreparePhoto {
-        path: PathBuf,
-    },
     /// An incoming audio file transcribed with the transcription config of
     /// `root` (the chat's root). `transcript` is `None` when no provider is
     /// configured.
@@ -320,15 +316,6 @@ pub enum Reply {
     },
     ChatModel {
         selection: String,
-    },
-    /// `data` (base64) is present only when `changed`: otherwise upload the
-    /// file as it is.
-    PreparedPhoto {
-        changed: bool,
-        file_name: String,
-        mime_type: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        data: Option<String>,
     },
 }
 

@@ -291,18 +291,10 @@ func TestPreparePhotoKeepsAFittingJPEGAndReEncodesTheRest(t *testing.T) {
 	}
 }
 
-func TestPreparePhotoFileTypesByContentAndNamesTheFile(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "shot.jpeg")
-	if err := os.WriteFile(path, encodePNGOf(t, opaqueRGB(10, 10)), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	photo, err := PreparePhotoFile(path, TelegramPhoto)
+func TestPreparePhotoDataTypesByContentAndNamesTheFile(t *testing.T) {
+	photo, err := PreparePhotoData("/a/shot.jpeg", encodePNGOf(t, opaqueRGB(10, 10)), TelegramPhoto)
 	if err != nil || !photo.Changed || photo.FileName != "shot.jpg" {
 		t.Fatalf("%+v %v", photo, err)
-	}
-	if _, err := PreparePhotoFile(filepath.Join(dir, "missing.png"), TelegramPhoto); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("got %v", err)
 	}
 	if name := jpegName("archive.tar.png"); name != "archive.tar.jpg" {
 		t.Fatal(name)

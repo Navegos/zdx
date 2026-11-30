@@ -83,9 +83,6 @@ const (
 	// CapWorkerMirrorRoute: WorkerSnapshot.Mirror names a worker's legacy
 	// mirror topic.
 	CapWorkerMirrorRoute = "worker_mirror_route"
-	// CapPreparePhoto: prepare_photo, a reply photo made ready for
-	// sendPhoto.
-	CapPreparePhoto = "prepare_photo"
 	// CapTouchedWorkers: turn_ended.touched_workers.
 	CapTouchedWorkers = "touched_workers"
 	// CapCatalog: catalog (model picker, thread status card, ...).

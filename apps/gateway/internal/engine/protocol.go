@@ -282,12 +282,6 @@ type Reply struct {
 	// selection.
 	Selection *string `json:"selection,omitempty"`
 	Label     *string `json:"label,omitempty"`
-
-	// prepared_photo: Data (base64) is set only when Changed.
-	Changed  bool    `json:"changed,omitempty"`
-	FileName string  `json:"file_name,omitempty"`
-	MimeType string  `json:"mime_type,omitempty"`
-	Data     *string `json:"data,omitempty"`
 }
 
 // Err turns an error reply into a *ServiceError.
@@ -318,7 +312,6 @@ const (
 	CapTranscribeAudio   = protocol.CapTranscribeAudio
 	CapHoldTokens        = protocol.CapHoldTokens
 	CapWorkerMirrorRoute = protocol.CapWorkerMirrorRoute
-	CapPreparePhoto      = protocol.CapPreparePhoto
 	CapTouchedWorkers    = protocol.CapTouchedWorkers
 )
 

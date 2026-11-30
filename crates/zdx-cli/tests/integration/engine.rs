@@ -1279,8 +1279,7 @@ async fn test_feedback_submit_queues_a_turn_once() {
         "{content}"
     );
 
-    // The same service lists the new capabilities and prepares an outgoing
-    // photo (a PNG becomes a JPEG; base64 data only when it changed).
+    // The same service lists the new capabilities.
     let status = crate::fixtures::zdx_cmd()
         .env("ZDX_HOME", zdx_home.path())
         .args(["engine", "status", "--json"])
@@ -1292,7 +1291,6 @@ async fn test_feedback_submit_queues_a_turn_once() {
     let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
     for capability in [
         "feedback_submit",
-        "prepare_photo",
         "touched_workers",
         "worker_mirror_route",
         "hold_tokens",
@@ -1306,41 +1304,6 @@ async fn test_feedback_submit_queues_a_turn_once() {
             "{capability}: {status}"
         );
     }
-    let photo = root.path().join("chart.png");
-    {
-        use std::io::Write as _;
-        let png = std::process::Command::new("base64")
-            .arg("-d")
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .and_then(|mut child| {
-                child.stdin.take().unwrap().write_all(PNG.as_bytes())?;
-                child.wait_with_output()
-            })
-            .unwrap();
-        fs::write(&photo, png.stdout).unwrap();
-    }
-    let socket = zdx_home.path().join("run").join("engine.sock");
-    let reply = {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
-        let (read, mut write) = stream.into_split();
-        let request = serde_json::json!({"op":"prepare_photo","path":photo}).to_string() + "\n";
-        write.write_all(request.as_bytes()).await.unwrap();
-        let line = BufReader::new(read)
-            .lines()
-            .next_line()
-            .await
-            .unwrap()
-            .unwrap();
-        serde_json::from_str::<serde_json::Value>(&line).unwrap()
-    };
-    assert_eq!(reply["reply"], "prepared_photo", "{reply}");
-    assert_eq!(reply["changed"], true, "{reply}");
-    assert_eq!(reply["mime_type"], "image/jpeg");
-    assert_eq!(reply["file_name"], "chart.jpg");
-    assert!(reply["data"].is_string());
     service.kill().await.ok();
 }
 

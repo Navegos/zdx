@@ -41,7 +41,7 @@ var Capabilities = []string{
 	"catalog", "update_thread", "reopen_thread", "thread_views", "thread_context",
 	"resolve_thread", "compose_user_text", "reply_parts", "record_delivery", "hold_tokens",
 	"touched_workers", "worker_mirror_route",
-	"prepare_image", "transcribe_audio", "prepare_photo",
+	"prepare_image", "transcribe_audio",
 	"reset_thread", "set_chat_model", "topic_start", "btw_seed", "thread_root", "generate",
 	"artifact_views", "monitor_views", "feedback_submit",
 }
@@ -49,13 +49,13 @@ var Capabilities = []string{
 // runnerOps are the operations the runner answers as they are: catalogs
 // and thread metadata, and the media operations (an incoming image made
 // ready for a turn, an incoming audio file transcribed with the chat
-// root's config, a reply photo made ready for sendPhoto), the chat's
+// root's config), the chat's
 // default model written to its workspace config, a seeded topic's start
 // and the `/btw` seed, the thread a Git route means (`thread_root`), and
 // helper text (`generate`: titles, recaps, handoffs, drafted prompts, from
 // the chat root's helper models), with the engine service's own functions.
 var runnerOps = map[string]bool{"catalog": true, "update_thread": true, "resolve_thread": true, "compose_user_text": true, "reply_parts": true,
-	"prepare_image": true, "transcribe_audio": true, "prepare_photo": true,
+	"prepare_image": true, "transcribe_audio": true,
 	"set_chat_model": true, "topic_start": true, "btw_seed": true, "thread_root": true, "generate": true}
 
 // TranscribeTimeout bounds a transcribe_audio (a provider call that can

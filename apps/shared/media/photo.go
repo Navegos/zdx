@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"image"
 	"math"
-	"os"
 	"path/filepath"
 	"strings"
 )
@@ -32,18 +31,9 @@ type Photo struct {
 	Changed bool
 }
 
-// PreparePhotoFile reads path and prepares it under p, typed by its
-// content (application/octet-stream when unknown).
-func PreparePhotoFile(path string, p PhotoPolicy) (Photo, error) {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Photo{}, fmt.Errorf("read photo file %s: %w", path, err)
-	}
-	return PreparePhotoData(path, data, p)
-}
-
-// PreparePhotoData is PreparePhotoFile for the bytes of path, already
-// read. The result is at most p.MaxBytes, or an error.
+// PreparePhotoData prepares the bytes of path, already read, under p, typed
+// by their content (application/octet-stream when unknown). The result is at
+// most p.MaxBytes, or an error.
 func PreparePhotoData(path string, data []byte, p PhotoPolicy) (Photo, error) {
 	name := filepath.Base(path)
 	if name == "." || name == string(filepath.Separator) || name == "" {

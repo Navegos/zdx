@@ -10,7 +10,6 @@ package cli
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,7 +23,7 @@ const Protocol = 1
 
 const usage = `usage: zdx-go media < REQUEST.json
 
-Local image work for zdx (fit, decodable, probe, photo, canonical, marks).
+Local image work for zdx (fit, decodable, probe, canonical, marks).
 Run by zdx; one JSON request on stdin, one JSON reply on stdout.`
 
 // Main runs one request.
@@ -39,9 +38,6 @@ type request struct {
 	// fit
 	MaxEdge  int `json:"max_edge"`
 	MaxBytes int `json:"max_bytes"`
-	// photo
-	Path   string `json:"path"`
-	Policy string `json:"policy"`
 	// canonical
 	MaxPixels       uint64 `json:"max_pixels"`
 	MaxDecodedBytes uint64 `json:"max_decoded_bytes"`
@@ -131,24 +127,6 @@ func answer(req request) (map[string]any, *replyError) {
 			return map[string]any{"header": nil}, nil
 		}
 		return map[string]any{"header": map[string]any{"format": h.Format, "width": h.Width, "height": h.Height}}, nil
-	case "photo":
-		policy, ok := media.PhotoPolicies[req.Policy]
-		if !ok || req.Path == "" {
-			return nil, &replyError{Code: "invalid", Message: fmt.Sprintf("photo needs a path and a known policy (got %q)", req.Policy)}
-		}
-		photo, err := media.PreparePhotoFile(req.Path, policy)
-		if err != nil {
-			code := "failed"
-			if errors.Is(err, os.ErrNotExist) {
-				code = "not_found"
-			}
-			return nil, &replyError{Code: code, Message: err.Error()}
-		}
-		out := map[string]any{"changed": photo.Changed, "file_name": photo.FileName, "mime_type": photo.MIME}
-		if photo.Changed {
-			out["data"] = photo.Data
-		}
-		return map[string]any{"photo": out}, nil
 	case "canonical":
 		if req.MaxPixels == 0 || req.MaxDecodedBytes == 0 {
 			return nil, &replyError{Code: "invalid", Message: "canonical needs max_pixels and max_decoded_bytes"}

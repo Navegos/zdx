@@ -13,7 +13,6 @@
 //! beside the bot), so it cannot see the bot's per-chat state.
 
 pub mod flood;
-pub mod photo;
 
 use std::path::Path;
 use std::time::{Duration, Instant};

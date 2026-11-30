@@ -1,5 +1,5 @@
 //! The media operations of the engine socket (`prepare_image`,
-//! `prepare_photo`, `transcribe_audio`), answered the same way by the engine
+//! `transcribe_audio`), answered the same way by the engine
 //! service, `zdx engine thread-op` for a Go coordinator, and `zdx telegram`.
 
 use std::path::{Path, PathBuf};
@@ -31,22 +31,6 @@ pub async fn prepare_image_reply(path: PathBuf) -> Reply {
     }
 }
 
-/// The reply to `prepare_photo` (see [`prepare_photo`]). Also answered by
-/// `zdx engine thread-op` for a Go coordinator.
-pub async fn prepare_photo_reply(path: PathBuf) -> Reply {
-    if !path.is_file() {
-        return Reply::Error {
-            message: format!("photo not found: {}", path.display()),
-            code: Some(super::protocol::ErrorCode::NotFound),
-        };
-    }
-    match tokio::task::spawn_blocking(move || prepare_photo(&path)).await {
-        Ok(Ok(reply)) => reply,
-        Ok(Err(err)) => error_reply(&err),
-        Err(err) => error_reply(&anyhow::anyhow!("prepare photo: {err}")),
-    }
-}
-
 /// The reply to `transcribe_audio` (see [`transcribe_audio`]). Also
 /// answered by `zdx engine thread-op` for a Go coordinator.
 pub async fn transcribe_audio_reply(
@@ -59,24 +43,6 @@ pub async fn transcribe_audio_reply(
         Ok(transcript) => Reply::Transcript { transcript },
         Err(err) => error_reply(&err),
     }
-}
-
-/// `prepare_photo`: the file made ready for `sendPhoto`, inline only when it
-/// changed. Blocking.
-///
-/// # Errors
-/// Returns an error when the file cannot be read or prepared.
-pub fn prepare_photo(path: &Path) -> Result<Reply> {
-    use base64::Engine as _;
-    let photo = crate::telegram::photo::prepare_photo_file(path)?;
-    Ok(Reply::PreparedPhoto {
-        changed: photo.changed,
-        data: photo
-            .changed
-            .then(|| base64::engine::general_purpose::STANDARD.encode(&photo.bytes)),
-        file_name: photo.file_name,
-        mime_type: photo.mime_type,
-    })
 }
 
 /// Largest incoming media file `prepare_image` and `transcribe_audio` read:

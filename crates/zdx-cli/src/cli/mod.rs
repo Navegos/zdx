@@ -1409,12 +1409,6 @@ enum TelegramCommands {
         #[arg(value_name = "FILE")]
         path: PathBuf,
     },
-    /// Print, as JSON, a file made ready for Telegram `sendPhoto` (cropped,
-    /// resized, or re-encoded; base64 `data` only when it changed)
-    PreparePhoto {
-        #[arg(value_name = "FILE")]
-        path: PathBuf,
-    },
     /// Print, as JSON, the transcript of an incoming audio file with the
     /// transcription config of `--root` (null when none is configured)
     TranscribeAudio {
@@ -2614,7 +2608,6 @@ async fn dispatch_telegram(command: TelegramCommands, context: &DispatchContext<
     match command {
         TelegramCommands::ComposeText { file } => commands::telegram::compose_text(&file),
         TelegramCommands::PrepareImage { path } => commands::telegram::prepare_image(&path),
-        TelegramCommands::PreparePhoto { path } => commands::telegram::prepare_photo(&path),
         TelegramCommands::TranscribeAudio {
             path,
             file_name,
