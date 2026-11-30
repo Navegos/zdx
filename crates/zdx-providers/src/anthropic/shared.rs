@@ -69,7 +69,12 @@ pub(crate) fn build_tool_defs(tools: &[ToolDefinition]) -> Option<Vec<ApiToolDef
     if tools.is_empty() {
         None
     } else {
-        Some(tools.iter().map(ApiToolDef::from).collect::<Vec<_>>())
+        Some(
+            tools
+                .iter()
+                .map(|def| ApiToolDef::declared(def, tools))
+                .collect::<Vec<_>>(),
+        )
     }
 }
 
@@ -410,6 +415,17 @@ mod tests {
 
     use super::*;
     use crate::shared::{ChatContentBlock, MessageContent, ReasoningBlock, ReplayToken};
+
+    /// Tool references render as the declared tool names, as written.
+    #[test]
+    fn tool_refs_render_as_declared_names() {
+        let tools = crate::tool_names::ToolNames::tool_ref_fixture();
+        let defs = serde_json::to_value(build_tool_defs(&tools)).unwrap();
+        assert_eq!(defs[1]["name"], "Edit");
+        assert_eq!(defs[2]["name"], "Apply_Patch");
+        assert_eq!(defs[0]["description"], "Use Edit or Apply_Patch.");
+        assert_eq!(defs[1]["description"], "Edit a file.");
+    }
 
     /// GitHub Copilot names Claude models with dots (`claude-haiku-4.5`);
     /// capability checks must read them like Anthropic's dashed ids.

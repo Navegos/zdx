@@ -1,5 +1,7 @@
 //! Tool definition and result value types.
 
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -25,6 +27,41 @@ impl ToolDefinition {
             ..self.clone()
         }
     }
+
+    /// The description with each [`tool_ref`] replaced by `wire(name)`, the
+    /// name the provider declares that tool under. Text without references
+    /// is returned unchanged.
+    #[must_use]
+    pub fn description_for_wire(&self, wire: impl Fn(&str) -> String) -> Cow<'_, str> {
+        let text = self.description.as_str();
+        if !text.contains(TOOL_REF_OPEN) {
+            return Cow::Borrowed(text);
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(start) = rest.find(TOOL_REF_OPEN) {
+            let after = &rest[start + TOOL_REF_OPEN.len()..];
+            let Some(end) = after.find(TOOL_REF_CLOSE) else {
+                break;
+            };
+            out.push_str(&rest[..start]);
+            out.push_str(&wire(&after[..end]));
+            rest = &after[end + TOOL_REF_CLOSE.len()..];
+        }
+        out.push_str(rest);
+        Cow::Owned(out)
+    }
+}
+
+const TOOL_REF_OPEN: &str = "{{tool:";
+const TOOL_REF_CLOSE: &str = "}}";
+
+/// A reference to the tool `name` (its engine name, lowercase) inside a tool
+/// description. Each provider adapter renders it as the name it declares the
+/// tool under, through [`ToolDefinition::description_for_wire`].
+#[must_use]
+pub fn tool_ref(name: &str) -> String {
+    format!("{TOOL_REF_OPEN}{name}{TOOL_REF_CLOSE}")
 }
 
 fn value_as_trimmed_str<'a>(input: &'a Value, key: &str) -> Option<&'a str> {
@@ -223,7 +260,34 @@ impl ToolResult {
 mod tests {
     use serde_json::json;
 
-    use super::{tool_command_text, tool_summary_text};
+    use super::{ToolDefinition, tool_command_text, tool_ref, tool_summary_text};
+
+    #[test]
+    fn description_for_wire_renders_tool_refs() {
+        let def = ToolDefinition {
+            name: "Bash".to_string(),
+            description: format!(
+                "Use {} or {} (NOT sed).",
+                tool_ref("edit"),
+                tool_ref("write")
+            ),
+            input_schema: json!({"type": "object"}),
+        };
+        assert_eq!(
+            def.description_for_wire(|name| format!("_{name}")),
+            "Use _edit or _write (NOT sed)."
+        );
+
+        // Text without references, and `{{` that is not one, stay as they are.
+        let plain = ToolDefinition {
+            description: "Run {{x}} commands".to_string(),
+            ..def
+        };
+        assert_eq!(
+            plain.description_for_wire(|_| unreachable!()),
+            "Run {{x}} commands"
+        );
+    }
 
     #[test]
     fn glob_command_text_supports_alternative_patterns() {

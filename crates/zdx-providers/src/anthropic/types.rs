@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use zdx_types::config::ThinkingLevel;
@@ -202,7 +204,7 @@ impl CacheControl {
 #[derive(Debug, Serialize)]
 pub(crate) struct ApiToolDef<'a> {
     pub(crate) name: &'a str,
-    pub(crate) description: &'a str,
+    pub(crate) description: Cow<'a, str>,
     pub(crate) input_schema: &'a Value,
     /// Enables fine-grained tool input streaming (GA on all models per
     /// Anthropic docs). Streams `input_json_delta` chunks as the model
@@ -212,11 +214,20 @@ pub(crate) struct ApiToolDef<'a> {
     pub(crate) eager_input_streaming: bool,
 }
 
-impl<'a> From<&'a ToolDefinition> for ApiToolDef<'a> {
-    fn from(def: &'a ToolDefinition) -> Self {
+impl<'a> ApiToolDef<'a> {
+    /// `def` as declared in a request whose tools are `tools`. Anthropic
+    /// takes each name as defined, so a tool reference in the description
+    /// renders as the name of the declared tool it points at.
+    pub(crate) fn declared(def: &'a ToolDefinition, tools: &[ToolDefinition]) -> Self {
+        let description = def.description_for_wire(|name| {
+            tools
+                .iter()
+                .find(|tool| tool.name.eq_ignore_ascii_case(name))
+                .map_or_else(|| name.to_string(), |tool| tool.name.clone())
+        });
         Self {
             name: &def.name,
-            description: &def.description,
+            description,
             input_schema: &def.input_schema,
             eager_input_streaming: true,
         }

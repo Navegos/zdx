@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead};
+use zdx_types::tool_ref;
 
 use super::{ToolContext, ToolDefinition, ToolOutput};
 #[cfg(unix)]
@@ -30,6 +31,45 @@ const READER_GRACE: Duration = Duration::from_millis(500);
 
 /// What the `Bash` tool is for, shared by both execution modes' descriptions.
 const PURPOSE: &str = "Run shell and CLI workflows whose capability no dedicated tool provides: builds, tests, version control, package managers, other CLIs, and work on those commands' own output. Reading, discovering, and searching files is covered by the dedicated tools, which return structured, ignore-aware, paginated results; scoping or limiting such a result is part of that same capability.";
+
+/// Appends the file-tool hints to a `Bash` definition, from the file tools
+/// the run has. `apply_patch` wins over `edit`/`write`: a run that has it
+/// gets only its hint. Otherwise each of `edit` and `write` adds its own.
+/// Tool names are [`tool_ref`]s, which each provider renders as the name it
+/// declares the tool under.
+pub fn add_file_tool_guidance(
+    def: &mut ToolDefinition,
+    apply_patch: bool,
+    edit: bool,
+    write: bool,
+) {
+    let hints = if apply_patch {
+        // There is no `apply_patch` shell command here.
+        vec![format!(
+            "Edit one file or create a new file: Use {} (NOT an apply_patch shell command, Python scripts, sed -i, echo > file, or a cat heredoc).",
+            tool_ref("apply_patch")
+        )]
+    } else {
+        let mut hints = Vec::new();
+        if edit {
+            hints.push(format!(
+                "Replace text in one file: Use {} (NOT Python scripts or sed -i).",
+                tool_ref("edit")
+            ));
+        }
+        if write {
+            hints.push(format!(
+                "Write a new file: Use {} (NOT echo > file or a cat heredoc).",
+                tool_ref("write")
+            ));
+        }
+        hints
+    };
+    for hint in hints {
+        def.description.push(' ');
+        def.description.push_str(&hint);
+    }
+}
 
 /// Returns the tool definition for the bash tool in a run with background
 /// execution: `background: true` and the auto-background handoff.

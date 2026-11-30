@@ -527,10 +527,11 @@ pub fn build_tools(tools: &[ToolDefinition]) -> Option<Value> {
                     .map(|tool| {
                         // Use lowercase tool names for Gemini (Anthropic requires PascalCase, others prefer lowercase)
                         let tool = tool.with_lowercase_name();
+                        let description = tool.description_for_wire(str::to_ascii_lowercase);
                         let parameters = sanitize_gemini_function_schema(&tool.input_schema);
                         json!({
                             "name": tool.name,
-                            "description": tool.description,
+                            "description": description,
                             "parameters": parameters
                         })
                     })
@@ -2058,6 +2059,17 @@ mod integration_tests {
             Some(&serde_json::json!(true)),
             "includeThoughts should be present for Gemini 2.5"
         );
+    }
+
+    /// Tool references render as the declared lowercase names.
+    #[test]
+    fn test_build_tools_renders_tool_refs_as_declared_names() {
+        let tools = crate::tool_names::ToolNames::tool_ref_fixture();
+        let built = build_tools(&tools).expect("tools");
+        let declared = &built[0]["functionDeclarations"];
+        assert_eq!(declared[1]["name"], "edit");
+        assert_eq!(declared[2]["name"], "apply_patch");
+        assert_eq!(declared[0]["description"], "Use edit or apply_patch.");
     }
 
     #[test]

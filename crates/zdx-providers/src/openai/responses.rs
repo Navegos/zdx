@@ -176,7 +176,7 @@ fn request_body(
         Some(
             tools
                 .iter()
-                .map(|tool| FunctionTool::named(tool, names.to_wire(&tool.name)))
+                .map(|tool| FunctionTool::named(tool, names))
                 .collect(),
         )
     };

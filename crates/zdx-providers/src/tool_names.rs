@@ -66,6 +66,29 @@ impl ToolNames {
         Ok(Self { policy, from_wire })
     }
 
+    /// Test fixture: `Bash`, whose description references `edit` and
+    /// `apply_patch`, declared next to both tools.
+    #[cfg(test)]
+    pub(crate) fn tool_ref_fixture() -> Vec<ToolDefinition> {
+        let tool = |name: &str, description: String| ToolDefinition {
+            name: name.to_string(),
+            description,
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        vec![
+            tool(
+                "Bash",
+                format!(
+                    "Use {} or {}.",
+                    zdx_types::tool_ref("edit"),
+                    zdx_types::tool_ref("apply_patch")
+                ),
+            ),
+            tool("Edit", "Edit a file.".to_string()),
+            tool("Apply_Patch", "Apply a patch.".to_string()),
+        ]
+    }
+
     /// The wire name of `name`, declared or not (a tool call in history may
     /// name a tool this request no longer declares).
     #[must_use]

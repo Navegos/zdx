@@ -269,6 +269,33 @@ mod tests {
         assert_eq!(call["name"], "_bash");
     }
 
+    /// Tool references render with the same prefix as the declared names.
+    #[test]
+    fn tool_refs_go_out_prefixed() {
+        use zdx_types::ChatMessage;
+
+        use crate::openai::responses::build_request_body_named;
+        use crate::tool_names::ToolNames;
+
+        let tools = ToolNames::tool_ref_fixture();
+        let names = ToolNames::build(&tools, super::TOOL_NAMES).unwrap();
+        let body = build_request_body_named(
+            &client("muse-spark-1.3").config,
+            &[ChatMessage::user("hello")],
+            &tools,
+            None,
+            &names,
+        )
+        .unwrap();
+        let body = serde_json::to_value(body).unwrap();
+        assert_eq!(body["tools"][1]["name"], "_edit");
+        assert_eq!(body["tools"][2]["name"], "_apply_patch");
+        assert_eq!(
+            body["tools"][0]["description"],
+            "Use _edit or _apply_patch."
+        );
+    }
+
     #[test]
     fn muse_code_sends_the_same_responses_shape_as_meta() {
         let client = client("muse-spark-1.3");

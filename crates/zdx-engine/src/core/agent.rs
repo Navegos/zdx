@@ -2350,7 +2350,25 @@ fn resolve_tools(
         background_execution(config, options),
         tool_registry,
     );
+    apply_file_tool_guidance(&mut tools);
     tools
+}
+
+/// Adds the `Bash` hints that point file edits and new files at the run's
+/// dedicated file tools (`apply_patch`, else `edit`/`write`), from the
+/// resolved list, so a hint never names a tool the run lacks.
+fn apply_file_tool_guidance(tools: &mut [ToolDefinition]) {
+    let has = |name: &str| {
+        tools
+            .iter()
+            .any(|tool| tool.name.eq_ignore_ascii_case(name))
+    };
+    let (apply_patch, edit, write) = (has("apply_patch"), has("edit"), has("write"));
+    for tool in tools.iter_mut() {
+        if tool.name.eq_ignore_ascii_case("bash") {
+            crate::tools::bash::add_file_tool_guidance(tool, apply_patch, edit, write);
+        }
+    }
 }
 
 /// Resolves the run's background-execution policy from its explicit
@@ -4041,6 +4059,117 @@ mod tests {
             ProviderKind::Anthropic,
         );
         assert_eq!(names(&without_bash), vec!["read"]);
+    }
+
+    /// `Bash` points file edits and new files at the run's dedicated file
+    /// tools on every provider, in both background modes: `apply_patch` when
+    /// the resolved list has it (even next to `edit`/`write`), else one hint
+    /// per available `edit`/`write`, and none without file tools.
+    #[test]
+    fn bash_file_tool_hints_follow_the_resolved_tools() {
+        const NONE: (bool, bool, bool) = (false, false, false);
+        const PATCH_ONLY: (bool, bool, bool) = (true, false, false);
+        const EDIT_WRITE: (bool, bool, bool) = (false, true, true);
+        // Providers render each `tool_ref` as the name they declare the tool
+        // under; their own tests cover that.
+        fn hints(tools: &[ToolDefinition]) -> (bool, bool, bool) {
+            let patch = format!(
+                "Edit one file or create a new file: Use {} (NOT an apply_patch shell command, Python scripts, sed -i, echo > file, or a cat heredoc).",
+                zdx_types::tool_ref("apply_patch")
+            );
+            let edit = format!(
+                "Replace text in one file: Use {} (NOT Python scripts or sed -i).",
+                zdx_types::tool_ref("edit")
+            );
+            let write = format!(
+                "Write a new file: Use {} (NOT echo > file or a cat heredoc).",
+                zdx_types::tool_ref("write")
+            );
+            let text = &bash_def(tools).description;
+            (
+                text.contains(&patch),
+                text.contains(&edit),
+                text.contains(&write),
+            )
+        }
+        const PROVIDERS: [ProviderKind; 8] = [
+            ProviderKind::ClaudeCli,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAICodex,
+            ProviderKind::OpenAI,
+            ProviderKind::Gemini,
+            ProviderKind::GoogleAntigravity,
+            ProviderKind::DeepSeek,
+            ProviderKind::MuseCode,
+        ];
+        let home = crate::test_support::temp_zdx_home();
+        let mut config = Config::default();
+        config.subagents.enabled = false;
+
+        // Explicit lists (`zdx exec --tools`, subagent `tools:`).
+        for background in [true, false] {
+            for provider in PROVIDERS {
+                let explicit = |tools: &[&str]| {
+                    hints(&resolve_active_tools(
+                        &config,
+                        &bash_policy_options(home.path(), tools, background, None),
+                        provider,
+                    ))
+                };
+                assert_eq!(explicit(&["bash", "edit", "write"]), EDIT_WRITE);
+                assert_eq!(explicit(&["bash", "edit"]), (false, true, false));
+                assert_eq!(explicit(&["bash", "write"]), (false, false, true));
+                assert_eq!(explicit(&["bash"]), NONE);
+                assert_eq!(explicit(&["bash", "apply_patch"]), PATCH_ONLY);
+                assert_eq!(
+                    explicit(&["bash", "edit", "write", "apply_patch"]),
+                    PATCH_ONLY
+                );
+            }
+        }
+
+        // Default tool sets: the Codex set has only `apply_patch`.
+        let mut auto = bash_policy_options(home.path(), &[], true, None);
+        auto.tool_config.selection = ToolSelection::default();
+        let resolved =
+            |config: &Config, provider| hints(&resolve_active_tools(config, &auto, provider));
+        for provider in PROVIDERS {
+            let expected = if matches!(provider, ProviderKind::OpenAI | ProviderKind::OpenAICodex) {
+                PATCH_ONLY
+            } else {
+                EDIT_WRITE
+            };
+            assert_eq!(resolved(&config, provider), expected, "{provider:?}");
+        }
+
+        // `[providers.<name>] tools` overrides.
+        let mut overridden = config.clone();
+        overridden.providers.claude_cli.tools = Some(
+            ["bash", "edit", "write", "apply_patch"]
+                .map(String::from)
+                .to_vec(),
+        );
+        overridden.providers.openai_codex.tools =
+            Some(["bash", "edit", "write"].map(String::from).to_vec());
+        assert_eq!(resolved(&overridden, ProviderKind::ClaudeCli), PATCH_ONLY);
+        assert_eq!(resolved(&overridden, ProviderKind::OpenAICodex), EDIT_WRITE);
+
+        // Built-in roles with their own tool lists.
+        for (role, expected) in [("explorer", NONE), ("html-artifact-specialist", EDIT_WRITE)] {
+            let tools = crate::subagents::load_by_name(home.path(), role)
+                .unwrap()
+                .tools
+                .unwrap();
+            let names: Vec<&str> = tools.iter().map(String::as_str).collect();
+            for provider in [ProviderKind::ClaudeCli, ProviderKind::OpenAICodex] {
+                let tools = resolve_active_tools(
+                    &config,
+                    &bash_policy_options(home.path(), &names, true, None),
+                    provider,
+                );
+                assert_eq!(hints(&tools), expected, "{role} on {provider:?}");
+            }
+        }
     }
 
     fn invoke_def(tools: &[ToolDefinition]) -> &ToolDefinition {

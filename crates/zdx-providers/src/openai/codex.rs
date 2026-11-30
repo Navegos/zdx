@@ -313,6 +313,25 @@ mod tests {
         assert_eq!(body.prompt_cache_key.as_deref(), Some("thread-a"));
     }
 
+    /// Tool references render as the names Codex declares the tools under.
+    #[test]
+    fn tool_refs_render_as_declared_names() {
+        let config =
+            OpenAICodexConfig::new("gpt-6.2-sol".to_string(), None, None, None, None, None);
+        let tools = crate::tool_names::ToolNames::tool_ref_fixture();
+        let body = build_request_body(
+            &codex_responses_config(&config),
+            &[ChatMessage::user("hello")],
+            &tools,
+            None,
+        )
+        .unwrap();
+        let body = serde_json::to_value(body).unwrap();
+        assert_eq!(body["tools"][1]["name"], "edit");
+        assert_eq!(body["tools"][2]["name"], "apply_patch");
+        assert_eq!(body["tools"][0]["description"], "Use edit or apply_patch.");
+    }
+
     #[test]
     fn spark_model_disables_reasoning_summary() {
         assert!(!supports_reasoning_summary("gpt-5.3-codex-spark"));

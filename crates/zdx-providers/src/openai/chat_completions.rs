@@ -287,11 +287,14 @@ impl From<&ToolDefinition> for ChatToolDefinition {
     fn from(tool: &ToolDefinition) -> Self {
         // Use lowercase tool names for OpenAI-compatible chat completions.
         let tool = tool.with_lowercase_name();
+        let description = tool
+            .description_for_wire(str::to_ascii_lowercase)
+            .into_owned();
         Self {
             tool_type: "function",
             function: ChatToolFunction {
                 name: tool.name,
-                description: tool.description,
+                description,
                 parameters: tool.input_schema,
             },
         }
@@ -1071,6 +1074,22 @@ mod tests {
         OpenAIChatCompletionsConfig, StreamEvent, ThinkingConfig, parse_usage,
         tool_call_turn_replay,
     };
+
+    /// Tool references render as the declared lowercase names.
+    #[test]
+    fn tool_refs_render_as_declared_names() {
+        let tools = crate::tool_names::ToolNames::tool_ref_fixture();
+        let declared: Vec<serde_json::Value> = tools
+            .iter()
+            .map(|tool| serde_json::to_value(super::ChatToolDefinition::from(tool)).unwrap())
+            .collect();
+        assert_eq!(declared[1]["function"]["name"], "edit");
+        assert_eq!(declared[2]["function"]["name"], "apply_patch");
+        assert_eq!(
+            declared[0]["function"]["description"],
+            "Use edit or apply_patch."
+        );
+    }
 
     #[test]
     fn test_stream_error_uses_type_when_code_is_not_a_string() {

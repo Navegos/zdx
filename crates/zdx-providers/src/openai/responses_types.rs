@@ -3,6 +3,8 @@
 use serde::Serialize;
 use zdx_types::ToolDefinition;
 
+use crate::tool_names::ToolNames;
+
 #[derive(Debug, Serialize)]
 pub struct RequestBody {
     pub model: String,
@@ -127,18 +129,21 @@ pub struct FunctionTool {
 impl From<&ToolDefinition> for FunctionTool {
     fn from(tool: &ToolDefinition) -> Self {
         // Use lowercase tool names for OpenAI (Anthropic requires PascalCase, others prefer lowercase)
-        Self::named(tool, tool.name.to_ascii_lowercase())
+        Self::named(tool, &ToolNames::default())
     }
 }
 
 impl FunctionTool {
-    /// `tool` declared under its wire `name`.
+    /// `tool` declared under its wire name in `names`, with the tool
+    /// references in its description rendered the same way.
     #[must_use]
-    pub fn named(tool: &ToolDefinition, name: String) -> Self {
+    pub fn named(tool: &ToolDefinition, names: &ToolNames) -> Self {
         Self {
             tool_type: "function",
-            name,
-            description: tool.description.clone(),
+            name: names.to_wire(&tool.name),
+            description: tool
+                .description_for_wire(|name| names.to_wire(name))
+                .into_owned(),
             parameters: tool.input_schema.clone(),
             // Disabled: strict mode requires all properties in `required` with nullable types,
             // but Gemini doesn't support `["type", "null"]` syntax. Cross-provider compatibility wins.

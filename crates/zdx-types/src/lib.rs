@@ -28,7 +28,7 @@ pub use providers::{
 };
 pub use tool_view::{ToolView, ViewLimits, tool_output_view, tool_view};
 pub use tools::{
-    ToolDefinition, ToolResult, ToolResultBlock, ToolResultContent, tool_command_text,
+    ToolDefinition, ToolResult, ToolResultBlock, ToolResultContent, tool_command_text, tool_ref,
     tool_summary_text,
 };
 pub mod config;
