@@ -1419,7 +1419,7 @@ mod tests {
     async fn test_bash_timeout_secs_never_kills_without_a_handoff() {
         let temp = TempDir::new().unwrap();
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "sleep 2; echo done", "description": "test command", "timeout_secs": 1});
+        let input = json!({"command": "sleep 1.3; echo done", "description": "test command", "timeout_secs": 1});
 
         let result = execute_plain(&input, &ctx, None).await;
         assert!(result.is_ok());
@@ -1529,7 +1529,7 @@ mod tests {
     async fn without_background_runs_until_the_command_finishes() {
         let temp = TempDir::new().unwrap();
         let ctx = ToolContext::new(temp.path().to_path_buf(), None);
-        let input = json!({"command": "sleep 2; echo finished", "description": "test command"});
+        let input = json!({"command": "sleep 0.5; echo finished", "description": "test command"});
 
         let result = execute_without_background(&input, &ctx, None, None).await;
         let data = result.data().unwrap();
@@ -1933,12 +1933,12 @@ mod handoff_tests {
         let temp = TempDir::new().unwrap();
         // Emits well before, across, and after the bound, then exits non-zero
         // so both the completion and its real status have to survive.
-        let input = json!({"command": "for i in 1 2 3 4 5 6; do echo line-$i; sleep 0.2; done; exit 5", "description": "test command"});
+        let input = json!({"command": "for i in 1 2 3 4 5 6; do echo line-$i; sleep 0.12; done; exit 5", "description": "test command"});
 
         let result = run(
             &input,
             temp.path(),
-            Some(recorder.handoff(Duration::from_millis(400))),
+            Some(recorder.handoff(Duration::from_millis(250))),
         )
         .await;
         let data = result.data().expect("should have data");
@@ -2030,7 +2030,7 @@ mod handoff_tests {
     async fn caller_timeout_raises_the_bound() {
         let recorder = Recorder::new();
         let temp = TempDir::new().unwrap();
-        let input = json!({"command": "sleep 1; echo done", "description": "test command", "timeout_secs": 10});
+        let input = json!({"command": "sleep 0.5; echo done", "description": "test command", "timeout_secs": 10});
 
         let result = run(
             &input,

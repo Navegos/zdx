@@ -1069,7 +1069,7 @@ mod wait_tests {
     #[tokio::test]
     async fn wait_returns_on_new_output() {
         let home = crate::test_support::temp_zdx_home();
-        let (ctx, bg_id, pid) = start_job(home.path(), "sleep 1; echo appeared; sleep 30").await;
+        let (ctx, bg_id, pid) = start_job(home.path(), "sleep 0.2; echo appeared; sleep 30").await;
 
         let started = Instant::now();
         let data = read_with_wait(&ctx, &bg_id, 20).await;
@@ -1091,7 +1091,7 @@ mod wait_tests {
     #[tokio::test]
     async fn wait_returns_on_exit() {
         let home = crate::test_support::temp_zdx_home();
-        let (ctx, bg_id, _) = start_job(home.path(), "sleep 1; exit 7").await;
+        let (ctx, bg_id, _) = start_job(home.path(), "sleep 0.2; exit 7").await;
 
         let started = Instant::now();
         let data = read_with_wait(&ctx, &bg_id, 20).await;
@@ -1263,7 +1263,7 @@ mod wait_tests {
         let home = crate::test_support::temp_zdx_home();
         let (ctx, bg_id, _) = start_job(
             home.path(),
-            "for i in 1 2 3 4 5 6 7 8; do echo tick $i; sleep 0.2; done; exit 3",
+            "for i in 1 2 3 4 5; do echo tick $i; sleep 0.1; done; exit 3",
         )
         .await;
 
@@ -1273,7 +1273,7 @@ mod wait_tests {
         assert_eq!(data["waited_for"], "exit");
         assert_eq!(data["status"], "exited");
         assert_eq!(data["exit_code"], 3);
-        assert!(data["stdout"].as_str().unwrap().contains("tick 8"));
+        assert!(data["stdout"].as_str().unwrap().contains("tick 5"));
         assert!(
             started.elapsed() < Duration::from_secs(15),
             "exit wait must return at exit, not ride out the budget: {:?}",
@@ -1403,7 +1403,7 @@ mod wait_tests {
         );
 
         // Outruns the 1s bound, then writes again and exits.
-        let command = "echo early; sleep 2; echo later; exit 4";
+        let command = "echo early; sleep 1.5; echo later; exit 4";
         let handoff = prepare_handoff(command, &ctx).expect("bound is configured");
         let leaf = ctx.as_leaf();
         let backgrounded = zdx_tools::bash::execute(
@@ -1497,12 +1497,14 @@ mod wait_tests {
     #[tokio::test]
     async fn waited_reads_still_advance_read_seq() {
         let home = crate::test_support::temp_zdx_home();
-        let (ctx, bg_id, _) = start_job(home.path(), "sleep 30").await;
+        let (ctx, bg_id, _) =
+            start_job(home.path(), "while true; do echo tick; sleep 0.05; done").await;
 
-        let first = read_with_wait(&ctx, &bg_id, 1).await;
-        let second = read_with_wait(&ctx, &bg_id, 1).await;
+        let first = read_with_wait(&ctx, &bg_id, 5).await;
+        let second = read_with_wait(&ctx, &bg_id, 5).await;
 
-        assert_eq!(first["waited_for"], "timeout");
+        assert_eq!(first["waited_for"], "output");
+        assert_eq!(second["waited_for"], "output");
         assert!(second["read_seq"].as_u64().unwrap() > first["read_seq"].as_u64().unwrap());
 
         background_activity::kill_background(&bg_id).await;

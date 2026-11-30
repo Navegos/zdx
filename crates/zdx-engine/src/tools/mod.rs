@@ -1204,7 +1204,7 @@ mod tests {
 
         let output = Bash
             .execute(
-                &json!({ "command": "echo started; sleep 2; echo finished", "description": "test command" }),
+                &json!({ "command": "echo started; sleep 1.5; echo finished", "description": "test command" }),
                 &ctx,
             )
             .await;
@@ -1254,9 +1254,9 @@ mod tests {
     #[tokio::test]
     async fn test_execute_tool_times_out() {
         let temp = TempDir::new().unwrap();
-        let ctx = ToolContext::new(temp.path().to_path_buf(), Some(Duration::from_secs(1)));
+        let ctx = ToolContext::new(temp.path().to_path_buf(), Some(Duration::from_millis(200)));
         let enabled = all_enabled_tools();
-        let input = json!({"command": "sleep 2", "description": "test command"});
+        let input = json!({"command": "sleep 5", "description": "test command"});
 
         let (output, result) = execute_tool("bash", "toolu_timeout", &input, &ctx, &enabled).await;
         // Timeout is still a success envelope with timed_out=true

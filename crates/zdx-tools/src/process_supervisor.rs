@@ -1290,7 +1290,7 @@ mod tests {
     async fn bound_leaves_the_target_running_and_waitable() {
         let temp = TempDir::new().unwrap();
         let pidfile = temp.path().join("target.pid");
-        let mut command = shell_command("echo $$ > \"$1\"; sleep 1; exit 9", &pidfile);
+        let mut command = shell_command("echo $$ > \"$1\"; sleep 0.5; exit 9", &pidfile);
         command.stdin_null();
         let mut child = command.spawn(Duration::from_millis(100)).await.unwrap();
         let pid = wait_for_pid(&pidfile).await;
@@ -1416,7 +1416,7 @@ mod tests {
     async fn healthy_target_has_no_supervision_deadline() {
         let temp = TempDir::new().unwrap();
         let pidfile = temp.path().join("target.pid");
-        let command = shell_command("echo $$ > \"$1\"; sleep 1", &pidfile);
+        let command = shell_command("echo $$ > \"$1\"; sleep 0.7", &pidfile);
         let mut child = command.spawn(Duration::from_millis(100)).await.unwrap();
         let pid = wait_for_pid(&pidfile).await;
 

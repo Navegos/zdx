@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use tempfile::TempDir;
@@ -21,9 +22,13 @@ static SANDBOX: LazyLock<TempDir> = LazyLock::new(|| {
     sandbox
 });
 
+/// Set once `SANDBOX` has been made under `ENV_LOCK`.
+static SANDBOX_READY: AtomicBool = AtomicBool::new(false);
+
 fn lock_env() -> MutexGuard<'static, ()> {
     let guard = ENV_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
     LazyLock::force(&SANDBOX);
+    SANDBOX_READY.store(true, Ordering::Release);
     guard
 }
 
@@ -67,7 +72,12 @@ impl Drop for TestZdxHomeGuard {
 /// # Panics
 /// Panics if the temporary directory cannot be created.
 pub fn temp_zdx_home() -> TestZdxHomeGuard {
-    drop(lock_env());
+    // Only a call before the sandbox exists takes the lock: waiting behind a
+    // `temp_zdx_home_in_env` test would isolate nothing (another can start
+    // right after) and stalls every parallel test while one holds it.
+    if !SANDBOX_READY.load(Ordering::Acquire) {
+        drop(lock_env());
+    }
     guard(None)
 }
 

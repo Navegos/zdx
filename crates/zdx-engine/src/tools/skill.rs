@@ -1192,7 +1192,16 @@ mod tests {
 
     impl Fixture {
         fn new() -> Self {
-            let home = crate::test_support::temp_zdx_home_in_env();
+            Self::with_home(crate::test_support::temp_zdx_home())
+        }
+
+        /// Script runs save their output from a blocking-pool thread, which
+        /// reads the process-wide `ZDX_HOME`.
+        fn for_runs() -> Self {
+            Self::with_home(crate::test_support::temp_zdx_home_in_env())
+        }
+
+        fn with_home(home: crate::test_support::TestZdxHomeGuard) -> Self {
             let root = tempfile::tempdir().unwrap();
             let mut config = Config::default();
             config.skills.sources = SkillSourceToggles {
@@ -1393,7 +1402,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_passes_args_and_stdin_without_a_shell() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(
             &dir,
@@ -1442,7 +1451,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn concurrent_runs_get_their_own_run_env() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(
             &dir,
@@ -1482,7 +1491,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_uses_the_shebang_of_a_non_executable_script() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(&dir, "hello.sh", "#!/bin/sh\necho hello\n", false);
         write_script(&dir, "plain.txt", "echo nope\n", false);
@@ -1506,7 +1515,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn run_only_starts_files_inside_scripts() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(&dir, "ok.sh", "#!/bin/sh\necho ok\n", true);
         fs::write(
@@ -1542,7 +1551,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_and_read_parameters_do_not_mix() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let ctx = fx.ctx(Some("thread-a"));
 
         let output = execute_skill_exec(
@@ -1570,7 +1579,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn large_output_is_saved_for_the_thread_and_paged() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(
             &dir,
@@ -1649,7 +1658,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn args_sent_as_a_json_string_still_run() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(
             &dir,
@@ -1707,7 +1716,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_line_longer_than_a_page_is_read_in_full() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         write_script(
             &dir,
@@ -1777,7 +1786,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_scripts_folder_that_links_outside_the_skill_is_refused() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         symlink("/bin", dir.join("scripts")).unwrap();
 
@@ -1805,7 +1814,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn a_shebang_with_arguments_matches_the_executable_start() {
-        let fx = Fixture::new();
+        let fx = Fixture::for_runs();
         let dir = fx.add_skill("demo");
         let body = "#!/bin/sh -e\necho ok\n";
         write_script(&dir, "plain.sh", body, false);

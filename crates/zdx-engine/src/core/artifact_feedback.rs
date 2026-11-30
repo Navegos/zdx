@@ -1807,7 +1807,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let (thread_id, _file) = setup_thread();
         let sub = submission(serde_json::json!([
             {
@@ -2027,7 +2027,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let (thread_id, _file) = setup_thread();
 
         let mut foreign = page_note();
@@ -2203,7 +2203,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let png = png_of(1600, 800);
         let (thread_id, file) = setup_image_thread("chart.png", &png);
         let copy = canonical::canonical_for_artifact(&thread_id, "chart.png").unwrap();
@@ -2320,7 +2320,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         // Stored 400×200 landscape, EXIF 6 (rotate 90° clockwise): the copy
         // is 200×400 portrait (the pixels are checked in the Go helper).
         let jpeg = png_with_orientation(400, 200, 6);
@@ -2366,7 +2366,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home_in_env();
+        let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
         let dir = home.path().join("cache/artifact-images");
@@ -2416,7 +2416,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("grow.png", &png);
         let mut sub = image_submission("grow.png", &png, pin_at(0.5, 0.5));
@@ -2445,7 +2445,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("huge.png", &png);
         fs::File::options()
@@ -2520,7 +2520,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let at = png_padded(64, 32, Some(canonical::MAX_SOURCE_BYTES));
         let (thread_id, _file) = setup_image_thread("at.png", &at);
         let copy = canonical::canonical_for_artifact(&thread_id, "at.png").unwrap();
@@ -2559,7 +2559,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let refusal = |width: u32, height: u32| match canonical::canonical_from_bytes(&png_header(
             width, height, 8,
         )) {
@@ -2647,7 +2647,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home_in_env();
+        let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
         let first = canonical::canonical_from_bytes(&png).unwrap();
@@ -2667,7 +2667,7 @@ mod tests {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let home = crate::test_support::temp_zdx_home_in_env();
+        let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("icon.png", &png);
         let refused = |sub: &FeedbackSubmission| match save_feedback(&thread_id, BINDING, sub) {
@@ -2785,13 +2785,15 @@ mod tests {
     }
 
     /// A few points can make very long lines; drawing cost is bounded by the
-    /// rendered line length, not only the point count.
+    /// rendered line length, not only the point count. That the Go helper
+    /// refuses from the plan, before decoding, is checked in
+    /// `apps/shared/media`; here, the refusal the user reads.
     #[test]
     fn overlong_drawings_are_refused_before_rendering() {
         if !zdx_tools::media::helper_for_tests() {
             return;
         }
-        let _home = crate::test_support::temp_zdx_home_in_env();
+        let _home = crate::test_support::temp_zdx_home();
         let png = png_of(1600, 1000);
         let (thread_id, _file) = setup_image_thread("wide.png", &png);
         // 20 notes of 24 strokes zig-zagging edge to edge: within every point
@@ -2808,18 +2810,12 @@ mod tests {
             &png,
             serde_json::Value::Array(vec![note; MAX_ANNOTATIONS]),
         );
-        let started = std::time::Instant::now();
         match save_feedback(&thread_id, BINDING, &crafted) {
             Err(FeedbackError::Invalid(message)) => {
                 assert!(message.contains("too long to draw"), "{message}");
             }
             other => panic!("expected a refusal, got {other:?}"),
         }
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "refused without drawing ({:?})",
-            started.elapsed()
-        );
 
         // A generous real drawing: twelve loops around different spots.
         let loops: Vec<Vec<serde_json::Value>> = (0..12)
