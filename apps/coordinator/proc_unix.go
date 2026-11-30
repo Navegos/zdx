@@ -38,6 +38,16 @@ func lockLease(home, threadID string) (*os.File, error) {
 	return f, nil
 }
 
+// releaseLease unlocks the lease, then closes it. Close alone is not
+// enough: a child that another goroutine forks at that moment shares the
+// open file until it execs, and the lock stays with it. Every holder of
+// this open file loses the lock, so call it only on the last copy this
+// process uses, once no runner still holds it as its descriptor 3.
+func releaseLease(f *os.File) {
+	_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	f.Close()
+}
+
 // alive reports whether a process with this id runs (one of another user
 // included).
 func alive(pid int) bool {

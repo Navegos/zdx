@@ -48,6 +48,7 @@ func (f *fixture) generation(t *testing.T, name, body string) string {
 // that does not answer the worker request, are refused before anything is
 // served or written.
 func TestServerPinsItsRunnerAcrossAnInstall(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	body := mirrorsCase + "printf '%s\\n' \"$@\" > \"$DIR/args\"\n" + echoRunner
 	a := f.generation(t, "A", body)

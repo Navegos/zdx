@@ -222,7 +222,7 @@ func Reconcile(ctx context.Context, t Turn, id string) (Outcome, error) {
 	if err != nil {
 		return Outcome{}, fmt.Errorf("thread %s: %w", in.ThreadID, err)
 	}
-	defer lease.Close()
+	defer releaseLease(lease)
 	out, ok := settleLocked(ctx, t, in, lease)
 	if !ok {
 		return Outcome{}, fmt.Errorf("input %s changed while it was reconciled, or the reconcile stopped; look at it again", id)

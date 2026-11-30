@@ -108,7 +108,7 @@ func runnerOpsReply(ops []string) string {
 
 func (f *fixture) turn(runner string) Turn {
 	return Turn{Home: f.home, Root: f.root, ThreadID: "thread-1", Text: "hello", Client: "service",
-		Runner: runner, Env: []string{"PATH=/usr/bin:/bin"}, HelloTimeout: 5 * time.Second, CancelGrace: 2 * time.Second}
+		Runner: runner, Env: []string{"PATH=/usr/bin:/bin"}, HelloTimeout: 30 * time.Second, CancelGrace: 2 * time.Second}
 }
 
 func (f *fixture) exists(name string) bool {
@@ -151,7 +151,31 @@ func (f *fixture) clean() {
 	if err != nil {
 		f.t.Fatalf("the lease is not free: %v", err)
 	}
-	lease.Close()
+	releaseLease(lease)
+}
+
+// A child forked while the lease is released shares its open file until it
+// execs (a turn of another thread starting its runner). Releasing the lease
+// frees the thread anyway.
+func TestAReleasedLeaseIsFreeWhileAForkedCopyIsOpen(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	lease, err := lockLease(home, "thread-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the forked child holds until its exec closes it.
+	copyFd, err := syscall.Dup(int(lease.Fd()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer syscall.Close(copyFd)
+	releaseLease(lease)
+	again, err := lockLease(home, "thread-1")
+	if err != nil {
+		t.Fatalf("the lease is not free after its release: %v", err)
+	}
+	releaseLease(again)
 }
 
 func run1(t *testing.T, turn Turn) Outcome {
@@ -168,6 +192,7 @@ func run1(t *testing.T, turn Turn) Outcome {
 // runner can refuse: missing, a build that rejects --protocol, another
 // protocol, an explicit refusal, an exit, silence, and a busy thread.
 func TestARunnerThatNeverGotTheGoKeepsTheInput(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		body    string
 		missing bool
@@ -191,15 +216,19 @@ func TestARunnerThatNeverGotTheGoKeepsTheInput(t *testing.T) {
 				runner = filepath.Join(f.dir, "absent")
 			}
 			turn := f.turn(runner)
-			// Long enough for a loaded machine to start a shell; the silent
-			// runner sleeps longer.
-			turn.HelloTimeout = 2 * time.Second
+			// Long enough to start a shell while the other tests run theirs
+			// (seen: over 5s under -race); only the silent runner waits for
+			// it, and it sleeps longer.
+			turn.HelloTimeout = 20 * time.Second
+			if name == "silent" {
+				turn.HelloTimeout = 2 * time.Second
+			}
 			if c.busy {
 				lease, err := lockLease(f.home, "thread-1")
 				if err != nil {
 					t.Fatal(err)
 				}
-				defer lease.Close()
+				defer releaseLease(lease)
 			}
 			out := run1(t, turn)
 			if out.Result != NotStarted || !strings.Contains(out.Reason, c.reason) {
@@ -226,6 +255,7 @@ func TestARunnerThatNeverGotTheGoKeepsTheInput(t *testing.T) {
 // The runner gets exactly the protocol 2 arguments and input, and the
 // lease as descriptor 3, locked.
 func TestTheRunnerGetsTheProtocolTwoInputAndTheLease(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	// The runner checks that descriptor 3 is the thread's lease file and
 	// that another open file of it cannot be locked meanwhile.
@@ -280,6 +310,7 @@ cp "$input" "$DIR/input.json"
 // line before the hello (never reconciled with that runner), stay
 // ambiguous. Neither is sent again: a retry asks for a reconcile.
 func TestEndsAfterTheGo(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		body   string
 		result string
@@ -314,6 +345,7 @@ func TestEndsAfterTheGo(t *testing.T) {
 // and the input is kept as not started. A cancel after the go interrupts
 // the runner (SIGINT), which saves the turn.
 func TestCancel(t *testing.T) {
+	t.Parallel()
 	t.Run("during the check", func(t *testing.T) {
 		f := newFixture(t)
 		ctx, cancel := context.WithCancel(context.Background())
@@ -350,6 +382,7 @@ func TestCancel(t *testing.T) {
 // A thread-control call of an ordinary turn is refused on the runner's
 // stdin and runs nothing.
 func TestAThreadControlCallIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	body := helloAndGo + `printf '%s\n' '{"tool_call":{"id":7,"tool":"Create_Thread","input":{}}}'
 IFS= read -r reply
@@ -375,6 +408,7 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 
 // A not-started input is sent again with --retry and removed once saved.
 func TestRetryOfANotStartedInput(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	out := run1(t, f.turn(filepath.Join(f.dir, "absent")))
 	in := f.kept(StateNotStarted)
@@ -395,6 +429,7 @@ func TestRetryOfANotStartedInput(t *testing.T) {
 
 // Invalid requests take nothing.
 func TestInvalidRequestsKeepNothing(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	for _, mutate := range []func(*Turn){
 		func(t *Turn) { t.ThreadID = "../x" },
@@ -415,6 +450,7 @@ func TestInvalidRequestsKeepNothing(t *testing.T) {
 }
 
 func TestGoWriteToAGoneReaderWroteNothing(t *testing.T) {
+	t.Parallel()
 	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
@@ -440,6 +476,7 @@ const diesAfterTheGo = helloAndGo + "exit 3\n"
 // lease, with the line count the thread had before the runner started; the
 // coordinator keeps what it found and runs nothing more.
 func TestARunnerThatStoppedAfterTheGoIsReconciled(t *testing.T) {
+	t.Parallel()
 	cases := map[string]struct {
 		reconcile string
 		result    string
@@ -494,6 +531,7 @@ func TestARunnerThatStoppedAfterTheGoIsReconciled(t *testing.T) {
 // one without an answer: the rerun sends no message (rerun: true, no
 // text). Otherwise nothing runs.
 func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T) {
+	t.Parallel()
 	record := func(f *fixture) Input {
 		run1(t, f.turn(f.runnerWith(diesAfterTheGo, reconciled("failed", true, true, 2))))
 		in := f.kept(StateRecorded)
@@ -561,6 +599,7 @@ func TestARecordedInputRerunsOnlyWhenItsMessageIsLastAndUnanswered(t *testing.T)
 // as it is. A failed turn the runner saved keeps the input as recorded;
 // Discard drops an input and changes no thread.
 func TestReconcileAndDiscard(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	stamp := now()
 	early := Input{ID: "aaaa", ThreadID: "thread-1", Root: f.root, Client: "service", Text: "hello", State: StatePending, Runner: "/absent", Owner: deadPID(t), CreatedAt: stamp, UpdatedAt: stamp}

@@ -75,6 +75,7 @@ func followProfile(t *testing.T, home, root string, during func()) []map[string]
 // tool that is not a thread control is refused here and never reaches the
 // runner. The model is offered the served thread controls.
 func TestServerRunsAProfileTurnsServedThreadControlsOnly(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(threadOpCase + helloAndGo + `cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input.json"
 printf '%s\n' '{"tool_call":{"id":1,"tool":"Get_Thread_Status","input":{}}}'
@@ -124,6 +125,7 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 // Status names the profile the runner opened a thread with, and null for
 // a thread this server did not open as a profile thread.
 func TestServerStatusNamesTheProfileItOpened(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(threadOpCase + helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
 `)
@@ -148,6 +150,7 @@ func TestServerStatusNamesTheProfileItOpened(t *testing.T) {
 // A thread-control call that arrives once the turn is cancelled is
 // refused turn_ended and never runs.
 func TestServerRefusesAThreadControlAfterCancel(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(threadOpCase + helloAndGo + `trap 'printf "%s\n" "{\"tool_call\":{\"id\":7,\"tool\":\"Create_Thread\",\"input\":{\"prompt\":\"late\"}}}"; IFS= read -r r; printf "%s\n" "$r" >> "$DIR/replies"; printf "%s\n" "{\"event\":{\"type\":\"turn_finished\",\"status\":{\"status\":\"interrupted\"},\"final_text\":\"\",\"messages\":[],\"prior_message_count\":0}}" "\"persisted\""; exit 0' INT
 touch "$DIR/running"
@@ -182,6 +185,7 @@ wait
 // reaches the renderer and no follower of any turn; an owned one also
 // reaches the owner's thread subscribers, with the owner's route.
 func TestWorkerEventsReachTheRendererAndTheOwnerOnly(t *testing.T) {
+	t.Parallel()
 	topic := int64(5)
 	s := &Server{threads: map[string]*threadState{"orc-1": {route: &Route{Chat: -100, Topic: &topic}}}, subs: map[*subscriber]struct{}{},
 		workers: workerState{byID: map[string]*worker{"w-1": {id: "w-1", owner: "orc-1"}}, mirrors: map[string]*workerMirror{}}}

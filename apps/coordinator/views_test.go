@@ -32,6 +32,7 @@ func (f *fixture) viewLines(op string) int {
 // At most ImageReads artifact_canonical requests run a runner at once; the
 // others wait, then run. Other views do not wait for them.
 func TestServerBoundsImageReads(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	served(t, f, f.runner(viewsCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
 	var wg sync.WaitGroup
@@ -72,6 +73,7 @@ func TestServerBoundsImageReads(t *testing.T) {
 // one runner per window; a reply with a config_error is not kept, and a
 // refused window is not cached.
 func TestServerCachesUsageReports(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	served(t, f, f.runner(viewsCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
 	for range 3 {

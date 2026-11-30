@@ -193,7 +193,7 @@ func waitIdle(t *testing.T, h *realHome, thread string) {
 	for {
 		lease, err := lockLease(h.home, thread)
 		if err == nil {
-			lease.Close()
+			releaseLease(lease)
 			return
 		}
 		if time.Now().After(deadline) {

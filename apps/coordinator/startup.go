@@ -101,7 +101,7 @@ func (s *Server) reconcileThread(ctx context.Context, threadID string, inputs []
 		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	defer lease.Close()
+	defer releaseLease(lease)
 	t := Turn{Home: s.Home, Runner: s.Runner, Env: s.Env}
 	for _, in := range inputs {
 		out, ok := settleLocked(ctx, t, in, lease)

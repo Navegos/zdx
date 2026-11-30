@@ -37,6 +37,7 @@ func queuedUpdate(t *testing.T, s *Server, f *fixture, id uint64, text string) *
 // while it runs and none once it is saved. A user message ends the batch
 // and runs next, and the result behind it runs after it.
 func TestServerBatchesWaitingWorkerResults(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(`cp "$(sed -n '/^--input$/{n;p;}' "$DIR/args")" "$DIR/input-$(date +%s%N).json"
 ` + echoRunner)
@@ -99,6 +100,7 @@ func TestServerBatchesWaitingWorkerResults(t *testing.T) {
 // it is dropped. A result that arrives once the turn took no more steers
 // (it reported its outcome) is queued.
 func TestServerSteersAWorkerResultIntoTheRunningTurn(t *testing.T) {
+	t.Parallel()
 	for _, c := range []struct {
 		name, end, want string
 	}{
@@ -199,6 +201,7 @@ func TestServerSteersAWorkerResultIntoTheRunningTurn(t *testing.T) {
 // A cancel naming any input of a batched turn stops that turn: the batch
 // runs as one, under every one of its inputs.
 func TestServerCancelsABatchByAnyOfItsInputs(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
 		t.Fatal(err)

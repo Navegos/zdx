@@ -338,7 +338,7 @@ func TestRealServerAnswersTheCommandOps(t *testing.T) {
 		t.Fatal(err)
 	}
 	reply := raw(t, h.home, `{"op":"reset_thread","thread_id":"thread-1"}`)
-	lease.Close()
+	releaseLease(lease)
 	if reply["code"] != "conflict" || !strings.Contains(reply["message"].(string), "has a turn running") {
 		t.Fatalf("reset under another run's lease: %v", reply)
 	}

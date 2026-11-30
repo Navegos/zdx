@@ -419,15 +419,21 @@ func run(ctx context.Context, t Turn, in Input) Outcome {
 		untouched = StateRecorded
 	}
 	lease := t.Lease
+	var own *os.File
 	if lease == nil {
-		own, err := lockLease(t.Home, t.ThreadID)
+		var err error
+		own, err = lockLease(t.Home, t.ThreadID)
 		if errors.Is(err, errBusy) {
 			return keep(t, in, untouched, "thread "+t.ThreadID+" is busy: "+err.Error())
 		}
 		if err != nil {
 			return keep(t, in, untouched, "take the run lease: "+err.Error())
 		}
-		defer own.Close()
+		defer func() {
+			if own != nil {
+				releaseLease(own)
+			}
+		}()
 		lease = own
 	}
 	if err := runnable(t.Runner); err != nil {
@@ -650,8 +656,9 @@ relay:
 		// may still wait for its background commands, with its stdin held
 		// open until it exits (stdinHeldLine). A caller's lease stays held
 		// (its delivery hold).
-		if t.Lease == nil {
-			lease.Close()
+		if own != nil {
+			releaseLease(own)
+			own = nil
 		}
 		reap := func() {
 			for range lines {

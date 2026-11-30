@@ -77,6 +77,7 @@ func keptIDs(t *testing.T, home string) map[string]bool {
 // (its lease conflict) is relayed and drops nothing; a request without a
 // thread id is refused here.
 func TestServerResetsAnIdleThreadAndDropsItsKeptInputs(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	_, c := served(t, f, f.runner(resetCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
 	ctx := context.Background()
@@ -139,6 +140,7 @@ func TestServerResetsAnIdleThreadAndDropsItsKeptInputs(t *testing.T) {
 // While the thread has a turn running here, a reset is refused with the
 // engine service's conflict, and the runner is never asked.
 func TestServerRefusesAResetWhileTheThreadHasWork(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.touch("hold")
 	_, c := served(t, f, f.runner(resetCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
@@ -168,6 +170,7 @@ func TestServerRefusesAResetWhileTheThreadHasWork(t *testing.T) {
 // starts only after the history is gone, and its kept input is not
 // dropped with the old ones.
 func TestServerRunsASubmitMadeDuringAResetAfterIt(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	f.touch("resetwait")
 	_, c := served(t, f, f.runner(resetCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
@@ -210,6 +213,7 @@ func TestServerRunsASubmitMadeDuringAResetAfterIt(t *testing.T) {
 // from before the list). The server would report capabilities its runner
 // refuses.
 func TestServerRefusesARunnerWithoutItsOperations(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	fewer := slices.DeleteFunc(relayedOps(), func(op string) bool { return op == "generate" || op == "reset_thread" })
 	for answer, why := range map[string]string{
@@ -240,6 +244,7 @@ exit 9
 // profile turns refuses it. A metadata change without a profile is relayed
 // as before.
 func TestServerChecksAProfileUpdate(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	updateCase := `case " $* " in *" thread-op "*)
 IFS= read -r line

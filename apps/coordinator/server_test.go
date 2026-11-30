@@ -32,7 +32,7 @@ func served(t *testing.T, f *fixture, runner string, env []string) (*Server, *ch
 // the end of the test). The views root is f.root.
 func startServer(t *testing.T, f *fixture, runner string, env []string) (*Server, *chat.Client, func()) {
 	t.Helper()
-	s := &Server{Home: f.home, Runner: runner, Root: f.root, Env: env, HelloTimeout: 5 * time.Second, CancelGrace: 3 * time.Second}
+	s := &Server{Home: f.home, Runner: runner, Root: f.root, Env: env, HelloTimeout: 30 * time.Second, CancelGrace: 3 * time.Second}
 	// As `serve` does: the runner is pinned and checked first.
 	if err := s.Prepare(context.Background()); err != nil {
 		t.Fatal(err)
@@ -138,6 +138,7 @@ printf '%s\n' '"persisted"'
 // two turns of one thread, one after the other (the second waits behind the
 // first), and the subscription gets each turn's events in order.
 func TestServerRunsTwoTurnsInOrder(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
 	ctx := context.Background()
@@ -177,6 +178,7 @@ func TestServerRunsTwoTurnsInOrder(t *testing.T) {
 
 // A follow=turn submit streams its own turn on its connection and closes.
 func TestServerFollowedSubmitStreamsItsTurn(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
 	conn, err := net.Dial("unix", protocol.SocketPath(f.home))
@@ -211,6 +213,7 @@ func TestServerFollowedSubmitStreamsItsTurn(t *testing.T) {
 // refused with busy and keeps nothing. Cancel with clear_queue interrupts
 // the running turn (its runner saves it) and drops the waiting inputs.
 func TestServerBoundsTheQueueAndCancels(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -268,6 +271,7 @@ func TestServerBoundsTheQueueAndCancels(t *testing.T) {
 // What this slice does not serve is refused with a reason, and the chat
 // client sees the missing capabilities before it sends anything.
 func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	_, c := served(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
 	var unsupported *protocol.ErrUnsupported
@@ -315,6 +319,7 @@ func TestServerRefusesWhatItDoesNotServe(t *testing.T) {
 // the message kept (not started) and named: here the server's pinned
 // runner file is gone (a generation deleted while the server ran).
 func TestServerReportsATurnThatDidNotStart(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(echoRunner)
 	_, c := served(t, f, runner, nil)
@@ -341,6 +346,7 @@ func TestServerReportsATurnThatDidNotStart(t *testing.T) {
 // run/engine.pid while it runs (so an older build's engine refuses), and a
 // second server on the same home is refused.
 func TestServerDoesNotShareAHome(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	run := filepath.Join(f.home, "run")
 	os.MkdirAll(run, 0o700)
@@ -367,6 +373,7 @@ func itoa(n int) string { return strconv.Itoa(n) }
 // printed them; a runner that cannot answer gets an internal error, never a
 // made-up reply.
 func TestServerRelaysTheRunnersThreadOps(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.script(mirrorsCase + `case " $* " in *" thread-op "*) ;; *) exit 9;; esac
 printf '%s\n' "$@" > "$DIR/args"
@@ -414,6 +421,7 @@ printf '%s\n' '{"reply":"catalog","body":{"from":"runner"}}'
 // not hold the thread: the next turn starts while it waits (it closed its
 // lease before "persisted"). Stopping the server stops it.
 func TestServerDoesNotWaitForABackgroundDrain(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
 exec 3>&-
@@ -465,6 +473,7 @@ if [ ! -e "$DIR/drained" ]; then touch "$DIR/drained"; sleep 30; echo "drain end
 // runner. With nothing kept the runner is asked for the saved history
 // (historyRerun); this fake cannot answer, so nothing runs or is kept.
 func TestServerRerunRunsOnlyTheKeptInput(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	runner := f.runner(`printf '%s\n' '{"refused":{"reason":"not today"}}'` + "\n")
 	_, c := served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
@@ -521,6 +530,7 @@ func TestServerRerunRunsOnlyTheKeptInput(t *testing.T) {
 // not_started (which would send it again). Unreported, it runs as the next
 // turn, and nothing is kept once both turns are saved.
 func TestServerKeepsAnAdmittedSteerSteered(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
 		t.Fatal(err)
@@ -575,6 +585,7 @@ func TestServerKeepsAnAdmittedSteerSteered(t *testing.T) {
 // saved, and not_started would send it again as a new message. A queued
 // new message is kept not_started.
 func TestServerStopKeepsAQueuedRerunRecorded(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	s, _, stop := startServer(t, f, f.runner(echoRunner), []string{"PATH=/usr/bin:/bin"})
 	zero, stamp := 0, now()
@@ -610,6 +621,7 @@ func TestServerStopKeepsAQueuedRerunRecorded(t *testing.T) {
 // ran is sent again whole (a retry of a not_started input). A steer with
 // images waits in the queue, as the engine service queues one.
 func TestServerSendsAMessagesImagesToTheRunner(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	if err := os.WriteFile(filepath.Join(f.dir, "hold"), nil, 0o600); err != nil {
 		t.Fatal(err)

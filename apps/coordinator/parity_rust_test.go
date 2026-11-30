@@ -96,7 +96,7 @@ func TestRealServerRefusesAThreadAnotherRunHolds(t *testing.T) {
 	if inputs, _ := Inputs(h.home); len(inputs) != 0 || h.count() != 0 {
 		t.Fatalf("kept %+v, %d model requests", inputs, h.count())
 	}
-	lease.Close()
+	releaseLease(lease)
 	sub, err := c.Subscribe(ctx, "thread-1")
 	if err != nil {
 		t.Fatal(err)

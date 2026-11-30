@@ -452,7 +452,7 @@ func TestRealACPAgentLoadsAfterRestart(t *testing.T) {
 	if code, msg := rpcCode(reply); code != -32603 || !strings.Contains(msg, "has a turn running elsewhere") {
 		t.Fatalf("a held lease: %v %s", code, msg)
 	}
-	lease.Close()
+	releaseLease(lease)
 	if h.threadBytes() != held || h.count() != 4 {
 		t.Fatal("a busy thread was written or ran a request")
 	}

@@ -34,6 +34,7 @@ func deadPID(t *testing.T) int {
 // lease once, then keeps all of its inputs pending). While its thread is reconciled,
 // a rerun is refused busy and a new message waits, then runs.
 func TestServerReconcilesInputsLeftByStoppedCoordinators(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	dead := deadPID(t)
 	live := exec.Command("/bin/sleep", "60")
@@ -64,7 +65,7 @@ func TestServerReconcilesInputsLeftByStoppedCoordinators(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer held.Close()
+	defer releaseLease(held)
 
 	runner := f.runnerWith(echoRunner, `sed -n '/^--thread$/{n;p;}' "$DIR/rargs" >> "$DIR/rlog"
 sleep 1
@@ -133,6 +134,7 @@ sleep 1
 // is stopped, and the input stays pending (what it found is unknown), for
 // the next start.
 func TestServerStoppedDuringItsStartupReconcileKeepsTheInputPending(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	zero := 0
 	stamp := now()
@@ -165,6 +167,7 @@ func TestServerStoppedDuringItsStartupReconcileKeepsTheInputPending(t *testing.T
 // read before: a steer marked meanwhile (same state and time) is settled
 // ambiguous, never not_started.
 func TestSettleUsesTheRecordOnDisk(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	stamp := now()
 	read := Input{ID: "s1", ThreadID: "thread-1", Root: f.root, Client: "chat", Text: "hello", State: StatePending,
@@ -178,7 +181,7 @@ func TestSettleUsesTheRecordOnDisk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer lease.Close()
+	defer releaseLease(lease)
 	out, ok := settleLocked(context.Background(), Turn{Home: f.home}, read, lease)
 	if !ok || out.Result != Ambiguous {
 		t.Fatalf("%+v %v", out, ok)

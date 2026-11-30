@@ -301,6 +301,10 @@ type threadState struct {
 	// wait for it); passed to every turn and delivery hold, and closed
 	// once the queue is empty.
 	lease *os.File
+	// leaseWrites counts record_delivery writes that pass lease to the
+	// runner: the lease stays held until the last one ends, even when the
+	// hold ends meanwhile.
+	leaseWrites int
 	// feedback counts Mini App feedback being queued for the thread (from
 	// its queued marker to its input): the thread is not settled, so no
 	// client sees it idle while the turn is about to be queued.
@@ -968,7 +972,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 			if th.lease == nil {
 				th.lease = lease
 			} else if lease != nil {
-				lease.Close()
+				releaseLease(lease)
 			}
 			if len(th.queue) == 0 {
 				s.mu.Unlock()
@@ -1443,7 +1447,7 @@ func (s *Server) acceptLease(th *threadState, threadID string) map[string]any {
 	return nil
 }
 
-// releaseIdleLease closes the thread's lease when it has no work here (an
+// releaseIdleLease releases the thread's lease when it has no work here (an
 // accepted input that was not queued after all).
 func (s *Server) releaseIdleLease(th *threadState) {
 	s.mu.Lock()
@@ -1451,9 +1455,11 @@ func (s *Server) releaseIdleLease(th *threadState) {
 	s.mu.Unlock()
 }
 
+// releaseIdleLeaseLocked waits for the record_delivery writes that use the
+// lease (leaseWrites): each one releases it when it ends.
 func (s *Server) releaseIdleLeaseLocked(th *threadState) {
-	if th.lease != nil && th.idleHere() {
-		th.lease.Close()
+	if th.lease != nil && th.idleHere() && th.leaseWrites == 0 {
+		releaseLease(th.lease)
 		th.lease = nil
 	}
 }

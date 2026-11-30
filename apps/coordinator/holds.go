@@ -10,7 +10,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"syscall"
 	"time"
 )
 
@@ -321,7 +320,8 @@ func (s *Server) recordDelivery(ctx context.Context, conn net.Conn, line []byte)
 	}
 	var lease *os.File
 	s.mu.Lock()
-	if th := s.threads[req.ThreadID]; th != nil && th.held != nil {
+	th := s.threads[req.ThreadID]
+	if th != nil && th.held != nil {
 		h := th.held
 		if req.TurnID == nil || *req.TurnID != h.turnID || req.Holder == nil || *req.Holder != h.holder.sub.token {
 			s.mu.Unlock()
@@ -330,25 +330,21 @@ func (s *Server) recordDelivery(ctx context.Context, conn net.Conn, line []byte)
 		}
 		h.started = true
 		h.record = req.Record
-		// A copy of the lease, so the write keeps the thread's lease even
-		// when the hold ends meanwhile. Close-on-exec, set under ForkLock:
-		// a worker process started meanwhile must not inherit the lease (it
-		// would hold the thread for its whole run).
+		// The write keeps the thread's lease even when the hold ends
+		// meanwhile: the lease is released once the last write ends.
 		if h.lease != nil {
-			syscall.ForkLock.RLock()
-			fd, err := syscall.Dup(int(h.lease.Fd()))
-			if err == nil {
-				syscall.CloseOnExec(fd)
-			}
-			syscall.ForkLock.RUnlock()
-			if err == nil {
-				lease = os.NewFile(uintptr(fd), h.lease.Name())
-			}
+			lease = h.lease
+			th.leaseWrites++
 		}
 	}
 	s.mu.Unlock()
 	if lease != nil {
-		defer lease.Close()
+		defer func() {
+			s.mu.Lock()
+			th.leaseWrites--
+			s.releaseIdleLeaseLocked(th)
+			s.mu.Unlock()
+		}()
 	}
 	reply, err := s.runThreadOp(ctx, line, lease, false)
 	if err != nil {

@@ -33,6 +33,7 @@ func feedbackLine(id string) string {
 // is sent again. A duplicate's receipt is the runner's, as a feedback
 // reply.
 func TestServerGatesFeedback(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	served(t, f, f.runner(prepareCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
 	var wg sync.WaitGroup
@@ -110,6 +111,7 @@ func threadSettled(t *testing.T, home, thread string) bool {
 // reports settled, the retry is never in_flight and is the duplicate the
 // marker makes it; the note runs exactly once.
 func TestFeedbackRetryAfterADisconnectRunsOnce(t *testing.T) {
+	t.Parallel()
 	f := newFixture(t)
 	served(t, f, f.runner(queueCase+echoRunner), []string{"PATH=/usr/bin:/bin"})
 	conn, err := net.Dial("unix", protocol.SocketPath(f.home))
