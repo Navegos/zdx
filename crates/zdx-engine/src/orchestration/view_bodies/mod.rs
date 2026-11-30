@@ -1,7 +1,7 @@
 //! Bodies of the read-only views ([`super::views`]): the exact JSON the Mini
 //! App API answers, built from saved state by plain engine functions. The
-//! service's view provider (`zdx engine serve`, `zdx views`) and the
-//! bot's HTTP routes both call [`EngineViews`]; neither re-derives a body.
+//! coordinator's views (`zdx engine thread-op`), `zdx views`, and the bot's
+//! HTTP routes all call [`EngineViews`]; none re-derives a body.
 //!
 //! Errors are [`ViewError`]s: the [`ErrorCode`] a surface maps to its HTTP
 //! status, and the exact text the route answers with.
@@ -33,7 +33,7 @@ pub use self::threads::{
 use super::EngineClient;
 use super::protocol::ErrorCode;
 use super::views::ViewError;
-use crate::core::workers::{WorkerManager, WorkerSnapshot, WorkerStatus};
+use crate::core::workers::{WorkerSnapshot, WorkerStatus};
 use crate::core::{thread_index, thread_persistence};
 
 /// Builds view bodies for one root: the fallback root `thread_root` reports
@@ -46,8 +46,8 @@ use crate::core::{thread_index, thread_persistence};
 #[derive(Clone)]
 pub struct EngineViews {
     root: PathBuf,
-    /// Live worker state for orchestrator threads. In-memory in the service
-    /// and process-scoped: it is empty for workers that ran before the
+    /// Live worker state for orchestrator threads. In-memory in the
+    /// coordinator and process-scoped: it is empty for workers that ran before the
     /// service restarted (or while it is down), which is why worker listings
     /// merge it with persisted lineage.
     workers: Arc<LiveWorkers>,
@@ -64,13 +64,6 @@ pub struct EngineViews {
 }
 
 impl EngineViews {
-    /// Views inside the engine service: live workers come from its own
-    /// manager.
-    #[must_use]
-    pub fn in_service(root: PathBuf, manager: Arc<WorkerManager>) -> Self {
-        Self::new(root, LiveWorkers::Manager(manager))
-    }
-
     /// Views outside the service (`zdx views`): live workers come over its
     /// socket, or none when it is not running.
     #[must_use]
@@ -88,8 +81,7 @@ impl EngineViews {
     }
 
     /// Views with the live workers a Go coordinator holds, passed with the
-    /// request (`zdx engine thread-op`), as the service's own manager would
-    /// list them.
+    /// request (`zdx engine thread-op`).
     #[must_use]
     pub fn provided(root: PathBuf, workers: Vec<WorkerSnapshot>) -> Self {
         Self::new(root, LiveWorkers::Provided(workers))
@@ -120,11 +112,11 @@ impl EngineViews {
 
 /// Blocking reads of live worker state, for bodies that already run on the
 /// blocking pool: from the engine service over its socket (an
-/// unreachable service reads as no live workers), or, inside the service,
-/// from its own worker manager. `Unknown` reads none (`zdx views --local`).
+/// unreachable service reads as no live workers), or the coordinator's
+/// workers passed with a `thread-op` request. `Unknown` reads none
+/// (`zdx views --local`).
 pub enum LiveWorkers {
     Client(EngineClient),
-    Manager(Arc<WorkerManager>),
     /// A coordinator's workers, most recently touched first.
     Provided(Vec<WorkerSnapshot>),
     Unknown,
@@ -134,10 +126,6 @@ impl LiveWorkers {
     fn list(&self, owner_thread_id: Option<&str>) -> Vec<WorkerSnapshot> {
         match self {
             Self::Client(client) => client.workers_blocking(owner_thread_id),
-            Self::Manager(manager) => match owner_thread_id {
-                Some(owner) => manager.list_for_owner(owner),
-                None => manager.list_all(),
-            },
             Self::Provided(workers) => workers
                 .iter()
                 .filter(|worker| {

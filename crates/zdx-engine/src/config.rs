@@ -643,36 +643,18 @@ pub struct SpeechConfig {
     pub format: Option<String>,
 }
 
-/// Engine service settings. Read once when the service starts.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct EngineConfig {
-    /// Where the service's turns run (pilot, SPEC §18 Chat turn runner).
-    pub chat_turns: ChatTurnRunner,
-}
-
-/// `[engine] chat_turns`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatTurnRunner {
-    /// In the engine service process (default).
-    #[default]
-    InProcess,
-    /// A child `zdx engine chat-turn` process per turn, for every turn.
-    Child,
-}
-
-/// Where the engine service runs worker turns. Read once when the
-/// service starts.
+/// Worker settings of the engine service. Read once when the service
+/// starts.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkersConfig {
-    /// `local` (default): a child `zdx --thread <id> exec` in the worker's
-    /// root. `external`: the `[workers.external]` launcher (SPEC §18).
+    /// `local` (the only runner): a child `zdx --thread <id> exec` in the
+    /// worker's root. The removed `external` runner refuses the config.
     pub runner: WorkerRunnerKind,
-    /// External launcher settings; required when `runner = "external"`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub external: Option<ExternalWorkerConfig>,
+    /// The removed `[workers.external]` launcher: any value refuses the
+    /// config, so a job meant for another machine never runs on this one.
+    #[serde(skip_serializing)]
+    pub external: Option<RemovedExternalRunner>,
     /// How a finished worker's `[worker update]` reaches its orchestrator
     /// thread: `steer` (default) adds it to a running turn at the next safe
     /// point, else queues it; `queue` always queues and batches it.
@@ -688,35 +670,37 @@ pub enum UpdateDelivery {
     Queue,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Why a config that still selects the removed external worker runner is
+/// refused.
+const EXTERNAL_RUNNER_REMOVED: &str = "the external worker runner was removed: workers run only as local `zdx exec` processes. Remove `runner = \"external\"` and `[workers.external]` from `[workers]`";
+
+/// `[workers] runner`: only `local`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerRunnerKind {
     #[default]
     Local,
-    External,
 }
 
-/// External worker launcher (SPEC §18, External worker runner).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct ExternalWorkerConfig {
-    /// Launcher argv. The first item is an absolute path; no shell runs it.
-    /// ZDX appends `run <request.json>` or `cleanup <request.json>`.
-    pub command: Vec<String>,
-    /// Deadline for one worker turn, in seconds (0: none).
-    pub timeout_secs: u64,
-    /// Seconds the launcher gets after `SIGTERM` (cancel or timeout), and the
-    /// bound for the `cleanup` call, before ZDX kills it.
-    pub cancel_grace_secs: u64,
-}
-
-impl Default for ExternalWorkerConfig {
-    fn default() -> Self {
-        Self {
-            command: Vec::new(),
-            timeout_secs: 0,
-            cancel_grace_secs: 60,
+impl<'de> Deserialize<'de> for WorkerRunnerKind {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "local" => Ok(Self::Local),
+            "external" => Err(serde::de::Error::custom(EXTERNAL_RUNNER_REMOVED)),
+            other => Err(serde::de::Error::custom(format!(
+                "unknown worker runner `{other}` (only `local`)"
+            ))),
         }
+    }
+}
+
+/// `[workers.external]`, which no build reads any more.
+#[derive(Debug, Clone)]
+pub struct RemovedExternalRunner;
+
+impl<'de> Deserialize<'de> for RemovedExternalRunner {
+    fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<Self, D::Error> {
+        Err(serde::de::Error::custom(EXTERNAL_RUNNER_REMOVED))
     }
 }
 
@@ -1068,10 +1052,6 @@ pub struct Config {
     /// Orchestrator worker runner configuration.
     #[serde(default)]
     pub workers: WorkersConfig,
-
-    /// Engine service configuration.
-    #[serde(default)]
-    pub engine: EngineConfig,
 
     /// Telegram bot configuration
     #[serde(default)]
@@ -2213,7 +2193,6 @@ impl Default for Config {
             transcription: TranscriptionConfig::default(),
             speech: SpeechConfig::default(),
             workers: WorkersConfig::default(),
-            engine: EngineConfig::default(),
             telegram: TelegramConfig::default(),
         }
     }
@@ -3697,13 +3676,13 @@ language = "pt"
     }
 
     #[test]
-    fn test_retired_skill_and_notification_keys_are_ignored() {
+    fn test_retired_skill_notification_and_engine_keys_are_ignored() {
         let dir = tempdir().unwrap();
         let config_path = dir.path().join("config.toml");
 
         fs::write(
             &config_path,
-            "model = \"claude-3-opus\"\n\n[skills]\nskill_repositories = [\"example/skills\"]\nignored_skills = [\"noisy\"]\n\n[skills.sources]\nzdx_user = true\ncodex_user = false\n\n[notifications]\nosc = false\n",
+            "model = \"claude-3-opus\"\n\n[skills]\nskill_repositories = [\"example/skills\"]\nignored_skills = [\"noisy\"]\n\n[skills.sources]\nzdx_user = true\ncodex_user = false\n\n[notifications]\nosc = false\n\n[engine]\nchat_turns = \"child\"\n",
         )
         .unwrap();
 
@@ -3713,6 +3692,37 @@ language = "pt"
         assert_eq!(config.skills.ignored_skills, vec!["noisy"]);
         assert!(!config.skills.sources.codex_user);
         assert!(config.skills.sources.zdx_user);
+    }
+
+    /// The removed external worker runner refuses the config with a message
+    /// that says so: a job meant for another machine never runs on this
+    /// one. `runner = "local"` and no `runner` both load.
+    #[test]
+    fn test_the_removed_external_worker_runner_refuses_the_config() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        for body in [
+            "[workers]\nrunner = \"external\"\n",
+            "[workers]\nrunner = \"external\"\n[workers.external]\ncommand = [\"/bin/launcher\"]\n",
+            "[workers.external]\ncommand = [\"/bin/launcher\"]\n",
+        ] {
+            fs::write(&config_path, body).unwrap();
+            let error = Config::load_from(&config_path).unwrap_err();
+            let chain = format!("{error:#}");
+            assert!(
+                chain.contains("external worker runner was removed"),
+                "{body}: {chain}"
+            );
+        }
+        for body in [
+            "[workers]\nrunner = \"local\"\nupdate_delivery = \"queue\"\n",
+            "[workers]\nupdate_delivery = \"queue\"\n",
+        ] {
+            fs::write(&config_path, body).unwrap();
+            let config = Config::load_from(&config_path).unwrap();
+            assert_eq!(config.workers.runner, WorkerRunnerKind::Local);
+            assert_eq!(config.workers.update_delivery, UpdateDelivery::Queue);
+        }
     }
 
     #[test]

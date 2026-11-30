@@ -255,13 +255,8 @@ struct Harness {
 }
 
 impl Harness {
-    async fn start(bin: &std::ffi::OsStr) -> Self {
-        Self::start_with(bin, "").await
-    }
-
-    /// Like [`Self::start`], with `extra` appended to the engine's config.
     #[allow(clippy::too_many_lines)]
-    async fn start_with(bin: &std::ffi::OsStr, extra: &str) -> Self {
+    async fn start(bin: &std::ffi::OsStr) -> Self {
         let dir = tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let (home, zdx_home, root) = (base.join("home"), base.join("zh"), base.join("project"));
@@ -271,7 +266,7 @@ impl Harness {
         std::fs::write(
             zdx_home.join("config.toml"),
             format!(
-                "model = \"{MOCK_MODEL}\"\ntitle_model = \"{MOCK_MODEL}\"\nbash_foreground_bound_secs = 0\n{extra}"
+                "model = \"{MOCK_MODEL}\"\ntitle_model = \"{MOCK_MODEL}\"\nbash_foreground_bound_secs = 0\n"
             ),
         )
         .unwrap();
@@ -289,29 +284,11 @@ impl Harness {
             .mount(&server)
             .await;
 
-        let env = |cmd: &mut tokio::process::Command| {
-            harness_env(cmd, &home, &zdx_home, &server.uri(), bin, &root);
-        };
-        let log = zdx_home.join("engine.log");
-        let mut engine = tokio::process::Command::new(env!("CARGO_BIN_EXE_zdx"));
-        env(&mut engine);
-        let engine = engine
-            .args(["--root", root.to_str().unwrap(), "engine", "serve"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        let socket = zdx_home.join("run").join("engine.sock");
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !socket.exists() {
-            assert!(
-                Instant::now() < deadline,
-                "engine never listened: {}",
-                std::fs::read_to_string(&log).unwrap_or_default()
-            );
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let engine =
+            crate::fixtures::start_engine_service(Path::new(bin), &zdx_home, &root, |cmd| {
+                harness_env(cmd, &home, &zdx_home, &server.uri(), bin, &root);
+            })
+            .await;
 
         let agent_log = zdx_home.join("acp.log");
         let (child, mut editor) =
@@ -474,14 +451,7 @@ fn spawn_acp(
 }
 
 fn go_bin() -> Option<std::ffi::OsString> {
-    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
-    if bin.is_none() {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
-    } else if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
-        eprintln!("skipped: cannot bind localhost");
-        return None;
-    }
-    bin
+    crate::fixtures::engine_service_bin().map(std::path::PathBuf::into_os_string)
 }
 
 /// Opt-in: with `ZDX_GO_TEST_BIN` naming a built `zdx-go`, a real `zdx acp`
@@ -493,30 +463,6 @@ async fn test_real_acp_agent_edits_cancels_and_continues() {
     let Some(bin) = go_bin() else { return };
     let mut h = Harness::start(&bin).await;
     edit_cancel_and_continue(&mut h).await;
-    h.finish().await;
-}
-
-/// Opt-in: the same flow with `[engine] chat_turns = "child"`: each editor
-/// turn runs in a child `zdx engine chat-turn` process, and the editor sees
-/// the same edit, cancel, and next prompt.
-#[tokio::test]
-async fn test_real_acp_agent_in_child_turns_edits_cancels_and_continues() {
-    let Some(bin) = go_bin() else { return };
-    let mut h = Harness::start_with(&bin, "[engine]\nchat_turns = \"child\"\n").await;
-    edit_cancel_and_continue(&mut h).await;
-    let mut text = std::fs::read_to_string(h.zdx_home.join("engine.log")).unwrap_or_default();
-    for entry in std::fs::read_dir(h.zdx_home.join("logs"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        text.push_str(&std::fs::read_to_string(entry.path()).unwrap_or_default());
-    }
-    assert_eq!(
-        text.matches("Chat turn runs in a child process").count(),
-        3,
-        "{text}"
-    );
     h.finish().await;
 }
 

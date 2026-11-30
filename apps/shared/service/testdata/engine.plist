@@ -8,7 +8,7 @@
     <array>
         <string>/bin/zsh</string>
         <string>-c</string>
-        <string>exec '/Users/x/.local/bin/zdx' '--root' '/Users/x/projects/zdx' 'engine' 'serve'</string>
+        <string>exec '/Users/x/.local/bin/zdx' '--root' '/Users/x/projects/zdx' 'engine' 'launch' '--generations' '/Users/x/.local/lib/zdx'</string>
     </array>
     <key>WorkingDirectory</key>
     <string>/Users/x/projects/zdx</string>

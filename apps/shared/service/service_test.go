@@ -610,8 +610,9 @@ func TestInstallWritesThePlistAndBootstraps(t *testing.T) {
 		t.Fatal(got)
 	}
 
-	writePID(t, h, "engine", os.Getpid())
-	if _, err := h.Install(Engine, program, root); err == nil || !strings.Contains(err.Error(), "already running (PID") || !strings.Contains(err.Error(), "outside launchd") {
+	_ = os.Remove(h.PlistPath(Scheduler))
+	writePID(t, h, "scheduler", os.Getpid())
+	if _, err := h.Install(Scheduler, program, root); err == nil || !strings.Contains(err.Error(), "already running (PID") || !strings.Contains(err.Error(), "outside launchd") {
 		t.Fatal(err)
 	}
 	if _, err := h.Install(Engine, program, filepath.Join(root, "missing")); err == nil || !strings.HasPrefix(err.Error(), "resolve root ") {

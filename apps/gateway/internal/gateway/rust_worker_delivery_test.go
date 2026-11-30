@@ -187,10 +187,7 @@ func workerResultDelivery(t *testing.T, delivery string) {
 	logFile, _ := os.Create(logPath)
 	defer logFile.Close()
 	serviceLog := func() string { b, _ := os.ReadFile(logPath); return string(b) }
-	cmd := exec.Command(bin, "--root", root, "engine", "serve")
-	if coordinator != "" {
-		cmd = exec.Command(coordinator, "coordinator", "--root", root, "serve", "--runner", bin)
-	}
+	cmd := exec.Command(coordinator, "coordinator", "--root", root, "serve", "--runner", bin)
 	cmd.Dir, cmd.Env = root, env
 	cmd.Stdout, cmd.Stderr = logFile, logFile
 	if err := cmd.Start(); err != nil {
@@ -499,15 +496,13 @@ func workerResultDelivery(t *testing.T, delivery string) {
 	if r := rollup(); r["total"] != float64(2) || r["settled"] != float64(2) {
 		t.Fatalf("the final rollup: %v", r)
 	}
-	if coordinator != "" {
-		turns := strings.Count(serviceLog(), " of thread "+thread+" runs in a Rust runner ")
-		want := 2 // setup, the turn
-		if delivery == "queue" {
-			want = 3 // and the batched review
-		}
-		if turns != want {
-			t.Fatalf("the coordinator ran %d turns of the thread, want %d\n%s", turns, want, serviceLog())
-		}
+	turns := strings.Count(serviceLog(), " of thread "+thread+" runs in a Rust runner ")
+	want := 2 // setup, the turn
+	if delivery == "queue" {
+		want = 3 // and the batched review
+	}
+	if turns != want {
+		t.Fatalf("the coordinator ran %d turns of the thread, want %d\n%s", turns, want, serviceLog())
 	}
 	t.Logf("%s: injected %q; workers %v", delivery, got, workerIDs)
 }

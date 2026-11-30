@@ -1,6 +1,6 @@
-// Package realsvc runs a prebuilt zdx engine service for opt-in
-// integration tests. It never builds Rust: the binary comes from
-// ZDX_MONITOR_TEST_ZDX. The child gets only PATH, TMPDIR, LANG and LC_*
+// Package realsvc runs a prebuilt engine service for opt-in integration
+// tests: the Go coordinator of ZDX_MONITOR_TEST_GO with the zdx of
+// ZDX_MONITOR_TEST_ZDX as its runner. It never builds either. The child gets only PATH, TMPDIR, LANG and LC_*
 // from the parent, then HOME and ZDX_HOME set to the test's temp home, so
 // no real config, credentials, threads, or provider can be reached.
 package realsvc
@@ -19,8 +19,11 @@ import (
 	"github.com/tallesborges/zdx/apps/monitor/internal/wire"
 )
 
-// BinaryEnv names the prebuilt binary.
-const BinaryEnv = "ZDX_MONITOR_TEST_ZDX"
+// BinaryEnv names the prebuilt zdx; GoEnv the prebuilt zdx-go.
+const (
+	BinaryEnv = "ZDX_MONITOR_TEST_ZDX"
+	GoEnv     = "ZDX_MONITOR_TEST_GO"
+)
 
 // Binary returns the prebuilt zdx, or skips the test without one.
 func Binary(t *testing.T) string {
@@ -59,17 +62,22 @@ func Home(t *testing.T) string {
 	return dir
 }
 
-// Start runs `zdx --root root engine serve` with home and waits until
-// a status call succeeds (the socket file appears before the listener
-// accepts). The service stops on cleanup.
+// Start runs the engine service for root with home (`zdx-go coordinator
+// serve` of GoEnv, with bin as its runner; it skips without GoEnv) and
+// waits until a status call succeeds (the socket file appears before the
+// listener accepts). The service stops on cleanup.
 func Start(t *testing.T, bin, home, root string) {
 	t.Helper()
+	goBin := os.Getenv(GoEnv)
+	if goBin == "" {
+		t.Skip("set " + GoEnv + " to a prebuilt zdx-go")
+	}
 	logPath := filepath.Join(home, "service.log")
 	logFile, err := os.Create(logPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command(bin, "--root", root, "engine", "serve")
+	cmd := exec.Command(goBin, "coordinator", "--root", root, "serve", "--runner", bin)
 	cmd.Dir = root
 	cmd.Env = Env(os.Environ(), home)
 	cmd.Stdout, cmd.Stderr = logFile, logFile

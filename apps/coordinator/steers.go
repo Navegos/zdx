@@ -104,8 +104,8 @@ func (r *running) steerFile(path string) {
 	r.pendingSteers = nil
 }
 
-// settleSteers ends the steers of a turn that just ended (s.mu held), as the
-// Rust service settles them: a steer the runner reported is part of the
+// settleSteers ends the steers of a turn that just ended (s.mu held): a
+// steer the runner reported is part of the
 // turn, and its input goes once the turn is saved (a turn whose runner
 // stopped first keeps it ambiguous: it may be saved, and is never sent
 // again on its own). An unreported steer is dropped when the cancel

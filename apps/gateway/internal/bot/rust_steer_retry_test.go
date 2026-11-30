@@ -133,10 +133,8 @@ func TestRealRustCancelDropsAnUnreadSteer(t *testing.T) {
 		t.Fatal("a cancelled turn delivers nothing")
 	}
 	r.requireRunner(realThread, 1)
-	if r.coordinator != "" {
-		if kept := r.keptInputs(); len(kept) != 0 {
-			t.Fatalf("an interrupted turn and a dropped steer keep no input: %+v", kept)
-		}
+	if kept := r.keptInputs(); len(kept) != 0 {
+		t.Fatalf("an interrupted turn and a dropped steer keep no input: %+v", kept)
 	}
 }
 
@@ -181,10 +179,8 @@ func TestRealRustRetryAnswersTheLatestMessage(t *testing.T) {
 		t.Fatalf("the two answered turns deliver: %+v", d)
 	}
 	r.requireRunner(realThread, 3)
-	if r.coordinator != "" {
-		if kept := r.keptInputs(); len(kept) != 0 {
-			t.Fatalf("an answered retry keeps no input: %+v", kept)
-		}
+	if kept := r.keptInputs(); len(kept) != 0 {
+		t.Fatalf("an answered retry keeps no input: %+v", kept)
 	}
 }
 
@@ -216,9 +212,6 @@ func TestRealRustRetryRefusesAnAmbiguousThread(t *testing.T) {
 		}
 		answer("NEVER-RETRIED")(ctx, n, w)
 	})
-	if r.coordinator == "" {
-		t.Skip("the kept-input store is the Go coordinator's")
-	}
 	r.h.Dispatch(context.Background(), userMessage(t, 42, "please fail"))
 	r.waitFor("retry button", 20*time.Second, func() bool { return r.sent(RetryPrompt) })
 	r.waitFor("settled", 10*time.Second, func() bool { return r.settled(realThread) })

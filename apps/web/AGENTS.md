@@ -21,7 +21,7 @@ has been removed.
 - `annotate.test.mjs`: bridge injection, message-validation, and text-note tests (`bun test apps/web/annotate.test.mjs`)
 - `src/lib/imageMarks.ts`: image artifact annotation view geometry (formats, limits, and orientation are the server's: the image is the engine's canonical copy, shown as is): `fitRect` (contain, letterboxed), an image-relative `ImageView` (zoom + image point at the stage centre) clamped by `viewRect`, `zoomAround`/`panBy`, stage↔image mapping, and stroke clamping/thinning, `revealBounds` (smallest pan that brings the edited mark back into view after the stage resizes; zoom unchanged), `badgePosition` (number clamped to the image box, not the stage, so it never sits away from its mark). Marks are fractions of the canonical copy, never stage pixels; that is what keeps them attached through zoom, resize, and rotation. No `$lib` imports
 - `image-marks.test.mjs`: letterbox, zoom/pan clamping, resize/rotation, stroke clipping, and image payload tests (`bun test apps/web/image-marks.test.mjs`)
-- `src/lib/types.ts`: response types mirroring `server.rs` — keep in sync when the Rust structs change
+- `src/lib/types.ts`: response types mirroring the Rust view bodies (`crates/zdx-engine/src/orchestration/view_bodies/`) — keep in sync when the Rust structs change
 - `src/lib/router.svelte.ts`: query-string router. Canonical: `?view=threads`, `?view=thread&id=…&tab=…`
   and `?view=monitor&section=…` (sections include `workspaces`). The bot's legacy `?view=threads&id=…`, `?view=git` and bare
   `startapp=<thread_id>` links are normalized — do not break those. `?view=threads` **with** an `id`
@@ -144,7 +144,7 @@ has been removed.
   root*, so it is not agent-attributed and several workers on one root see each other's edits.
 - `src/views/WorkersPane.svelte`: workers of an orchestrator thread. Rows open the worker in-app;
   a worker with a mirror topic also gets a Telegram jump button. Rows come from two sources and
-  **must not be rendered alike**: a `live` row is backed by the in-memory `WorkerManager`, while a
+  **must not be rendered alike**: a `live` row is backed by the coordinator's in-memory workers, while a
   row with `live: false` was recovered from persisted lineage after a restart and knows only that
   the worker existed. Those render dashed, as `status unavailable`, never as settled.
 - `src/views/MonitorView.svelte`: section-aware monitor (`overview` renders everything). Subscription quotas arrive **after** the rest of the dashboard — the server refreshes them off the request path — so render from `subscriptions_status`, not from list length: `pending` shows the section as loading, `stale` shows the values with their age, and the overview quota tile reads `—` rather than `0%` until real windows exist. Subscriptions are one compact list: each account (provider colour dot, name, plan, or its error), then a row per window: label, meter, percent, and under them on a phone one full-width line with the window's `scope` (wraps, never cut) and its reset; one table line per window when the list is at least 34rem wide (container query). Always show `scope`: an account can report two windows with the same label (`weekly` and `weekly` scoped `Fable`), and without it they read as duplicates. Never merge such windows. Each quota window shows its `resets_at` as a countdown and a local time, computed against a client `now` ticked with the 30s poll — the snapshot can be minutes old, so never measure against its fetch time. A window without `resets_at` reads `reset time unknown` rather than a guess. The Jobs section renders the shared `zdx_engine::jobs::JobSummary` list (`jobs`, plus `jobs_error` when jobs cannot be listed at all): schedule, status, next run, and last outcome come from the server; the view only formats them, and a row opens its last run's thread when it has one.
@@ -233,8 +233,8 @@ occupancy as a percentage**. Two subtleties, both load-bearing:
 - Context uses the last usage event that actually carries prompt tokens. Providers emit a prompt
   event (input + cache) and a separate completion event (output only); the plain last event is
   usually ~0 and reads as a meaningless `0%`.
-- The percentage needs the model's context window, which no client should hardcode, so `server.rs`
-  attaches `context_limit` to each usage event from the model registry.
+- The percentage needs the model's context window, which no client should hardcode, so the thread
+  view body attaches `context_limit` to each usage event from the model registry.
 
 Its cache hit is the engine's thread `cache.hit_ratio` from the trajectory report, passed down by
 `ThreadView` only when that report was already fetched; the pane never fetches it and never computes
@@ -261,7 +261,7 @@ design live in `.zdx/design-reference/` — local only, gitignored, not shipped.
 
 ## Conventions
 
-- Keep `src/lib/types.ts` matching `server.rs` exactly — field names are the JSON keys, no renames.
+- Keep `src/lib/types.ts` matching the Rust view bodies exactly — field names are the JSON keys, no renames.
 - The API is read-only except `POST /api/threads/{id}/artifacts/feedback` (`api.sendArtifactFeedback`). Do not add other write calls until the Rust side grows them. Write calls take the concrete thread id (`ThreadView` passes `artifactThreadId`: for a legacy `?id=active` link, the first concrete id the thread load resolved, never `active`).
 - Poll only when something is actually live (`run` set, a `tool_running` row, or a pending delivery) and only when `document.visibilityState === "visible"`. Gate on `run`, not on `tool_running` alone: between tools the model thinks or waits, and a view that stops polling then misses the next tool.
 - Live run status (`RunStatus`: state, label, ages) is derived on the server by `zdx_engine::agent_activity`; `src/lib/run.ts` only formats it. Never label a run stuck from its ages: a quiet build is healthy, and a fresh heartbeat shows only that the process is alive.

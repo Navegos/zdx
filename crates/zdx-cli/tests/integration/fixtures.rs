@@ -2,6 +2,7 @@
 
 #![allow(dead_code)]
 
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::LazyLock;
 
@@ -96,6 +97,76 @@ fn escape_json(s: &str) -> String {
         .replace('\n', "\\n")
         .replace('\r', "\\r")
         .replace('\t', "\\t")
+}
+
+/// The built `zdx-go` of `ZDX_GO_TEST_BIN`, for the tests that run a Go
+/// program. `None` (the test is skipped) when it is unset, unless
+/// `ZDX_GO_TEST_REQUIRED` is set (`just ci`): then the test fails, so a gate
+/// never passes by skipping them.
+pub fn go_test_bin() -> Option<std::path::PathBuf> {
+    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
+    if bin.is_none() {
+        skip_or_fail("ZDX_GO_TEST_BIN not set");
+    }
+    bin.map(Into::into)
+}
+
+/// [`go_test_bin`] for tests that need the engine service (the Go
+/// coordinator) and a localhost mock provider; `None` (skipped, or with
+/// `ZDX_GO_TEST_REQUIRED` failed) when localhost cannot be bound either.
+pub fn engine_service_bin() -> Option<std::path::PathBuf> {
+    let bin = go_test_bin()?;
+    if std::net::TcpListener::bind("127.0.0.1:0").is_err() {
+        skip_or_fail("cannot bind localhost");
+        return None;
+    }
+    Some(bin)
+}
+
+fn skip_or_fail(why: &str) {
+    assert!(
+        std::env::var_os("ZDX_GO_TEST_REQUIRED").is_none_or(|v| v.is_empty()),
+        "{why} (ZDX_GO_TEST_REQUIRED is set)"
+    );
+    eprintln!("skipped: {why}");
+}
+
+/// Starts the engine service for `root` on `zdx_home`: the Go coordinator of
+/// `go_bin` with this build's `zdx` as its runner. `env` adds the
+/// environment its turns need (a mock provider). Waits until the socket
+/// listens; the service log is `zdx_home/service.log`.
+pub async fn start_engine_service(
+    go_bin: &Path,
+    zdx_home: &Path,
+    root: &Path,
+    env: impl FnOnce(&mut tokio::process::Command),
+) -> tokio::process::Child {
+    let log = zdx_home.join("service.log");
+    let mut command = tokio::process::Command::new(go_bin);
+    command
+        .env("ZDX_HOME", zdx_home)
+        // The runners' image work uses this build's media helper.
+        .env("ZDX_GO", go_bin)
+        .current_dir(root)
+        .args(["coordinator", "--root", root.to_str().unwrap(), "serve"])
+        .args(["--runner", env!("CARGO_BIN_EXE_zdx")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::fs::File::create(&log).unwrap())
+        .kill_on_drop(true);
+    env(&mut command);
+    let service = command.spawn().expect("spawn the engine service");
+    let socket = zdx_home.join("run").join("engine.sock");
+    let started = std::time::Instant::now();
+    while UnixStream::connect(&socket).is_err() {
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(30),
+            "service never listened: {}",
+            std::fs::read_to_string(&log).unwrap_or_default()
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    service
 }
 
 #[cfg(test)]

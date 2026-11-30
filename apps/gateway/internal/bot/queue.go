@@ -58,7 +58,7 @@ type entry struct {
 
 // TopicQueues runs jobs one at a time per topic and topics concurrently,
 // like the Rust bot's chat queues. It orders Telegram-side intake only
-// (staging, presentation, submit); execution order is the Rust service's.
+// (staging, presentation, submit); execution order is the engine service's.
 type TopicQueues struct {
 	ctx    context.Context
 	mu     sync.Mutex

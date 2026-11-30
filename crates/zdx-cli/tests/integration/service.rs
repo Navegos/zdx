@@ -12,13 +12,9 @@ use predicates::prelude::*;
 use serde_json::Value;
 use tempfile::tempdir;
 
-/// The built `zdx-go` of `ZDX_GO_TEST_BIN`, or `None` (the test is skipped).
+/// The built `zdx-go` of `ZDX_GO_TEST_BIN` (`fixtures::go_test_bin`).
 fn go_bin() -> Option<PathBuf> {
-    let bin = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty());
-    if bin.is_none() {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
-    }
-    bin.map(PathBuf::from)
+    crate::fixtures::go_test_bin()
 }
 
 /// `zdx service ...` on the real Go lifecycle (`go_bin`), with a failing

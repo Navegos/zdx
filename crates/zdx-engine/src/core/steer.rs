@@ -4,29 +4,22 @@
 //! before the next model request (SPEC §Steering). A steer never stops a
 //! running tool and never changes a request already in flight.
 //!
-//! Two sources feed a run:
-//! - [`SteerInbox`]: in memory, for runs in the owner's process (TUI, bot
-//!   agent topics, orchestrator turns in the service).
-//! - [`SteerFile`]: an append-only file a worker child reads; the worker
-//!   manager is its only writer ([`append_steer_line`]).
+//! A run takes its steers from a [`SteerFile`]: an append-only file the run's
+//! process reads. The Go coordinator is its only writer, for its chat turns
+//! and its workers ([`append_steer_line`] is the same format).
 //!
-//! The engine closes the source before it reports the turn's end, so an owner
-//! that reacts to `TurnFinished` already sees it closed. Items still pending
-//! then are unread: the owner collects them with [`SteerInbox::drain_unread`]
-//! and decides where they go (normal queue, given back, or dropped).
+//! The engine closes the file before it reports the turn's end, so an owner
+//! that reacts to `TurnFinished` already sees it closed. Lines written after
+//! that are unread: the owner decides where they go (normal queue, given
+//! back, or dropped).
 
-use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 
 use serde::{Deserialize, Serialize};
 
-/// A message sent by the user of the surface.
-pub const SOURCE_USER: &str = "user";
-/// A `[worker update]` delivered into a running orchestrator turn.
-pub const SOURCE_WORKER_UPDATE: &str = "worker_update";
 /// A message the orchestrator sent to a running worker.
 pub const SOURCE_ORCHESTRATOR: &str = "orchestrator";
 
@@ -42,95 +35,9 @@ pub struct SteerItem {
     pub text: String,
 }
 
-#[derive(Debug, Default)]
-struct InboxState {
-    closed: bool,
-    items: VecDeque<SteerItem>,
-}
-
-/// In-memory steer inbox of one running turn. Clones share the inbox.
-///
-/// One mutex decides each item once: either it is pushed before the close
-/// and the loop takes it or the owner drains it, or the push is refused and
-/// the caller queues it.
-#[derive(Debug, Clone, Default)]
-pub struct SteerInbox {
-    state: Arc<Mutex<InboxState>>,
-}
-
-impl SteerInbox {
-    #[must_use]
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, InboxState> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Adds `item` while the inbox is open, returning how many items are
-    /// now pending. A closed inbox hands the item back.
-    ///
-    /// # Errors
-    /// Returns the item when the inbox is closed.
-    pub fn try_push(&self, item: SteerItem) -> Result<usize, SteerItem> {
-        let mut state = self.lock();
-        if state.closed {
-            return Err(item);
-        }
-        state.items.push_back(item);
-        Ok(state.items.len())
-    }
-
-    /// Takes every pending item. Nothing is taken once the inbox is closed:
-    /// those items belong to the owner.
-    #[must_use]
-    pub fn take(&self) -> Vec<SteerItem> {
-        let mut state = self.lock();
-        if state.closed {
-            return Vec::new();
-        }
-        state.items.drain(..).collect()
-    }
-
-    /// Closes the inbox. Idempotent; pending items stay for the owner.
-    pub fn close(&self) {
-        self.lock().closed = true;
-    }
-
-    #[must_use]
-    pub fn is_open(&self) -> bool {
-        !self.lock().closed
-    }
-
-    #[must_use]
-    pub fn pending(&self) -> usize {
-        self.lock().items.len()
-    }
-
-    /// Puts `items` back in front of the pending ones, in their order: steers
-    /// a child turn was given but never added to its turn. Also after
-    /// [`Self::close`]: they are unread, so [`Self::drain_unread`] returns
-    /// them to the owner like any other.
-    pub fn requeue_front(&self, items: Vec<SteerItem>) {
-        let mut state = self.lock();
-        for item in items.into_iter().rev() {
-            state.items.push_front(item);
-        }
-    }
-
-    /// Closes the inbox and returns the items the turn never took.
-    #[must_use]
-    pub fn drain_unread(&self) -> Vec<SteerItem> {
-        let mut state = self.lock();
-        state.closed = true;
-        state.items.drain(..).collect()
-    }
-}
-
-/// One line of a steer file. A worker's manager writes `seq` and `text`;
-/// the engine's child turns also write the inbox `id` and `source`, so the
-/// child reports a steer under the id and sender it was accepted with.
+/// One line of a steer file. A worker's steers carry `seq` and `text`; a
+/// chat turn's also carry the `id` and `source` the coordinator accepted it
+/// under, so the child reports a steer under them.
 #[derive(Debug, Serialize, Deserialize)]
 struct SteerLine {
     seq: u64,
@@ -147,9 +54,9 @@ struct FileState {
     closed: bool,
 }
 
-/// Steers a worker child reads from the file its manager appends to. Only
-/// complete lines are read; the manager never writes after a failed append,
-/// so a partial line is never followed by another one.
+/// Steers a run reads from the file its owner appends to. Only complete
+/// lines are read; the owner never writes after a failed append, so a
+/// partial line is never followed by another one.
 #[derive(Debug)]
 pub struct SteerFile {
     path: PathBuf,
@@ -165,7 +72,9 @@ impl SteerFile {
         }
     }
 
-    fn take(&self) -> Vec<SteerItem> {
+    /// Pending steers, taken at a safe point.
+    #[must_use]
+    pub fn take(&self) -> Vec<SteerItem> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.closed {
             return Vec::new();
@@ -184,7 +93,8 @@ impl SteerFile {
         items
     }
 
-    fn close(&self) {
+    /// Stops the run from taking more steers. Idempotent.
+    pub fn close(&self) {
         self.state
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -237,23 +147,6 @@ pub fn append_steer_line(path: &Path, seq: u64, text: &str) -> std::io::Result<(
     )
 }
 
-/// Appends `item` as one steer line, keeping its id and source. Same error
-/// rule as [`append_steer_line`].
-///
-/// # Errors
-/// Returns an error when the file cannot be opened or written.
-pub fn append_steer_item(path: &Path, seq: u64, item: &SteerItem) -> std::io::Result<()> {
-    write_steer_line(
-        path,
-        &SteerLine {
-            seq,
-            text: item.text.clone(),
-            id: Some(item.id.clone()),
-            source: Some(item.source.clone()),
-        },
-    )
-}
-
 fn write_steer_line(path: &Path, line: &SteerLine) -> std::io::Result<()> {
     let mut line = serde_json::to_vec(line).map_err(std::io::Error::other)?;
     line.push(b'\n');
@@ -262,35 +155,9 @@ fn write_steer_line(path: &Path, line: &SteerLine) -> std::io::Result<()> {
     file.flush()
 }
 
-/// Where a run takes its steers from.
-#[derive(Debug, Clone)]
-pub enum SteerSource {
-    Inbox(SteerInbox),
-    File(Arc<SteerFile>),
-}
-
-impl SteerSource {
-    /// Pending steers, taken at a safe point.
-    #[must_use]
-    pub fn take(&self) -> Vec<SteerItem> {
-        match self {
-            Self::Inbox(inbox) => inbox.take(),
-            Self::File(file) => file.take(),
-        }
-    }
-
-    /// Stops the run from taking more steers. Idempotent.
-    pub fn close(&self) {
-        match self {
-            Self::Inbox(inbox) => inbox.close(),
-            Self::File(file) => file.close(),
-        }
-    }
-}
-
-/// Closes a run's steer source when dropped, so every exit of the agent loop
+/// Closes a run's steer file when dropped, so every exit of the agent loop
 /// closes it.
-pub(crate) struct CloseOnDrop<'a>(pub(crate) Option<&'a SteerSource>);
+pub(crate) struct CloseOnDrop<'a>(pub(crate) Option<&'a SteerFile>);
 
 impl Drop for CloseOnDrop<'_> {
     fn drop(&mut self) {
@@ -304,55 +171,27 @@ impl Drop for CloseOnDrop<'_> {
 mod tests {
     use super::*;
 
-    fn item(id: &str) -> SteerItem {
-        SteerItem {
-            id: id.to_string(),
-            source: SOURCE_USER.to_string(),
-            text: format!("text {id}"),
-        }
-    }
-
+    /// A chat turn's line keeps its id and source; a worker line without
+    /// them reads as the orchestrator's, under its sequence number.
     #[test]
-    fn a_closed_inbox_refuses_pushes_and_keeps_unread_items_for_the_owner() {
-        let inbox = SteerInbox::new();
-        assert_eq!(inbox.try_push(item("1")), Ok(1));
-        assert_eq!(inbox.take(), vec![item("1")]);
-        assert_eq!(inbox.try_push(item("2")), Ok(1));
-        inbox.close();
-        inbox.close();
-        assert!(
-            inbox.take().is_empty(),
-            "the loop takes nothing after close"
-        );
-        assert_eq!(inbox.try_push(item("3")), Err(item("3")));
-        assert_eq!(inbox.drain_unread(), vec![item("2")]);
-        assert!(inbox.drain_unread().is_empty());
-    }
-
-    #[test]
-    fn requeued_items_go_back_in_front_in_order() {
-        let inbox = SteerInbox::new();
-        inbox.try_push(item("3")).unwrap();
-        inbox.requeue_front(vec![item("1"), item("2")]);
-        inbox.close();
-        inbox.requeue_front(vec![item("0")]);
-        assert!(inbox.take().is_empty(), "closed: nothing is taken");
-        assert_eq!(
-            inbox.drain_unread(),
-            vec![item("0"), item("1"), item("2"), item("3")]
-        );
-    }
-
-    /// A child turn's line keeps the inbox id and source; a worker line
-    /// without them reads as before.
-    #[test]
-    fn steer_lines_keep_the_inbox_id_and_source() {
+    fn steer_lines_keep_their_id_and_source() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("steer.jsonl");
-        append_steer_item(&path, 1, &item("input-7")).unwrap();
-        append_steer_line(&path, 2, "from a manager").unwrap();
+        std::fs::write(
+            &path,
+            "{\"seq\":1,\"text\":\"text input-7\",\"id\":\"input-7\",\"source\":\"user\"}\n",
+        )
+        .unwrap();
+        append_steer_line(&path, 2, "from the orchestrator").unwrap();
         let taken = SteerFile::new(path).take();
-        assert_eq!(taken[0], item("input-7"));
+        assert_eq!(
+            taken[0],
+            SteerItem {
+                id: "input-7".to_string(),
+                source: "user".to_string(),
+                text: "text input-7".to_string(),
+            }
+        );
         assert_eq!(taken[1].id, "2");
         assert_eq!(taken[1].source, SOURCE_ORCHESTRATOR);
     }

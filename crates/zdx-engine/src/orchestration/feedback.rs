@@ -1,25 +1,25 @@
-//! `feedback_submit`: Mini App annotations on an artifact, saved and queued
-//! as a turn in the chat conversation that owns the thread.
+//! `feedback_submit`: Mini App annotations on an artifact, saved and composed
+//! as a turn in the chat conversation that owns the thread. The Go
+//! coordinator owns the gate and the queue.
 //!
 //! The order keeps retries safe. Everything that can refuse runs before
 //! anything is saved (parse, route, sender). The bundle is saved, its media
 //! prepared (inline images, transcripts) and the turn text composed; then the
-//! bundle is marked queued and the input queued. A failed queue removes the
-//! marker again, so an error reply always means nothing is queued and a retry
-//! queues it. A retry of a queued submission is answered `duplicate`.
+//! coordinator marks the bundle queued and queues the input. A failed queue
+//! removes the marker again, so an error reply always means nothing is queued
+//! and a retry queues it. A retry of a queued submission is answered
+//! `duplicate`.
 //!
 //! The queue is in memory: `queued` does not mean a model read it, and a
 //! service restart before the turn runs loses it. Not exactly-once.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use super::protocol::{Delivery, ErrorCode, Follow, Route, Submit};
-use super::runtime::Engine;
+use super::protocol::{ErrorCode, Route};
 use super::thread_ops::{self, ThreadKind, coded, validate_thread_id};
 use super::updates::InputImage;
 use crate::core::artifact_feedback::{
@@ -27,9 +27,6 @@ use crate::core::artifact_feedback::{
 };
 use crate::core::chat_turn::{AudioInput, ImageInput, UserInput, compose_user_text};
 use crate::core::thread_persistence;
-
-/// Submissions decoded at once. A submission can be tens of MiB of base64.
-pub const FEEDBACK_CONCURRENCY: usize = 2;
 
 /// `{op:"feedback_submit"}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,35 +69,6 @@ pub struct FeedbackReceipt {
     /// Where the turn answers: post the notice there (`queued` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<Route>,
-}
-
-/// Submissions being saved or queued now, by effective thread and
-/// `submission_id`, plus the decode slots.
-pub struct FeedbackGate {
-    in_flight: Mutex<HashSet<String>>,
-    permits: Arc<tokio::sync::Semaphore>,
-}
-
-impl Default for FeedbackGate {
-    fn default() -> Self {
-        Self {
-            in_flight: Mutex::new(HashSet::new()),
-            permits: Arc::new(tokio::sync::Semaphore::new(FEEDBACK_CONCURRENCY)),
-        }
-    }
-}
-
-struct InFlight<'a> {
-    gate: &'a FeedbackGate,
-    key: String,
-}
-
-impl Drop for InFlight<'_> {
-    fn drop(&mut self) {
-        if let Ok(mut keys) = self.gate.in_flight.lock() {
-            keys.remove(&self.key);
-        }
-    }
 }
 
 /// The chat (and topic) a bot-minted thread id belongs to.
@@ -206,8 +174,7 @@ async fn compose_turn(saved: &SavedFeedback, root: &Path) -> (String, Vec<InputI
             || "voice-note.webm".to_string(),
             |name| name.to_string_lossy().into_owned(),
         );
-        match super::server::transcribe_audio(&audio.path, &file_name, Some(&audio.mime), root)
-            .await
+        match super::media::transcribe_audio(&audio.path, &file_name, Some(&audio.mime), root).await
         {
             Ok(transcript) => input.audios.push(AudioInput {
                 path: audio.path.clone(),
@@ -297,19 +264,15 @@ struct Composed {
     images: Vec<InputImage>,
 }
 
-/// Saves the bundle (blocking, holding `permit`) and composes its turn;
-/// `None` when this submission was queued before.
-async fn save_and_compose<P: Send + 'static>(
-    checked: &Checked,
-    permit: P,
-) -> Result<Option<Composed>> {
+/// Saves the bundle (blocking) and composes its turn; `None` when this
+/// submission was queued before.
+async fn save_and_compose(checked: &Checked) -> Result<Option<Composed>> {
     // Part of the retry identity: the same id from another user or for
     // another destination is a conflict, not a duplicate.
     let binding = format!("user={};dest={}", checked.user_id, checked.requested);
     let save_thread = checked.effective.clone();
     let submission = Arc::clone(&checked.submission);
     let saved = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
         artifact_feedback::save_feedback(&save_thread, &binding, &submission)
     })
     .await
@@ -339,108 +302,11 @@ fn duplicate(thread_id: String) -> FeedbackReceipt {
     }
 }
 
-impl Engine {
-    /// Saves Mini App feedback and queues it as a turn in the conversation
-    /// that owns `request.thread_id` (see the module docs for the order).
-    ///
-    /// # Errors
-    /// A coded error means nothing was queued: `json_syntax`, `json_data`,
-    /// `invalid`, `not_routable`, `forbidden`, `in_flight`, `busy`,
-    /// `version_mismatch`, `id_conflict`, `artifact_not_found`,
-    /// `unsupported_artifact`, `conflict` (another run holds the thread).
-    pub async fn feedback_submit(
-        self: &Arc<Self>,
-        request: FeedbackSubmit,
-    ) -> Result<FeedbackReceipt> {
-        let checked = check(request)?;
-        let effective = checked.effective.clone();
-        let gate = self.feedback_gate();
-        let key = format!("{effective}/{}", checked.submission.submission_id);
-        let fresh = gate
-            .in_flight
-            .lock()
-            .is_ok_and(|mut keys| keys.insert(key.clone()));
-        if !fresh {
-            return Err(coded(
-                ErrorCode::InFlight,
-                "This feedback is still being sent. Try again in a moment.",
-            ));
-        }
-        let _in_flight = InFlight { gate, key };
-        let Ok(permit) = Arc::clone(&gate.permits).try_acquire_owned() else {
-            return Err(coded(
-                ErrorCode::Busy,
-                "Another feedback upload is in progress. Try again in a moment.",
-            ));
-        };
-        let Some(Composed {
-            saved,
-            text,
-            images,
-        }) = save_and_compose(&checked, permit).await?
-        else {
-            return Ok(duplicate(effective));
-        };
-        let route = checked.route;
-        artifact_feedback::mark_queued(&saved.dir)?;
-        let queued = match checked.kind {
-            ThreadKind::WorkerMirror => self
-                .workers()
-                .enqueue_from_topic(&effective, &text)
-                .map(|_| None),
-            kind => self
-                .submit(Submit {
-                    thread_id: Some(effective.clone()),
-                    root: checked.root,
-                    profile: None,
-                    ordinary: kind == ThreadKind::Ordinary,
-                    rerun: false,
-                    chat: false,
-                    acp: false,
-                    model: None,
-                    route: Some(route),
-                    text,
-                    images,
-                    follow: Follow::None,
-                    delivery: Delivery::Queue,
-                    replay: false,
-                })
-                .map(|submitted| Some(submitted.input_id)),
-        };
-        let input_id = match queued {
-            Ok(input_id) => input_id,
-            Err(err) => {
-                // Nothing was queued: drop the marker so a retry queues it.
-                if let Err(unmark) = artifact_feedback::unmark_queued(&saved.dir) {
-                    tracing::error!(error = %format!("{unmark:#}"), "Feedback not queued, and its queued marker could not be removed; a retry will report a duplicate");
-                }
-                return Err(err);
-            }
-        };
-        tracing::info!(
-            chat_id = route.chat,
-            topic_id = ?route.topic,
-            annotations = saved.annotation_count,
-            "Artifact feedback queued"
-        );
-        Ok(FeedbackReceipt {
-            status: FeedbackStatus::Queued,
-            thread_id: effective,
-            input_id,
-            annotations: saved.annotation_count,
-            stale: saved.stale,
-            artifact_name: Some(saved.artifact_name),
-            route: Some(route),
-        })
-    }
-}
-
 /// `feedback_submit` for a Go coordinator, which owns the queue and the
-/// gate (its in-flight keys and decode slots): the same checks and the
-/// same saved bundle and turn as [`Engine::feedback_submit`], up to the
-/// queue step. A `prepared` bundle is not marked queued yet: the
-/// coordinator marks it ([`mark_feedback`]) right before it queues the
-/// turn, and unmarks it when that fails, as the service does.
+/// gate (its in-flight keys and decode slots): the checks, the saved bundle,
+/// and the composed turn, up to the queue step. A `prepared` bundle is not
+/// marked queued yet: the coordinator marks it ([`mark_feedback`]) right
+/// before it queues the turn, and unmarks it when that fails.
 #[derive(Debug, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum PreparedFeedback {
@@ -466,15 +332,17 @@ pub enum PreparedFeedback {
 /// [`PreparedFeedback`]).
 ///
 /// # Errors
-/// The coded errors of [`Engine::feedback_submit`] but `in_flight` and
-/// `busy` (the coordinator's gate) and `conflict` (its queue).
+/// A coded error: `json_syntax`, `json_data`, `invalid`, `not_routable`,
+/// `forbidden`, `version_mismatch`, `id_conflict`, `artifact_not_found`,
+/// `unsupported_artifact`. The coordinator's gate answers `in_flight` and
+/// `busy`, and its queue `conflict`.
 pub async fn prepare_feedback(request: FeedbackSubmit) -> Result<PreparedFeedback> {
     let checked = check(request)?;
     let Some(Composed {
         saved,
         text,
         images,
-    }) = save_and_compose(&checked, ()).await?
+    }) = save_and_compose(&checked).await?
     else {
         return Ok(PreparedFeedback::Duplicate {
             receipt: duplicate(checked.effective),

@@ -4,7 +4,7 @@
 //
 //	zdx-go service --root ROOT <command> ARGS
 //
-//	install [TARGET] [--program PATH] [--engine rust|coordinator [--generations DIR]] [--force]
+//	install [TARGET] [--program PATH] [--generations DIR] [--force]
 //	uninstall [TARGET]
 //	start [TARGET]
 //	stop [TARGET] [--force]
@@ -16,11 +16,12 @@
 //	generations [--generations DIR] stage --id ID --zdx PATH --zdx-go PATH [--sign IDENTITY]
 //	generations [--generations DIR] use ID | list [--json] | check | prune ID
 //
-// `--engine` picks what the engine service runs: `rust` (`zdx engine
-// serve`) or `coordinator` (the Go coordinator of the install root
-// --generations, default ~/.local/lib/zdx, through `zdx engine launch`).
-// Without it the installed engine keeps its mode. A switch while the
-// engine runs is refused when work would be lost, unless --force.
+// The engine service runs the Go coordinator of the install root
+// --generations (default ~/.local/lib/zdx, or the installed engine's own),
+// through `zdx engine launch`. A reinstall while the engine runs is refused
+// when work would be lost, unless --force. A plist of the removed Rust
+// engine service is installed again on the Go coordinator by `install
+// engine` or `restart`.
 // `generations` manages that install root (service.Stage, Use, Prune).
 //
 // TARGET is bot, scheduler, engine, or all (the default). After `--` every
@@ -171,7 +172,7 @@ func (a *app) printJSON(v any) error {
 }
 
 func (a *app) install(args []string) error {
-	f, err := parse(args, []string{"force"}, []string{"program", "engine", "generations"}, true)
+	f, err := parse(args, []string{"force"}, []string{"program", "generations"}, true)
 	if err != nil {
 		return err
 	}
@@ -183,15 +184,9 @@ func (a *app) install(args []string) error {
 	if hasProgram && len(services) > 1 {
 		return fmt.Errorf("--program sets one service's program; install `%s` without it, or name one service", f.target)
 	}
-	mode, hasMode := f.values["engine"]
 	generations, hasGenerations := f.values["generations"]
-	switch {
-	case hasMode && mode != "rust" && mode != "coordinator":
-		return usagef("--engine is rust or coordinator, not %q", mode)
-	case (hasMode || f.bools["force"]) && f.target != "engine":
-		return usagef("--engine and --force apply to `install engine` only")
-	case hasGenerations && mode != "coordinator":
-		return usagef("--generations needs --engine coordinator")
+	if (hasGenerations || f.bools["force"]) && f.target != "engine" {
+		return usagef("--generations and --force apply to `install engine` only")
 	}
 	programs := make([]string, len(services))
 	for i, s := range services {
@@ -210,7 +205,7 @@ func (a *app) install(args []string) error {
 		var msg string
 		var err error
 		if s == service.Engine {
-			msg, err = a.installEngine(programs[i], mode, generations, f.bools["force"])
+			msg, err = a.installEngine(programs[i], generations, f.bools["force"])
 		} else {
 			msg, err = a.h.Install(s, programs[i], a.root)
 		}
@@ -227,20 +222,17 @@ func (a *app) install(args []string) error {
 	return nil
 }
 
-// installEngine installs the engine in mode ("" keeps the installed one).
-func (a *app) installEngine(program, mode, generations string, force bool) (string, error) {
-	if mode == "" {
+// installEngine installs the engine on the install root generations: the
+// installed engine's own, else the default.
+func (a *app) installEngine(program, generations string, force bool) (string, error) {
+	if generations == "" {
 		if l, err := a.h.InstalledLaunch(service.Engine); err == nil && l != nil && l.Generations != "" {
-			mode, generations = "coordinator", l.Generations
+			generations = l.Generations
+		} else {
+			generations = a.h.DefaultGenerations()
 		}
 	}
-	if mode != "coordinator" {
-		return a.h.InstallEngine(program, a.root, "", force)
-	}
-	if generations == "" {
-		generations = a.h.DefaultGenerations()
-	}
-	return a.h.InstallCoordinator(program, a.root, generations, force)
+	return a.h.InstallEngine(program, a.root, generations, force)
 }
 
 func (a *app) generations(args []string) error {

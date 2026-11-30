@@ -27,9 +27,10 @@ import (
 	"github.com/tallesborges/zdx/apps/gateway/internal/telegram"
 )
 
-// realRust is one isolated `zdx engine serve` with a scripted mock
-// provider, plus the Go bot wired to it: handler, presenter, delivery, and
-// the renderer bridge. Telegram is the fake Bot API.
+// realRust is one isolated engine service (the Go coordinator with a real
+// zdx runner) with a scripted mock provider, plus the Go bot wired to it:
+// handler, presenter, delivery, and the renderer bridge. Telegram is the
+// fake Bot API.
 type realRust struct {
 	t       *testing.T
 	home    string
@@ -50,9 +51,6 @@ type realRust struct {
 	killService func()
 	// holds: the binary has hold_tokens (Rust holds v7.2).
 	holds bool
-	// chatTurns is the `[engine] chat_turns` this run asks for
-	// (sandbox.RustChatTurnsEnv); "" keeps the binary's default.
-	chatTurns string
 	// coordinator is the zdx-go whose Go coordinator serves the socket
 	// (sandbox.CoordinatorEnv), running turns through the zdx binary.
 	coordinator string
@@ -103,7 +101,6 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	root := t.TempDir()
 	r := &realRust{t: t, home: home, root: root, logPath: filepath.Join(home, "service.log"), stopBridge: func() {}}
 	r.runner = bin
-	r.chatTurns = sandbox.RustChatTurns(t)
 	r.coordinator = sandbox.Coordinator(t)
 	r.writeHomeConfig("")
 
@@ -120,10 +117,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 
 	r.serve = func() (func(), func()) {
 		logFile, _ := os.OpenFile(r.logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		cmd := exec.Command(r.runner, "--root", root, "engine", "serve")
-		if r.coordinator != "" {
-			cmd = exec.Command(r.coordinator, "coordinator", "--root", root, "serve", "--runner", r.runner)
-		}
+		cmd := exec.Command(r.coordinator, "coordinator", "--root", root, "serve", "--runner", r.runner)
 		cmd.Dir = root
 		cmd.Env = childEnv(os.Environ(), home, "ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL="+provider.URL)
 		cmd.Stdout, cmd.Stderr = logFile, logFile
@@ -151,19 +145,12 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	}
 	r.stopService, r.killService = r.serve()
 	t.Cleanup(func() { r.stopService() })
-	if r.coordinator != "" && !strings.Contains(r.log(), "zdx-go coordinator: serving") {
+	if !strings.Contains(r.log(), "zdx-go coordinator: serving") {
 		t.Fatalf("the Go coordinator does not serve the socket:\n%s", r.log())
-	}
-	if r.chatTurns == "child" && !r.eventually(func() bool { return childRunnerStarted.MatchString(r.infoLog()) }) {
-		sandbox.RustFeatureMissing(t, "the binary does not report chat_turns=Child at start: it ignores [engine] chat_turns, so every turn would run in the service")
 	}
 	socket := engine.SocketPath(home)
 	r.eng = engine.NewClient(socket)
-	needed := append(realCaps, engine.CapRerun)
-	if r.coordinator != "" {
-		// The coordinator must hold the delivery too.
-		needed = append(needed, engine.CapHoldTokens)
-	}
+	needed := append(realCaps, engine.CapRerun, engine.CapHoldTokens)
 	if err := r.eng.RequireAll(context.Background(), needed...); err != nil {
 		t.Fatalf("stale binary %s (rebuild it): %v", bin, err)
 	}
@@ -197,7 +184,7 @@ func startRealRust(t *testing.T, reply providerReply) *realRust {
 	}
 	r.h = &Handler{
 		Telegram: client, Engine: r.eng, Resolver: ServiceResolver{Engine: r.eng}, Composer: r.eng,
-		Turns: r.turns(), Queues: NewTopicQueues(context.Background()), Presenter: pres, Acks: acks,
+		Turns: r.eng, Queues: NewTopicQueues(context.Background()), Presenter: pres, Acks: acks,
 		Artifacts: UnavailableArtifacts{}, ThreadOps: r.eng, RootForChat: func(int64) string { return root }, Log: quiet,
 		TurnReady: ready, Replay: r.holds,
 	}
@@ -276,30 +263,19 @@ func (r *realRust) crashAndRestartService() {
 	r.stopService, r.killService = r.serve()
 }
 
-// writeHomeConfig writes the temp home's config.toml: the run's
-// `[engine] chat_turns`, then body. Nothing is written when both are empty.
+// writeHomeConfig writes the temp home's config.toml: the coordinator's
+// model, then body. Nothing is written when both are empty.
 func (r *realRust) writeHomeConfig(body string) {
 	r.t.Helper()
-	cfg := ""
-	if r.chatTurns != "" {
-		cfg = fmt.Sprintf("[engine]\nchat_turns = %q\n", r.chatTurns)
-	}
-	if r.coordinator != "" {
-		// The coordinator takes no model in a submit: the config sets it.
-		cfg = fmt.Sprintf("model = %q\n", mockModel)
-	}
-	cfg += body
-	if cfg == "" {
-		return
-	}
+	// The coordinator takes no model in a submit: the config sets it.
+	cfg := fmt.Sprintf("model = %q\n", mockModel) + body
 	if err := os.WriteFile(filepath.Join(r.home, "config.toml"), []byte(cfg), 0o600); err != nil {
 		r.t.Fatal(err)
 	}
 }
 
 var (
-	ansiCodes          = regexp.MustCompile(`\x1b\[[0-9;]*m`)
-	childRunnerStarted = regexp.MustCompile(`Engine service started.*chat_turns=Child`)
+	ansiCodes = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 )
 
 // infoLog is the service's info log, without terminal colors: the daily
@@ -328,47 +304,14 @@ func (r *realRust) eventually(pred func() bool) bool {
 	return true
 }
 
-// childTurns counts the turns of threadID the service ran in a child
-// process (the pilot logs one line per child turn).
-func (r *realRust) childTurns(threadID string) int {
-	thread := regexp.MustCompile(`thread=` + regexp.QuoteMeta(threadID) + `(\s|$)`)
-	n := 0
-	for _, line := range strings.Split(r.infoLog(), "\n") {
-		if strings.Contains(line, "Chat turn runs in a child process") && thread.MatchString(line) {
-			n++
-		}
-	}
-	return n
-}
-
-// requireRunner proves where threadID's turns ran: with chat_turns =
-// "child" every one of them in a child process, else none. A child-mode run
-// whose turns silently stayed in the service fails here.
+// requireRunner proves where threadID's turns ran: in a Go coordinator run,
+// every one of them through the coordinator's Rust runner. The Rust engine
+// service runs every turn in process, so there is nothing to prove there.
 func (r *realRust) requireRunner(threadID string, turns int) {
 	r.t.Helper()
-	if r.coordinator != "" {
-		r.eventually(func() bool { return r.coordinatorTurns(threadID) >= turns })
-		if got := r.coordinatorTurns(threadID); got != turns {
-			r.t.Fatalf("coordinator: %d of %d turns of %s ran through the Go coordinator's runner", got, turns, threadID)
-		}
-		if got := r.childTurns(threadID); got != 0 {
-			r.t.Fatalf("%d turns of %s ran in a Rust service's child process under a Go coordinator run", got, threadID)
-		}
-		return
-	}
-	if r.chatTurns == "child" {
-		r.eventually(func() bool { return r.childTurns(threadID) >= turns })
-		if got := r.childTurns(threadID); got != turns {
-			r.t.Fatalf("chat_turns=child: %d of %d turns of %s ran in a child process; the rest ran in the service, so this run proves nothing about child turns", got, turns, threadID)
-		}
-		r.waitFor("no chat turn files left", 10*time.Second, func() bool {
-			entries, err := os.ReadDir(filepath.Join(r.home, "run", "chat-turns"))
-			return err != nil || len(entries) == 0
-		})
-		return
-	}
-	if got := r.childTurns(threadID); got != 0 {
-		r.t.Fatalf("%d turns of %s ran in a child process, but the run asks for chat_turns=%q", got, threadID, r.chatTurns)
+	r.eventually(func() bool { return r.coordinatorTurns(threadID) >= turns })
+	if got := r.coordinatorTurns(threadID); got != turns {
+		r.t.Fatalf("coordinator: %d of %d turns of %s ran through the Go coordinator's runner", got, turns, threadID)
 	}
 }
 
@@ -377,15 +320,6 @@ func (r *realRust) requireRunner(threadID string, turns int) {
 func (r *realRust) coordinatorTurns(threadID string) int {
 	data, _ := os.ReadFile(r.logPath)
 	return strings.Count(string(data), " of thread "+threadID+" runs in a Rust runner ")
-}
-
-// turns is how the handler submits: with the mock model pinned on a Rust
-// service; a coordinator gets it from the config.
-func (r *realRust) turns() Turns {
-	if r.coordinator != "" {
-		return r.eng
-	}
-	return pinnedModel{r.eng}
 }
 
 // startBridge runs a renderer bridge until stopBridge.

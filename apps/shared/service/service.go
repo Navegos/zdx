@@ -1,6 +1,6 @@
 // Package service owns the launchd lifecycle of the long-lived ZDX
 // services: `bot` (the Go gateway), `scheduler` (`zdx jobs scheduler`), and
-// `engine` (`zdx engine serve`). It is the one implementation of `zdx
+// `engine` (the Go coordinator, `zdx engine launch`). It is the one implementation of `zdx
 // service` (docs/SPEC.md `zdx service ...`): status, logs, install and
 // uninstall with plist rendering, start, stop, restart with the guard that
 // refuses to drop work, and the queued restart the bot performs.

@@ -425,8 +425,7 @@ fn test_local_threads_without_an_index_say_so() {
 /// Opt-in: `zdx service` execs `zdx-go`, so this needs `ZDX_GO_TEST_BIN`.
 #[test]
 fn test_service_status_observe_keeps_a_stale_pid_file() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let h = seeded();

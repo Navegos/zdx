@@ -26,15 +26,19 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/protocol"
 )
 
-// The rehearsal of the engine's switch to the Go coordinator and back runs
-// real prebuilt binaries of one build (never built here) under procLaunchd
-// on temp homes: RehearsalZdxEnv is its zdx (the launcher, the Rust engine
-// service, and the runner), RehearsalZdxGoEnv its zdx-go. Unset skips; with
+// The rehearsal of the engine's upgrade from an older build with the Rust
+// engine service to this build's Go coordinator, and of the rollback to that
+// older build, runs real prebuilt binaries (never built here) under
+// procLaunchd on temp homes: RehearsalZdxEnv and RehearsalZdxGoEnv are this
+// build's pair, RehearsalOldZdxEnv and RehearsalOldZdxGoEnv a retained older
+// pair whose zdx still has `engine serve`. Unset skips; with
 // RehearsalStrictEnv set a skip fails.
 const (
-	RehearsalZdxEnv    = "ZDX_SHARED_TEST_RUNNER"
-	RehearsalZdxGoEnv  = "ZDX_SHARED_TEST_ZDX_GO"
-	RehearsalStrictEnv = "ZDX_SHARED_TEST_STRICT"
+	RehearsalZdxEnv      = "ZDX_SHARED_TEST_RUNNER"
+	RehearsalZdxGoEnv    = "ZDX_SHARED_TEST_ZDX_GO"
+	RehearsalOldZdxEnv   = "ZDX_SHARED_TEST_ROLLBACK_ZDX"
+	RehearsalOldZdxGoEnv = "ZDX_SHARED_TEST_ROLLBACK_ZDX_GO"
+	RehearsalStrictEnv   = "ZDX_SHARED_TEST_STRICT"
 )
 
 // procLaunchd is a launchd that runs jobs: bootstrap starts a plist's
@@ -333,11 +337,12 @@ data: {"type":"message_stop"}
 `
 }
 
-func rehearsalBinaries(t *testing.T) (zdx, zdxGo string) {
+func rehearsalBinaries(t *testing.T) (zdx, zdxGo, oldZdx, oldZdxGo string) {
 	t.Helper()
 	zdx, zdxGo = os.Getenv(RehearsalZdxEnv), os.Getenv(RehearsalZdxGoEnv)
-	if zdx == "" || zdxGo == "" {
-		why := RehearsalZdxEnv + " and " + RehearsalZdxGoEnv + " not set"
+	oldZdx, oldZdxGo = os.Getenv(RehearsalOldZdxEnv), os.Getenv(RehearsalOldZdxGoEnv)
+	if zdx == "" || zdxGo == "" || oldZdx == "" || oldZdxGo == "" {
+		why := RehearsalZdxEnv + ", " + RehearsalZdxGoEnv + ", " + RehearsalOldZdxEnv + ", and " + RehearsalOldZdxGoEnv + " not set"
 		if os.Getenv(RehearsalStrictEnv) != "" {
 			t.Fatal(why)
 		}
@@ -346,7 +351,18 @@ func rehearsalBinaries(t *testing.T) (zdx, zdxGo string) {
 	if _, err := os.Stat("/bin/zsh"); err != nil {
 		t.Skip("the plists run /bin/zsh")
 	}
-	return zdx, zdxGo
+	return zdx, zdxGo, oldZdx, oldZdxGo
+}
+
+// installByRename puts src at dst as `just install` does: a temp name,
+// then a rename, never a write into a binary that may be running.
+func installByRename(t *testing.T, src, dst string) {
+	t.Helper()
+	tmp := filepath.Join(filepath.Dir(dst), "."+filepath.Base(dst)+".new")
+	copyExe(t, src, tmp)
+	if err := os.Rename(tmp, dst); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func copyExe(t *testing.T, src, dst string) {
@@ -470,15 +486,17 @@ func parentOf(pid int) int {
 	return n
 }
 
-// TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack is the offline
-// rehearsal of the same-home switch: the Rust engine service, a turn in
-// flight that refuses the switch, the switch to generation A through the
-// launcher, turns on the same thread, an engine that cannot start twice,
-// a crash restart, an upgrade to B with a restart, a generation rollback,
-// prune, and the rollback to the Rust engine service, which still answers
-// the thread with every earlier turn in it.
-func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
-	zdx, zdxGo := rehearsalBinaries(t)
+// TestRehearseTheUpgradeFromTheRustEngineAndTheRollback is the offline
+// rehearsal of moving an installed older build (its Rust engine service and
+// its plist) to this build, and back: an older install answers a turn; a
+// restart with no current generation changes nothing; a turn in flight
+// refuses the reinstall; a restart adopts the legacy plist onto generation A
+// through the launcher; one engine per home; a crash restart; an upgrade to
+// B and a generation rollback; prune; then the full rollback restores the
+// older binaries and their plist by hand, and the older Rust engine service
+// answers the same thread, which holds every turn once, in order.
+func TestRehearseTheUpgradeFromTheRustEngineAndTheRollback(t *testing.T) {
+	zdx, zdxGo, oldZdx, oldZdxGo := rehearsalBinaries(t)
 	dir, err := os.MkdirTemp("", "r")
 	if err != nil {
 		t.Fatal(err)
@@ -493,39 +511,52 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 	model := newMockModel(t)
 	r := &rehearsal{t: t, h: h, l: l, model: model, root: filepath.Join(dir, "root"), gens: h.DefaultGenerations(),
 		program: h.DefaultProgram()}
-	for _, d := range []string{r.root, h.runPath("")} {
+	for _, d := range []string{r.root, h.runPath(""), h.logsDir()} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
-	copyExe(t, zdx, h.DefaultProgram())
-	copyExe(t, zdxGo, h.DefaultGoProgram())
 	// The provider key comes from ~/.zshenv, as on the host.
 	write(t, filepath.Join(home, ".zshenv"), "export ANTHROPIC_API_KEY=test-api-key\nexport ANTHROPIC_BASE_URL="+model.srv.URL+"\n")
 	write(t, filepath.Join(h.ZdxHome, "config.toml"), "model = \"anthropic:claude-sonnet-5\"\ntitle_model = \"anthropic:claude-sonnet-5\"\n")
 	r.env = []string{"PATH=/usr/bin:/bin", "HOME=" + home, "TMPDIR=" + os.TempDir(), "ZDX_HOME=" + h.ZdxHome}
 	thread := chat.NewThreadID()
 
-	// 1. The Rust engine service, as installed today.
-	if _, err := h.Install(Engine, r.program, r.root); err != nil {
+	// 1. The older install: its binaries and its Rust engine plist, as its
+	// own `zdx service install` wrote it; the operator keeps a copy of all
+	// three for the rollback.
+	installByRename(t, oldZdx, h.DefaultProgram())
+	installByRename(t, oldZdxGo, h.DefaultGoProgram())
+	legacy := legacyRustEnginePlist(h, r.program, r.root)
+	write(t, h.PlistPath(Engine), legacy)
+	kept := filepath.Join(dir, "kept")
+	copyExe(t, h.DefaultProgram(), filepath.Join(kept, "zdx"))
+	copyExe(t, h.DefaultGoProgram(), filepath.Join(kept, "zdx-go"))
+	if err := l.Run("bootstrap", h.domainTarget(), h.PlistPath(Engine)); err != nil {
 		t.Fatal(err)
 	}
 	r.waitEngine(0)
 	rustPID, exe, job := r.engine()
 	if exe != r.program || job != r.program || h.RunningGeneration(r.gens) != "" {
-		t.Fatalf("the Rust engine runs %s (job %s)", exe, job)
+		t.Fatalf("the older Rust engine runs %s (job %s)", exe, job)
 	}
 	r.mustSend(thread, "first", "ANSWER-1")
 
-	// 2. Nothing to switch to: no generation is current yet.
-	if _, err := h.InstallCoordinator(r.program, r.root, r.gens, false); err == nil {
-		t.Fatal("a switch without a current generation was accepted")
+	// 2. This build installed; nothing to run yet: a restart finds the
+	// legacy plist outdated but changes nothing without a generation.
+	installByRename(t, zdx, h.DefaultProgram())
+	installByRename(t, zdxGo, h.DefaultGoProgram())
+	if _, err := h.Restart([]Service{Engine}, false); err == nil || !strings.Contains(err.Error(), "not changed") {
+		t.Fatalf("a restart without a current generation: %v", err)
+	}
+	if b, _ := os.ReadFile(h.PlistPath(Engine)); string(b) != legacy {
+		t.Fatal("a refused restart rewrote the plist")
 	}
 	if pid, _, _ := r.engine(); pid != rustPID {
-		t.Fatal("a refused switch changed the engine")
+		t.Fatal("a refused restart changed the engine")
 	}
 
-	// 3. Two generations of the same build; staging changes nothing.
+	// 3. Two generations of this build; staging changes nothing.
 	for _, id := range []string{"A", "B"} {
 		if _, err := h.Stage(StageOptions{Generations: r.gens, ID: id, Zdx: zdx, ZdxGo: zdxGo}); err != nil {
 			t.Fatal(err)
@@ -541,7 +572,7 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 4. A turn in flight refuses the switch; nothing changes.
+	// 4. A turn in flight refuses the reinstall; nothing changes.
 	release, started := model.holdAnswer(2)
 	sent := make(chan error, 1)
 	go func() { _, err := r.send(thread, "second"); sent <- err }()
@@ -550,13 +581,13 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 	case <-time.After(60 * time.Second):
 		t.Fatalf("the second turn did not reach the model\n%s", r.logs())
 	}
-	_, err = h.InstallCoordinator(r.program, r.root, r.gens, false)
+	_, err = h.Restart([]Service{Engine}, false)
 	var blocked *Blocked
 	if !errors.As(err, &blocked) {
-		t.Fatalf("a switch during a turn: %v", err)
+		t.Fatalf("a restart during a turn: %v", err)
 	}
-	if l, _ := h.InstalledLaunch(Engine); l.Generations != "" {
-		t.Fatal("a refused switch rewrote the plist")
+	if b, _ := os.ReadFile(h.PlistPath(Engine)); string(b) != legacy {
+		t.Fatal("a refused restart rewrote the plist")
 	}
 	release()
 	if err := <-sent; err != nil {
@@ -566,42 +597,42 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 		t.Fatal("the held turn was not saved")
 	}
 
-	// 5. The switch: the launcher stays the job, generation A's coordinator
-	// is its child, and the same thread goes on.
+	// 5. The adoption: a restart installs the Go coordinator in place of the
+	// legacy plist; the launcher stays the job, generation A's coordinator is
+	// its child, and the same thread goes on.
 	before := r.thread(thread)
-	msg, err := h.InstallCoordinator(r.program, r.root, r.gens, false)
+	lines, err := h.Restart([]Service{Engine}, false)
 	if err != nil {
-		t.Fatalf("switch: %v\n%s", err, r.logs())
+		t.Fatalf("adoption: %v\n%s", err, r.logs())
 	}
-	t.Log(msg)
+	t.Log(lines)
+	r.waitEngine(rustPID)
 	coordPID, exe, job := r.engine()
 	genA := filepath.Join(r.gens, "generations", "A")
 	if exe != filepath.Join(genA, "zdx-go") || job != r.program {
-		t.Fatalf("after the switch the engine runs %s under job %s", exe, job)
+		t.Fatalf("after the adoption the engine runs %s under job %s", exe, job)
 	}
 	if parentOf(coordPID) != l.mainPID(r.engineTarget()) {
 		t.Fatal("the coordinator is not the launcher's child")
-	}
-	if g := h.RunningGeneration(r.gens); g != "A" {
-		t.Fatalf("running generation %q", g)
 	}
 	if !h.Report().Services[2].Coordinator.equal(CoordinatorStatus{Current: "A", Generations: r.gens, Running: "A"}) {
 		t.Fatalf("status: %+v", h.Report().Services[2].Coordinator)
 	}
 	if after := r.thread(thread); after != before {
-		t.Fatal("the switch changed the thread")
+		t.Fatal("the adoption changed the thread")
 	}
 	r.mustSend(thread, "third", "ANSWER-3")
 	if !strings.HasPrefix(r.thread(thread), before) {
 		t.Fatal("the coordinator's turn rewrote earlier lines")
 	}
 
-	// 6. One engine per home: neither engine starts beside it.
+	// 6. One engine per home: neither another coordinator nor the older
+	// Rust engine service starts beside it.
 	for _, c := range []struct {
 		argv []string
 		why  string
 	}{
-		{[]string{r.program, "--root", r.root, "engine", "serve"}, "engine is already running (PID " + strconv.Itoa(coordPID) + ")"},
+		{[]string{filepath.Join(kept, "zdx"), "--root", r.root, "engine", "serve"}, "engine is already running (PID " + strconv.Itoa(coordPID) + ")"},
 		{[]string{filepath.Join(genA, "zdx-go"), "coordinator", "--root", r.root, "serve", "--runner", filepath.Join(genA, "zdx")},
 			"another zdx-go coordinator serves this home"},
 	} {
@@ -659,7 +690,7 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 		t.Fatalf("after the restart the generation is %q\n%s", g, r.logs())
 	}
 	if l, _ := h.InstalledLaunch(Engine); l.Generations != r.gens || l.IsOutdated(Engine) {
-		t.Fatal("the restart changed the engine's mode")
+		t.Fatal("the restart changed the engine's install root")
 	}
 	r.mustSend(thread, "fifth", "ANSWER-5")
 
@@ -682,17 +713,24 @@ func TestRehearseTheEngineSwitchToTheGoCoordinatorAndBack(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 10. Rollback to the Rust engine service; it answers the same thread,
-	// which holds every turn of both engines once, in order.
-	if _, err := h.InstallEngine(r.program, r.root, "", false); err != nil {
-		t.Fatalf("rollback: %v\n%s", err, r.logs())
+	// 10. The full rollback, by hand, as the runbook does it: stop the
+	// engine job, put the kept older binaries and their plist back, start
+	// it. The older Rust engine service answers the same thread, which holds
+	// every turn of both builds once, in order.
+	if err := l.Run("bootout", h.serviceTarget(Engine)); err != nil {
+		t.Fatal(err)
 	}
+	h.waitUntilUnloaded(Engine)
+	installByRename(t, filepath.Join(kept, "zdx"), h.DefaultProgram())
+	installByRename(t, filepath.Join(kept, "zdx-go"), h.DefaultGoProgram())
+	write(t, h.PlistPath(Engine), legacy)
+	if err := l.Run("bootstrap", h.domainTarget(), h.PlistPath(Engine)); err != nil {
+		t.Fatal(err)
+	}
+	r.waitEngine(coordPID)
 	pid, exe, job := r.engine()
 	if pid == coordPID || exe != r.program || job != r.program || h.RunningGeneration(r.gens) != "" {
 		t.Fatalf("after the rollback the engine runs %s (job %s)", exe, job)
-	}
-	if h.Report().Services[2].Coordinator != nil {
-		t.Fatal("the Rust engine reports a coordinator")
 	}
 	r.mustSend(thread, "sixth", "ANSWER-6")
 	saved := r.thread(thread)

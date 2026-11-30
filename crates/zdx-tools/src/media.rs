@@ -438,12 +438,21 @@ pub fn marks(
 }
 
 /// Whether tests may run the real helper: `ZDX_GO` names a built `zdx-go`
-/// (`just test` sets it). Tests that need pixels return early without it,
-/// so the Rust build and `cargo test` need no Go.
+/// (`just test-go` sets it). Tests that need pixels return early without it,
+/// so the Rust build and `cargo test` need no Go, unless
+/// `ZDX_GO_TEST_REQUIRED` is set (`just test-go`, `just ci`): then a missing
+/// helper fails the test, so a gate never passes by skipping it.
+///
+/// # Panics
+/// When the helper is missing and `ZDX_GO_TEST_REQUIRED` is set.
 #[must_use]
 pub fn helper_for_tests() -> bool {
     let available = std::env::var_os(PROGRAM_ENV).is_some() && program().is_ok();
     if !available {
+        assert!(
+            std::env::var_os("ZDX_GO_TEST_REQUIRED").is_none_or(|v| v.is_empty()),
+            "{PROGRAM_ENV} does not name a built zdx-go (ZDX_GO_TEST_REQUIRED is set)"
+        );
         eprintln!("skipped: set {PROGRAM_ENV} to a built zdx-go to run image tests");
     }
     available

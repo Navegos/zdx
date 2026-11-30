@@ -22,9 +22,8 @@ const voiceTopic = int64(7)
 
 const voiceThread = "telegram--100-topic-7"
 
-// A voice note, end to end through the engine socket (the Rust service or
-// the Go coordinator, whose runner answers transcribe_audio with Rust's
-// own function), with transcription configured in the chat root against a
+// A voice note, end to end through the engine socket (the Go coordinator,
+// whose runner answers transcribe_audio with Rust's own function), with transcription configured in the chat root against a
 // mock OpenAI-compatible endpoint and synthetic audio:
 //   - the transcript reaches the turn's model request once and is saved
 //     once in the user's message, after one transcription request; the
@@ -206,10 +205,8 @@ func TestRealRustVoiceNoteEndToEnd(t *testing.T) {
 	}
 	r.requireSentIn("TEXT-ANSWER", -100, voiceTopic)
 	r.requireRunner(voiceThread, 4)
-	if r.coordinator != "" {
-		if all := strings.Count(r.log(), " runs in a Rust runner "); all != 4 {
-			t.Fatalf("the four turns are the coordinator's only turns: %d\n%s", all, r.log())
-		}
+	if all := strings.Count(r.log(), " runs in a Rust runner "); all != 4 {
+		t.Fatalf("the four turns are the coordinator's only turns: %d\n%s", all, r.log())
 	}
 	for _, c := range r.tg.of("sendMessage") {
 		if c.body["message_thread_id"] != float64(voiceTopic) {

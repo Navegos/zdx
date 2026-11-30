@@ -7,18 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
 )
-
-// coordinatorUnserved are the service capabilities the Go coordinator does
-// not serve yet: against it, preflight must name exactly these, so the
-// gateway refuses it until they are served.
-var coordinatorUnserved = []string{}
 
 func sendTo(chat float64, prefix string) func(flowCall) bool {
 	return func(c flowCall) bool {
@@ -27,12 +21,9 @@ func sendTo(chat float64, prefix string) func(flowCall) bool {
 }
 
 // The engine operations of /new, the chat default model, /btw, and the Git
-// routes' thread_root through the whole gateway, on either service: the
-// Rust engine service, or (sandbox.CoordinatorEnv) the Go coordinator with
-// that zdx as its runner. The same checks pass on both, so the
-// coordinator's answers are the service's. Preflight is ready against the
-// Rust service and names exactly coordinatorUnserved against the
-// coordinator. A recap whose helper model fails shows the helper's error.
+// routes' thread_root through the whole gateway, on the Go coordinator
+// (sandbox.CoordinatorEnv) with a real zdx as its runner. Preflight is
+// ready. A recap whose helper model fails shows the helper's error.
 // No step uses an operation the coordinator does not serve.
 func TestRealGatewayEngineOps(t *testing.T) {
 	// Every helper model is the mock's: nothing may pick a default
@@ -48,9 +39,8 @@ func TestRealGatewayEngineOps(t *testing.T) {
 	t.Run("preflight", func(t *testing.T) {
 		env := []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + g.home, "ZDX_HOME=" + g.home}
 		r := Preflight(ctx, PreflightOptions{Home: g.home, Root: g.root, Zdx: os.Getenv("ZDX_GATEWAY_RUST_ZDX"), Env: env})
-		want := g.unserved()
-		if r.Ready != (len(want) == 0) || !slices.Equal(r.Problems, want) || len(r.Warnings) != 0 {
-			t.Fatalf("preflight %+v, want problems %q", r, want)
+		if !r.Ready || len(r.Problems) != 0 || len(r.Warnings) != 0 {
+			t.Fatalf("preflight %+v, want ready", r)
 		}
 	})
 
@@ -212,10 +202,8 @@ func TestRealGatewayEngineOps(t *testing.T) {
 		g.waitSettled(thread)
 	})
 
-	if g.coordinator {
-		b, _ := os.ReadFile(g.logPath)
-		if !strings.Contains(string(b), "zdx-go coordinator: serving") || !strings.Contains(string(b), "runs in a Rust runner") {
-			t.Fatalf("the Go coordinator did not serve these turns:\n%s", b)
-		}
+	b, _ := os.ReadFile(g.logPath)
+	if !strings.Contains(string(b), "zdx-go coordinator: serving") || !strings.Contains(string(b), "runs in a Rust runner") {
+		t.Fatalf("the Go coordinator did not serve these turns:\n%s", b)
 	}
 }

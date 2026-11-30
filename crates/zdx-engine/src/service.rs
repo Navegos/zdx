@@ -15,10 +15,6 @@ use anyhow::{Context, Result, bail};
 use crate::config::paths;
 use crate::pidfile::{self, ServiceStatus};
 
-/// Environment variable set in the generated plists so a launchd-started
-/// service knows it is supervised (see the bot's `/restart` gate).
-pub const SUPERVISOR_ENV: &str = "ZDX_SERVICE_SUPERVISOR";
-
 /// A ZDX service that can run under launchd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Service {
@@ -26,7 +22,7 @@ pub enum Service {
     /// Runs scheduled jobs (`zdx jobs scheduler`).
     Scheduler,
     /// Runs every turn of persistent-profile threads and their workers, and
-    /// answers views (`zdx engine serve`).
+    /// answers views: the Go coordinator, started by `zdx engine launch`.
     Engine,
 }
 

@@ -79,7 +79,7 @@ func (c *Client) dial(ctx context.Context) (net.Conn, error) {
 	conn, err := d.DialContext(ctx, "unix", c.Socket)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOENT) || errors.Is(err, syscall.ECONNREFUSED) {
-			return nil, fmt.Errorf("%w (no listener at %s); start it with `zdx service start engine` or `zdx engine serve`", ErrNotRunning, c.Socket)
+			return nil, fmt.Errorf("%w (no listener at %s); start it with `zdx service start engine`", ErrNotRunning, c.Socket)
 		}
 		if errors.Is(err, syscall.EINVAL) && len(c.Socket) > 100 {
 			return nil, fmt.Errorf("connect to %s: %w (the path is %d bytes; Unix socket paths are limited to about 104)", c.Socket, err, len(c.Socket))

@@ -20,7 +20,7 @@ IFS= read -r line
 printf '%s\n' "$line" >> "$DIR/ops"
 printf '%s\n' "$*" >> "$DIR/opargs"
 case "$line" in
-*coordinator_open_profile_thread*) echo '{"reply":"thread_opened","thread_id":"orc-1"}';;
+*coordinator_open_profile_thread*) echo '{"reply":"thread_opened","thread_id":"orc-1","profile":"orchestrator"}';;
 *coordinator_thread_control*) echo '{"reply":"thread_control","output":{"ok":true,"data":{"ran":true}},"created":null}';;
 *) echo '{"reply":"error","message":"unexpected"}';;
 esac
@@ -118,6 +118,30 @@ printf '%s\n' '` + finishedLine + `' '"persisted"'
 	if len(replies) != 2 || !strings.Contains(replies[0], `"id":1`) || !strings.Contains(replies[0], `"ran":true`) ||
 		!strings.Contains(replies[1], `"id":2`) || !strings.Contains(replies[1], "not_served") {
 		t.Fatalf("one answer per call, the unserved one refused: %q", replies)
+	}
+}
+
+// Status names the profile the runner opened a thread with, and null for
+// a thread this server did not open as a profile thread.
+func TestServerStatusNamesTheProfileItOpened(t *testing.T) {
+	f := newFixture(t)
+	runner := f.runner(threadOpCase + helloAndGo + `printf '%s\n' '` + finishedLine + `' '"persisted"'
+`)
+	served(t, f, runner, []string{"PATH=/usr/bin:/bin"})
+	followProfile(t, f.home, f.root, nil)
+	profileOf := func(thread string) any {
+		report, _ := raw(t, f.home, `{"op":"status","thread_id":"`+thread+`"}`)["report"].(map[string]any)
+		threads, _ := report["threads"].([]any)
+		if len(threads) != 1 {
+			t.Fatalf("status of %s: %v", thread, report)
+		}
+		return threads[0].(map[string]any)["profile"]
+	}
+	if got := profileOf("orc-1"); got != "orchestrator" {
+		t.Fatalf("profile of the opened thread: %v", got)
+	}
+	if got := profileOf("plain-1"); got != nil {
+		t.Fatalf("profile of a thread not opened as one: %v", got)
 	}
 }
 

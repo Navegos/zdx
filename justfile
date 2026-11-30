@@ -41,9 +41,10 @@ git *ARGS: go-build-dev
 bot *ARGS: go-build
     ZDX_GO="{{go_bin}}" cargo run -p zdx -- bot {{ARGS}}
 
-# Run the engine service (orchestrator topics in the bot need it)
-engine:
-    cargo run -p zdx -- engine serve
+# Run the engine service from this checkout: the Go coordinator with this checkout's zdx as its runner (orchestrator topics in the bot need it)
+engine: go-build-dev
+    cargo build -p zdx --bin zdx
+    "{{go_bin}}" coordinator serve --runner "{{justfile_directory()}}/target/debug/zdx"
 
 # Run jobs commands from this checkout (`zdx jobs` execs zdx-go jobs; pass extra args: just jobs list)
 jobs *ARGS: go-build-dev
@@ -51,8 +52,8 @@ jobs *ARGS: go-build-dev
 
 # ─── Quality ──────────────────────────────────────
 
-# Full local CI (lint + test) — use before pushing
-ci: lint test
+# Full local CI (lint + test-go) — use before pushing; needs Go
+ci: lint test-go
 
 # Fast inner-loop check — single cargo mode (clippy), default features, lib+bins only
 ci-fast: fmt
@@ -74,18 +75,13 @@ install-hooks:
 clippy:
     cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-# Run tests (skips doctests: there are none, and building them costs ~15s)
+# Run tests (skips doctests: there are none, and building them costs ~15s). The tests that run a Go program (the engine service included) skip without ZDX_GO_TEST_BIN; `test-go` runs them
 test:
-    #!/usr/bin/env bash
-    set -euo pipefail
-    # Image tests need the Go media helper; without Go they return early.
-    if command -v go >/dev/null; then
-        apps/build.sh --no-web >/dev/null
-        export ZDX_GO="$PWD/apps/bin/zdx-go"
-    else
-        echo "go not found: image tests are skipped"
-    fi
     cargo test --workspace --lib --bins --tests
+
+# `test` with the tests that run a Go program, on this checkout's zdx-go (built once, without the Mini App); a missing binary fails them instead of skipping
+test-go: go-build-dev
+    ZDX_GO="{{go_bin}}" ZDX_GO_TEST_BIN="{{go_bin}}" ZDX_GO_TEST_REQUIRED=1 cargo test --workspace --lib --bins --tests
 
 # ─── Xtask ────────────────────────────────────────
 
@@ -183,15 +179,20 @@ install: build-release
     ~/.local/bin/zdx threads reindex
 
 # `zdx` is installed last: the new `zdx` execs zdx-go (a scheduled job runs `zdx jobs run`), so it must be in place first, and a failed build leaves the old `zdx`
-# Build and install zdx-go, then zdx, then restart the launchd services
-deploy: build-release go-install install
+# Build and install zdx-go, then zdx, stage and select them as the engine's generation, then restart the launchd services
+deploy: build-release go-install install generation-install
     ~/.local/bin/zdx service restart all
 
 # Same install order as `deploy`, and queue the restart until agent runs, workers, and orchestrator updates are done
-safe-deploy: build-release go-install install
+safe-deploy: build-release go-install install generation-install
     ~/.local/bin/zdx service restart all --queue
 
-# Opt-in, changes no service: stage this checkout's release pair as an engine generation of the Go coordinator in ~/.local/lib/zdx (`zdx service generations`; switch with `use`, then `zdx service install engine --engine coordinator` or a restart)
+# Stage the installed, signed pair (~/.local/bin) as an engine generation of the Go coordinator in ~/.local/lib/zdx and make it current; the running engine keeps its own until it restarts. No new signature: the bytes are the installed ones.
+generation-install ID=`echo "$(git rev-parse --short=12 HEAD)-$(date +%Y%m%d%H%M%S)"`:
+    ~/.local/bin/zdx-go service generations stage --id "{{ ID }}" --zdx ~/.local/bin/zdx --zdx-go ~/.local/bin/zdx-go
+    ~/.local/bin/zdx-go service generations use "{{ ID }}"
+
+# Opt-in, changes no service: stage this checkout's release pair (zdx-go without the Mini App) as an engine generation in ~/.local/lib/zdx; `zdx service generations use ID`, then `zdx service restart engine`, switches
 generation-stage ID=`echo "$(git rev-parse --short=12 HEAD)-$(date +%Y%m%d%H%M%S)"`: build-release
     apps/build.sh --no-web "{{ justfile_directory() }}/target/release/zdx-go"
     "{{ justfile_directory() }}/target/release/zdx-go" service generations stage --id "{{ ID }}" --zdx "{{ justfile_directory() }}/target/release/zdx" --zdx-go "{{ justfile_directory() }}/target/release/zdx-go" {{ if codesign_id != "" { "--sign '" + codesign_id + "'" } else { "" } }}

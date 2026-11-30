@@ -29,7 +29,7 @@ func (r *realRust) followRaw(text string, replay bool) (sub *engine.Submission, 
 	ctx, cancel := context.WithCancel(context.Background())
 	r.t.Cleanup(cancel)
 	thread, topic := realThread, int64(5)
-	sub, err := r.turns().SubmitOrdinary(ctx, engine.Submit{
+	sub, err := r.eng.SubmitOrdinary(ctx, engine.Submit{
 		ThreadID: &thread, Root: r.root, Route: &engine.Route{Chat: -100, Topic: &topic},
 		Text: text, Delivery: engine.DeliveryQueue, Replay: replay,
 	})
@@ -203,13 +203,9 @@ func TestRealRustHoldsRendererLossBeforePending(t *testing.T) {
 	r.requireHolds()
 	r.stopBridge()
 	first, _ := r.rawRenderer(true)
-	thread, topic, model := realThread, int64(5), mockModel
-	pin := &model
-	if r.coordinator != "" {
-		pin = nil // the coordinator's config sets the model
-	}
+	thread, topic := realThread, int64(5)
 	if _, err := r.eng.CallOK(context.Background(), engine.Submit{
-		ThreadID: &thread, Ordinary: true, Root: r.root, Model: pin, Route: &engine.Route{Chat: -100, Topic: &topic},
+		ThreadID: &thread, Ordinary: true, Root: r.root, Route: &engine.Route{Chat: -100, Topic: &topic},
 		Text: "hi", Follow: engine.FollowNone, Delivery: engine.DeliveryQueue,
 	}); err != nil {
 		t.Fatalf("unfollowed submit: %v\n%s", err, r.log())

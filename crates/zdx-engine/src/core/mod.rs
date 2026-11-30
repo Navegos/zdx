@@ -17,7 +17,6 @@
 //! - `native_memory`: native SQLite-backed memory index/search
 //! - `steer`: Messages added to a running turn at a safe point (in-memory inbox, worker steer file)
 //! - `subagent`: Child `zdx exec` subagent runner
-//! - `external_worker`: Worker turns run by a configured external launcher
 //! - `thread_export`: Thread transcript exports
 //! - `thread_lease`: run lease, one writer of a thread's turns across processes
 //! - `thread_index`: derived `threads.sqlite` cache (metadata, FTS, tool rows, export dirty state)
@@ -38,7 +37,6 @@ pub mod context;
 pub mod delivery;
 pub mod events;
 #[cfg(unix)]
-pub mod external_worker;
 pub mod fts_query;
 pub mod handoff_generation;
 pub mod interrupt;

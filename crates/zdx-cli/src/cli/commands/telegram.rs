@@ -203,7 +203,7 @@ pub fn prepare_image(path: &std::path::Path) -> Result<()> {
 /// # Errors
 /// Returns an error when the file cannot be read or prepared.
 pub fn prepare_photo(path: &std::path::Path) -> Result<()> {
-    let reply = zdx_engine::orchestration::server::prepare_photo(path)?;
+    let reply = zdx_engine::orchestration::media::prepare_photo(path)?;
     println!("{}", serde_json::to_string(&reply)?);
     Ok(())
 }
@@ -288,7 +288,7 @@ pub async fn transcribe_audio(
             |name| name.to_string_lossy().into_owned(),
         )
     });
-    let transcript = zdx_engine::orchestration::server::transcribe_audio(
+    let transcript = zdx_engine::orchestration::media::transcribe_audio(
         path,
         &file_name,
         mime_type.as_deref(),

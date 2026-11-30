@@ -13,7 +13,7 @@ use super::protocol::ErrorCode;
 use super::thread_ops::{coded, validate_thread_id};
 use crate::config::{Config, ModelMode, ThinkingLevel};
 use crate::core::thread_persistence;
-use crate::core::workers::WorkerManager;
+use crate::core::workers::WorkerSnapshot;
 use crate::subagents::{ORCHESTRATOR_SUBAGENT_NAME, apply_orchestrator_override};
 
 /// How many threads the launcher's Continue offers.
@@ -749,7 +749,8 @@ fn git_branch(root: &Path) -> Option<String> {
 }
 
 /// The status of `thread_id` in the chat whose root is `chat_root`.
-/// `workers` lists an orchestrator's workers (the service's manager).
+/// `workers` are the live workers (every owner's) of the process that
+/// serves the thread; an orchestrator's card lists its own.
 /// Blocking: reads the thread and runs `git`.
 ///
 /// # Errors
@@ -758,7 +759,7 @@ fn git_branch(root: &Path) -> Option<String> {
 pub fn thread_status(
     chat_root: &Path,
     thread_id: &str,
-    workers: Option<&WorkerManager>,
+    workers: Option<&[WorkerSnapshot]>,
 ) -> Result<ThreadStatus> {
     validate_thread_id(thread_id)?;
     let root = thread_persistence::read_thread_root_path(thread_id)?
@@ -839,9 +840,10 @@ pub fn thread_status(
         },
     };
     let workers = match (orchestrator, workers) {
-        (true, Some(manager)) => manager
-            .list_for_owner(thread_id)
-            .into_iter()
+        (true, Some(workers)) => workers
+            .iter()
+            .filter(|worker| worker.owner_thread_id == thread_id)
+            .cloned()
             .map(|worker| StatusWorker {
                 title: thread_persistence::read_thread_title(&worker.thread_id)
                     .ok()
@@ -965,25 +967,25 @@ pub enum CatalogQuery {
     CustomCommands(CommandsQuery),
 }
 
-fn managed_workers(workers: Option<&WorkerManager>) -> Vec<String> {
+fn managed_workers(workers: Option<&[WorkerSnapshot]>) -> Vec<String> {
     workers
-        .map(|manager| {
-            manager
-                .list_all()
-                .into_iter()
-                .map(|worker| worker.thread_id)
-                .collect()
-        })
         .unwrap_or_default()
+        .iter()
+        .map(|worker| worker.thread_id.clone())
+        .collect()
 }
 
-/// Answers one catalog query. `workers` is the service's manager (managed
-/// workers are never resumable; an orchestrator card lists its workers).
+/// Answers one catalog query. `workers` are the live workers of the process
+/// that serves it (managed workers are never resumable; an orchestrator card
+/// lists its workers).
 /// Blocking.
 ///
 /// # Errors
 /// `invalid`/`not_found` with the reason; else read errors.
-pub fn catalog(query: CatalogQuery, workers: Option<&WorkerManager>) -> Result<serde_json::Value> {
+pub fn catalog(
+    query: CatalogQuery,
+    workers: Option<&[WorkerSnapshot]>,
+) -> Result<serde_json::Value> {
     let value = match query {
         CatalogQuery::Picker(query) => serde_json::to_value(picker(&query)?)?,
         CatalogQuery::Launcher { root, role } => {
@@ -1142,6 +1144,54 @@ mod tests {
         ] {
             assert_eq!(code(refused), Some(ErrorCode::Invalid), "{refused}");
         }
+    }
+
+    /// The live workers come as snapshots from whichever process serves the
+    /// thread (the engine service or a Go coordinator): an orchestrator's
+    /// card lists its own, and no managed worker is resumable.
+    #[test]
+    fn status_and_resume_use_the_live_worker_snapshots() {
+        use crate::core::workers::WorkerStatus;
+        let home = crate::test_support::temp_zdx_home();
+        let root = home.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut orchestrator = thread_persistence::Thread::with_id("orch".to_string()).unwrap();
+        orchestrator.set_persistent_profile("orchestrator").unwrap();
+        let worker = |id: &str, owner: &str| WorkerSnapshot {
+            thread_id: id.to_string(),
+            owner_thread_id: owner.to_string(),
+            root: root.clone(),
+            status: WorkerStatus::Running,
+            queue_depth: 0,
+            queue: Vec::new(),
+            latest_final_text: None,
+            last_error: None,
+            mirror_url: None,
+            mirror: None,
+            current_tool: None,
+            current_tool_input: None,
+            seconds_since_last_activity: None,
+            turn_elapsed_seconds: None,
+            steers: Vec::new(),
+        };
+        let live = [worker("mine", "orch"), worker("theirs", "other")];
+        let status = thread_status(&root, "orch", Some(&live)).unwrap();
+        assert!(status.orchestrator);
+        let listed: Vec<_> = status
+            .workers
+            .iter()
+            .map(|w| w.thread_id.as_str())
+            .collect();
+        assert_eq!(listed, ["mine"]);
+        assert_eq!(status.workers[0].status, "running");
+        assert!(
+            thread_status(&root, "orch", None)
+                .unwrap()
+                .workers
+                .is_empty()
+        );
+        assert_eq!(managed_workers(Some(&live)), ["mine", "theirs"]);
+        assert!(managed_workers(None).is_empty());
     }
 
     #[test]

@@ -226,6 +226,17 @@ func (h *realHome) pidWrapper(runner string) string {
 	return h.script("case \" $* \" in *\" chat-turn \"*) echo $$ > \"$DIR/pid\";; esac\nexec '" + runner + "' \"$@\"\n")
 }
 
+// logs is every ZDX log file of the home (the runners' info logs).
+func (h *realHome) logs() string {
+	var out strings.Builder
+	entries, _ := os.ReadDir(filepath.Join(h.home, "logs"))
+	for _, e := range entries {
+		b, _ := os.ReadFile(filepath.Join(h.home, "logs", e.Name()))
+		out.Write(b)
+	}
+	return out.String()
+}
+
 func (h *realHome) threadBytes() string {
 	b, _ := os.ReadFile(threadFile(h.home, "thread-1"))
 	return string(b)

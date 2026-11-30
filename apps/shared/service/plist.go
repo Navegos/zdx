@@ -17,8 +17,7 @@ import (
 const botExitTimeoutSecs = 150
 
 // cliArgs are the arguments after the program path. generations is the
-// engine's install root on the Go coordinator; "" is the Rust engine
-// service (the default).
+// engine's install root of generations ("" for the other services).
 func cliArgs(s Service, root, generations string) []string {
 	switch s {
 	case Bot:
@@ -26,27 +25,20 @@ func cliArgs(s Service, root, generations string) []string {
 	case Scheduler:
 		return []string{"--root", root, "jobs", "scheduler"}
 	}
-	if generations != "" {
-		return []string{"--root", root, "engine", "launch", "--generations", generations}
-	}
-	return []string{"--root", root, "engine", "serve"}
+	return []string{"--root", root, "engine", "launch", "--generations", generations}
 }
 
-// RenderPlist is the launchd plist of s running program for root.
+// RenderPlist is the launchd plist of s running program for root. The
+// engine runs the Go coordinator of the default install root of
+// generations: program (the stable `zdx`) runs `engine launch --generations
+// DIR`, which starts the generation `current` names as its child.
 //
 // The agent runs through `zsh -c` rather than executing the binary
 // directly: launchd sources no shell startup files, and `~/.zshenv` is where
 // the provider API keys live. `exec` keeps launchd tracking the real
 // process, so `KeepAlive` still works.
 func (h *Host) RenderPlist(s Service, program, root string) string {
-	return h.renderPlist(s, program, cliArgs(s, root, ""), root)
-}
-
-// RenderCoordinatorPlist is the engine plist on the Go coordinator:
-// program (the stable `zdx`) runs `engine launch --generations
-// GENERATIONS`, which starts the generation `current` names as its child.
-func (h *Host) RenderCoordinatorPlist(program, root, generations string) string {
-	return h.renderPlist(Engine, program, cliArgs(Engine, root, generations), root)
+	return h.renderPlist(s, program, cliArgs(s, root, h.DefaultGenerations()), root)
 }
 
 func (h *Host) renderPlist(s Service, program string, cli []string, root string) string {
@@ -194,8 +186,10 @@ func ParseLaunch(plist string) (*Launch, error) {
 // when the bot moved from `zdx-gateway --root ROOT bot` to `zdx-go gateway
 // --root ROOT bot`; launchd keeps running the loaded command until the
 // service is installed again. The program path is not compared: `install
-// --program` may have set another one. An engine on the Go coordinator is
-// current in that mode: a restart keeps it there.
+// --program` may have set another one. An engine plist of the removed Rust
+// engine service (`engine serve`, no install root) is outdated: a restart
+// installs the Go coordinator of the default install root in its place. An
+// engine on another install root keeps it.
 func (l *Launch) IsOutdated(s Service) bool {
 	want := cliArgs(s, l.Root, l.Generations)
 	if len(want) != len(l.Args) {

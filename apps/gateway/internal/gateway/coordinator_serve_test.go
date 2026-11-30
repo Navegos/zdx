@@ -39,13 +39,7 @@ var guardEnv = []string{"HTTPS_PROXY=http://127.0.0.1:9", "HTTP_PROXY=http://127
 // notice and one answer in the same topic, and a retry is a duplicate.
 // The turns ran in the coordinator's runner.
 func TestRealGatewayServesOnTheCoordinator(t *testing.T) {
-	// Only a coordinator run applies: a run against the Rust service skips
-	// it, strict or not (strict fails only what a run should have
-	// checked). In a coordinator run a missing zdx still fails strict.
 	coordinator := sandbox.Coordinator(t)
-	if coordinator == "" {
-		t.Skip("a coordinator-only check: " + sandbox.CoordinatorEnv + " is not set, so this run serves the socket with the Rust service")
-	}
 	bin := sandbox.RustBinary(t)
 	home, err := os.MkdirTemp("", "zc")
 	if err != nil {

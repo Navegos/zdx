@@ -99,9 +99,15 @@ func TestGenerationsStageUseAndPrune(t *testing.T) {
 	}
 }
 
-func TestCoordinatorPlistReadsBackAndKeepsItsMode(t *testing.T) {
+// legacyRustEnginePlist is the engine plist a build with the removed Rust
+// engine service wrote: `zdx --root ROOT engine serve`.
+func legacyRustEnginePlist(h *Host, program, root string) string {
+	return h.renderPlist(Engine, program, []string{"--root", root, "engine", "serve"}, root)
+}
+
+func TestTheEnginePlistRunsTheCoordinatorAndALegacyOneIsOutdated(t *testing.T) {
 	h := fixtureHost()
-	plist := h.RenderCoordinatorPlist("/Users/x/.local/bin/zdx", "/Users/x/projects", "/Users/x/.local/lib/zdx")
+	plist := h.RenderPlist(Engine, "/Users/x/.local/bin/zdx", "/Users/x/projects")
 	if !strings.Contains(plist, "exec '/Users/x/.local/bin/zdx' '--root' '/Users/x/projects' 'engine' 'launch' '--generations' '/Users/x/.local/lib/zdx'") {
 		t.Fatal(plist)
 	}
@@ -109,24 +115,30 @@ func TestCoordinatorPlistReadsBackAndKeepsItsMode(t *testing.T) {
 	if err != nil || l.Root != "/Users/x/projects" || l.Generations != "/Users/x/.local/lib/zdx" || l.IsOutdated(Engine) {
 		t.Fatalf("%+v %v", l, err)
 	}
-	rust, _ := ParseLaunch(h.RenderPlist(Engine, "/Users/x/.local/bin/zdx", "/Users/x/projects"))
-	if rust.Generations != "" || rust.IsOutdated(Engine) {
-		t.Fatalf("%+v", rust)
+	other, _ := ParseLaunch(h.renderPlist(Engine, "/Users/x/.local/bin/zdx", cliArgs(Engine, "/Users/x/projects", "/elsewhere"), "/Users/x/projects"))
+	if other.Generations != "/elsewhere" || other.IsOutdated(Engine) {
+		t.Fatalf("another install root stays: %+v", other)
+	}
+	legacy, err := ParseLaunch(legacyRustEnginePlist(h, "/Users/x/.local/bin/zdx", "/Users/x/projects"))
+	if err != nil || legacy.Generations != "" || !legacy.IsOutdated(Engine) {
+		t.Fatalf("a Rust engine plist must be outdated: %+v %v", legacy, err)
 	}
 }
 
-func TestTheEngineSwitchIsCheckedAndGuarded(t *testing.T) {
+func TestTheEngineInstallIsCheckedAndGuarded(t *testing.T) {
 	h, l := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	program := h.DefaultProgram()
 	exe(t, program, `case "$*" in "engine launch --help") echo launch;; *) exit 2;; esac`)
 	root := h.DefaultGenerations()
-	if _, err := h.InstallEngine(program, h.Home, "", false); err != nil {
-		t.Fatal(err)
-	}
+	// A legacy Rust engine plist is installed, as an older build left it.
+	write(t, h.PlistPath(Engine), legacyRustEnginePlist(h, program, h.Home))
 	// No current generation: refused before anything changes.
-	if _, err := h.InstallCoordinator(program, h.Home, root, false); err == nil || !strings.Contains(err.Error(), "not changed") {
+	if _, err := h.Install(Engine, program, h.Home); err == nil || !strings.Contains(err.Error(), "not changed") {
 		t.Fatalf("%v", err)
+	}
+	if ll, _ := h.InstalledLaunch(Engine); ll.Generations != "" {
+		t.Fatal("a refused install rewrote the plist")
 	}
 	if _, err := h.Stage(StageOptions{Generations: root, ID: "A", Zdx: zdx, ZdxGo: zdxGo, Sign: stageSign()}); err != nil {
 		t.Fatal(err)
@@ -137,30 +149,30 @@ func TestTheEngineSwitchIsCheckedAndGuarded(t *testing.T) {
 	// An older zdx without the launcher: refused.
 	old := filepath.Join(h.Home, "old-zdx")
 	exe(t, old, "exit 2")
-	if _, err := h.InstallCoordinator(old, h.Home, root, false); err == nil || !strings.Contains(err.Error(), "engine launch") {
+	if _, err := h.InstallEngine(old, h.Home, root, false); err == nil || !strings.Contains(err.Error(), "engine launch") {
 		t.Fatalf("%v", err)
 	}
-	// A running engine with an active run: the switch is guarded.
+	// A running engine with an active run: the reinstall is guarded.
 	writePID(t, h, "engine", liveChild(t))
 	activeRun(t, h)
-	_, err := h.InstallCoordinator(program, h.Home, root, false)
+	_, err := h.Install(Engine, program, h.Home)
 	var blocked *Blocked
-	if !errors.As(err, &blocked) {
+	if !errors.As(err, &blocked) || blocked.Action != "reinstall engine" {
 		t.Fatalf("%v", err)
 	}
 	if ll, _ := h.InstalledLaunch(Engine); ll.Generations != "" {
-		t.Fatal("a guarded switch rewrote the plist")
+		t.Fatal("a guarded reinstall rewrote the plist")
 	}
 	_ = os.Remove(h.runPath("engine.pid"))
-	if _, err := h.InstallCoordinator(program, h.Home, root, false); !errors.As(err, &blocked) {
+	if _, err := h.Install(Engine, program, h.Home); !errors.As(err, &blocked) {
 		t.Fatalf("an active run without an engine: %v", err)
 	}
 	calls := len(l.Calls())
-	if _, err := h.InstallCoordinator(program, h.Home, root, true); err == nil {
-		t.Fatal("nothing answered, yet the switch reported success")
+	if _, err := h.InstallEngine(program, h.Home, root, true); err == nil || !strings.Contains(err.Error(), "did not answer") {
+		t.Fatalf("nothing answered, yet the install reported success: %v", err)
 	}
 	if ll, _ := h.InstalledLaunch(Engine); ll == nil || ll.Generations != root {
-		t.Fatal("the forced switch did not write the coordinator plist")
+		t.Fatal("the forced install did not write the coordinator plist")
 	}
 	if got := strings.Join(l.Calls()[calls:], ";"); !strings.Contains(got, "bootout gui/501/dev.zdx.engine") || !strings.Contains(got, "bootstrap gui/501") {
 		t.Fatal(got)
@@ -170,10 +182,42 @@ func TestTheEngineSwitchIsCheckedAndGuarded(t *testing.T) {
 	}
 }
 
-// A reinstall in the same mode with another root (the engine's process is
-// replaced) has the guard too, and an engine that never answers is
+// A restart finds a legacy Rust engine plist outdated and installs the Go
+// coordinator of the default install root in its place; with no current
+// generation it changes nothing and says how to stage one.
+func TestARestartAdoptsALegacyRustEnginePlist(t *testing.T) {
+	h, _ := testHost(t)
+	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
+	program := h.DefaultProgram()
+	exe(t, program, `case "$*" in "engine launch --help") echo launch;; *) exit 2;; esac`)
+	write(t, h.PlistPath(Engine), legacyRustEnginePlist(h, program, h.Home))
+	if _, err := h.Restart([]Service{Engine}, false); err == nil || !strings.Contains(err.Error(), "generation-install") {
+		t.Fatalf("without a generation: %v", err)
+	}
+	if ll, _ := h.InstalledLaunch(Engine); ll.Generations != "" {
+		t.Fatal("a refused adoption rewrote the plist")
+	}
+	root := h.DefaultGenerations()
+	if _, err := h.Stage(StageOptions{Generations: root, ID: "A", Zdx: zdx, ZdxGo: zdxGo, Sign: stageSign()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.Use(root, "A"); err != nil {
+		t.Fatal(err)
+	}
+	// Nothing serves the socket here: the adoption is written and started,
+	// and the missing answer is reported.
+	if _, err := h.Restart([]Service{Engine}, false); err == nil || !strings.Contains(err.Error(), "on the Go coordinator, generation A") || !strings.Contains(err.Error(), "did not answer") {
+		t.Fatalf("%v", err)
+	}
+	if ll, _ := h.InstalledLaunch(Engine); ll == nil || ll.Generations != root || ll.IsOutdated(Engine) {
+		t.Fatalf("%+v", ll)
+	}
+}
+
+// A reinstall on another root (the engine's process is replaced) has the
+// guard too, and an engine that never answers is
 // reported, not taken as installed and ready.
-func TestASameModeEngineReinstallIsGuardedAndWaited(t *testing.T) {
+func TestAnEngineReinstallOnAnotherRootIsGuardedAndWaited(t *testing.T) {
 	h, _ := testHost(t)
 	zdx, zdxGo := fakePair(t, filepath.Join(h.Home, "build"))
 	program := h.DefaultProgram()
@@ -185,17 +229,17 @@ func TestASameModeEngineReinstallIsGuardedAndWaited(t *testing.T) {
 	if _, err := h.Use(root, "A"); err != nil {
 		t.Fatal(err)
 	}
-	write(t, h.PlistPath(Engine), h.RenderCoordinatorPlist(program, "/elsewhere", root))
+	write(t, h.PlistPath(Engine), h.RenderPlist(Engine, program, "/elsewhere"))
 	activeRun(t, h)
-	_, err := h.InstallCoordinator(program, h.Home, root, false)
+	_, err := h.InstallEngine(program, h.Home, root, false)
 	var blocked *Blocked
 	if !errors.As(err, &blocked) || blocked.Action != "reinstall engine" {
-		t.Fatalf("a same-mode reinstall during a run: %v", err)
+		t.Fatalf("a reinstall during a run: %v", err)
 	}
 	if l, _ := h.InstalledLaunch(Engine); l.Root != "/elsewhere" {
 		t.Fatal("a guarded reinstall rewrote the plist")
 	}
-	if _, err := h.InstallCoordinator(program, h.Home, root, true); err == nil || !strings.Contains(err.Error(), "did not answer") {
+	if _, err := h.InstallEngine(program, h.Home, root, true); err == nil || !strings.Contains(err.Error(), "did not answer") {
 		t.Fatalf("an engine that never answers: %v", err)
 	}
 }

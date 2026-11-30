@@ -146,6 +146,9 @@ func TestRealServerRunsAnImageOnlyMessageAndRecoversIt(t *testing.T) {
 	if !strings.Contains(first, `"type":"image"`) {
 		t.Fatalf("the image did not reach the model: %.400s", first)
 	}
+	if logs := h.logs(); logs == "" || strings.Contains(logs, pngData) {
+		t.Fatalf("the image is logged, or there is no log (%d bytes)", len(logs))
+	}
 
 	if _, err := c.Submit(ctx, chat.SubmitRequest{ThreadID: "thread-1", Rerun: true}); err != nil {
 		t.Fatalf("Try again: %v", err)

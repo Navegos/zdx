@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -184,9 +183,9 @@ func (c *skipClock) Sleep(ctx context.Context, d time.Duration) error {
 }
 
 // realGateway is the whole gateway (BotComponents, as serve wires it)
-// against a real `zdx engine serve` on a temp home (or, with
-// sandbox.CoordinatorEnv, `zdx-go coordinator serve` with that zdx as its
-// runner), a mock model endpoint and the fake Bot API.
+// against a real engine service on a temp home (`zdx-go coordinator serve`
+// of sandbox.CoordinatorEnv with a real zdx as its runner), a mock model
+// endpoint and the fake Bot API.
 type realGateway struct {
 	t       *testing.T
 	home    string
@@ -196,8 +195,6 @@ type realGateway struct {
 	logPath string
 	update  int
 	msgID   int64
-	// coordinator: the socket is served by the Go coordinator.
-	coordinator bool
 	// slow holds every model request that carries slowMark until it is
 	// closed (releaseSlow).
 	slow     chan struct{}
@@ -212,18 +209,6 @@ type realGateway struct {
 // slowMark in a message keeps its model requests waiting (realGateway.slow).
 const slowMark = "SLOW-SYNTHETIC"
 
-// unserved are the preflight problems the service under test must give:
-// none for the Rust service, coordinatorUnserved for the coordinator.
-func (g *realGateway) unserved() []string {
-	var out []string
-	if g.coordinator {
-		for _, c := range coordinatorUnserved {
-			out = append(out, "engine service lacks capability "+c+"; update and restart it")
-		}
-	}
-	return out
-}
-
 func (g *realGateway) releaseSlow() { g.slowOnce.Do(func() { close(g.slow) }) }
 
 func startRealGateway(t *testing.T, config string) *realGateway {
@@ -236,7 +221,7 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 	t.Cleanup(func() { os.RemoveAll(home) })
 	coordinator := sandbox.Coordinator(t)
 	g := &realGateway{t: t, home: home, root: t.TempDir(), logPath: filepath.Join(home, "service.log"), msgID: 10,
-		coordinator: coordinator != "", slow: make(chan struct{})}
+		slow: make(chan struct{})}
 	t.Cleanup(g.releaseSlow)
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -275,10 +260,7 @@ func startRealGateway(t *testing.T, config string) *realGateway {
 
 	logFile, _ := os.Create(g.logPath)
 	t.Cleanup(func() { logFile.Close() })
-	cmd := exec.Command(bin, "--root", g.root, "engine", "serve")
-	if coordinator != "" {
-		cmd = exec.Command(coordinator, "coordinator", "--root", g.root, "serve", "--runner", bin)
-	}
+	cmd := exec.Command(coordinator, "coordinator", "--root", g.root, "serve", "--runner", bin)
 	cmd.Dir = g.root
 	// Every non-loopback request goes to a closed loopback port (the
 	// proxy guard): only the mock answers a model request.
@@ -477,9 +459,8 @@ func TestRealGatewayCommandFlows(t *testing.T) {
 	t.Run("preflight is ready against this service", func(t *testing.T) {
 		env := []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + g.home, "ZDX_HOME=" + g.home}
 		r := Preflight(context.Background(), PreflightOptions{Home: g.home, Root: g.root, Zdx: os.Getenv("ZDX_GATEWAY_RUST_ZDX"), Env: env})
-		want := g.unserved()
-		if r.Ready != (len(want) == 0) || !slices.Equal(r.Problems, want) || len(r.Warnings) != 0 {
-			t.Fatalf("preflight %+v, want problems %q", r, want)
+		if !r.Ready || len(r.Problems) != 0 || len(r.Warnings) != 0 {
+			t.Fatalf("preflight %+v, want ready", r)
 		}
 	})
 

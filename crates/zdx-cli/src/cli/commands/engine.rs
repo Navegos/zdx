@@ -1,65 +1,20 @@
-//! `zdx engine`: the engine service (`serve`) and its command-line
-//! client (`send`, `status`, `cancel`). Thin wrappers over
+//! `zdx engine`: the command-line client of the engine service (`send`,
+//! `status`, `cancel`), its launcher (`launch`), and the internal commands
+//! the Go coordinator runs (`chat-turn`, `thread-op`). Thin wrappers over
 //! `zdx_engine::orchestration`.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use zdx_engine::core::interrupt;
 use zdx_engine::orchestration::client::{EngineClient, ok};
 use zdx_engine::orchestration::protocol::{
-    Event, Follow, Reply, Request, Route, StatusReport, Submit, socket_path,
+    Event, Follow, Reply, Request, Route, StatusReport, Submit,
 };
 use zdx_engine::orchestration::updates::InputImage;
-use zdx_engine::orchestration::{Engine, server};
 
-const SERVICE_NAME: &str = "engine";
-
-/// Runs the service until interrupted. Workers it started stop with it.
-///
-/// # Errors
-/// Returns an error when another instance runs or the socket cannot be bound.
-pub async fn serve(root: &Path) -> Result<()> {
-    zdx_engine::pidfile::ensure_unique(SERVICE_NAME)?;
-    let _pid_guard = zdx_engine::pidfile::write(SERVICE_NAME).context("write engine PID file")?;
-    if std::env::var(zdx_engine::service::SUPERVISOR_ENV).as_deref() == Ok("launchd")
-        && let Err(err) = zdx_engine::pidfile::mark_supervised(SERVICE_NAME)
-    {
-        tracing::warn!(err = %format!("{err:#}"), "Failed to mark engine as launchd-supervised");
-    }
-    let socket = socket_path();
-    let config = zdx_engine::config::Config::load_layered(
-        &zdx_engine::config::paths::config_layer_paths_for(root),
-    )
-    .context("load config")?;
-    let engine =
-        Engine::start(&config.workers, config.engine.chat_turns).context("start worker runner")?;
-    engine.install_views(Arc::new(
-        zdx_engine::orchestration::views::EngineViews::in_service(
-            root.to_path_buf(),
-            Arc::clone(engine.workers()),
-        ),
-    ));
-    tracing::info!(
-        root = %root.display(),
-        runner = ?config.workers.runner,
-        chat_turns = ?config.engine.chat_turns,
-        "Engine service started"
-    );
-    let result = tokio::select! {
-        result = server::serve(engine, socket.clone()) => result,
-        () = interrupt::wait_for_interrupt() => {
-            tracing::info!("Engine service stopping");
-            Ok(())
-        }
-    };
-    let _ = std::fs::remove_file(&socket);
-    result
-}
-
-/// `zdx engine chat-turn` (internal): one chat turn for the engine service,
+/// `zdx engine chat-turn` (internal): one chat turn for a Go coordinator,
 /// then its background commands (moved and `background: true`). Contract:
 /// `zdx_engine::orchestration::child_turn`.
 ///
@@ -71,11 +26,11 @@ pub async fn chat_turn(
     input: PathBuf,
     steer_file: PathBuf,
     run_lease_fd: i32,
-    protocol: Option<u32>,
+    protocol: u32,
 ) -> Result<()> {
     #[cfg(unix)]
     {
-        let result = zdx_engine::orchestration::child_turn::serve_child_turn(
+        let result = Box::pin(zdx_engine::orchestration::child_turn::serve_child_turn(
             zdx_engine::orchestration::child_turn::ChildTurnArgs {
                 thread_id,
                 input,
@@ -83,20 +38,20 @@ pub async fn chat_turn(
                 run_lease_fd,
                 protocol,
             },
-        )
+        ))
         .await;
         // Same rule as `zdx exec`: a command moved to the background belongs
         // to this process, which waits for it, on every exit path.
         zdx_engine::tools::background::drain_adopted_jobs().await;
         // Unlike `zdx exec`, also wait for `background: true` commands, so
-        // their exits are recorded as when the service runs the turn.
+        // their exits are recorded as when the engine service runs a turn.
         zdx_engine::tools::background::wait_detached_exits().await;
         result
     }
     #[cfg(not(unix))]
     {
         let _ = (thread_id, input, steer_file, run_lease_fd, protocol);
-        bail!("child chat turns need Unix")
+        bail!("chat turns for a coordinator need Unix")
     }
 }
 
@@ -138,7 +93,7 @@ pub async fn thread_op(
 ) -> Result<()> {
     use zdx_engine::orchestration::child_turn::CHILD_PROTOCOL;
     use zdx_engine::orchestration::protocol::{ErrorCode, Reply, Request};
-    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _, ViewRequest};
+    use zdx_engine::orchestration::views::{EngineViews, ViewRequest};
     use zdx_engine::orchestration::{catalog, helpers, thread_ops};
 
     anyhow::ensure!(
@@ -149,14 +104,15 @@ pub async fn thread_op(
     std::io::stdin()
         .read_line(&mut line)
         .context("read the request")?;
-    // A coordinator's live workers for the thread views, never part of the
-    // engine-service request itself (a coordinator's own requests, such as
-    // a thread control, carry their `workers` as their own field).
+    // A coordinator's live workers for the catalog and the thread views,
+    // never part of the engine-service request itself (a coordinator's own
+    // requests, such as a thread control, carry their `workers` as their own
+    // field).
     let mut live_workers = None;
     if let Ok(mut request) = serde_json::from_str::<serde_json::Value>(&line)
         && matches!(
             request["op"].as_str(),
-            Some("threads_list" | "thread_view" | "thread_workers")
+            Some("catalog" | "threads_list" | "thread_view" | "thread_workers")
         )
         && let Some(workers) = request.as_object_mut().and_then(|r| r.remove("workers"))
     {
@@ -190,7 +146,7 @@ pub async fn thread_op(
         code: Some(code),
     };
     let reply = match serde_json::from_str::<Request>(&line) {
-        Ok(Request::Catalog(query)) => match catalog::catalog(query, None) {
+        Ok(Request::Catalog(query)) => match catalog::catalog(query, live_workers.as_deref()) {
             Ok(body) => Reply::Catalog { body },
             Err(err) => coded_reply(&err),
         },
@@ -281,10 +237,10 @@ pub async fn thread_op(
             Reply::ReplyParts(zdx_engine::core::chat_turn::reply_parts(&final_text))
         }
         Ok(Request::PrepareImage { path }) => {
-            zdx_engine::orchestration::server::prepare_image_reply(path).await
+            zdx_engine::orchestration::media::prepare_image_reply(path).await
         }
         Ok(Request::PreparePhoto { path }) => {
-            zdx_engine::orchestration::server::prepare_photo_reply(path).await
+            zdx_engine::orchestration::media::prepare_photo_reply(path).await
         }
         Ok(Request::TranscribeAudio {
             path,
@@ -292,7 +248,7 @@ pub async fn thread_op(
             mime_type,
             root,
         }) => {
-            zdx_engine::orchestration::server::transcribe_audio_reply(
+            zdx_engine::orchestration::media::transcribe_audio_reply(
                 &path,
                 &file_name,
                 mime_type.as_deref(),
@@ -716,7 +672,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 /// # Errors
 /// Returns an error when the request is not a view or is refused.
 pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
-    use zdx_engine::orchestration::views::{EngineViews, ViewProvider as _};
+    use zdx_engine::orchestration::views::EngineViews;
 
     let text = if file.as_os_str() == "-" {
         std::io::read_to_string(std::io::stdin()).context("read stdin")?
@@ -752,7 +708,7 @@ pub async fn view(root: &Path, file: &Path, local: bool) -> Result<()> {
 ///
 /// The coordinator is a child, not an exec: this process stays the launchd
 /// job, so macOS privacy (TCC) grants keep naming this binary's stable path
-/// for every turn the coordinator runs, as for `zdx engine serve`. A new
+/// for every turn the coordinator runs. A new
 /// generation's path never becomes the responsible process. SIGTERM,
 /// SIGINT, and SIGHUP are passed on to the coordinator; its exit status is
 /// this process's.

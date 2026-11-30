@@ -5,12 +5,10 @@
 //! `Update_Thread`, `Remove_Thread_Prompt`, and `Cancel_Thread`.
 //!
 //! The registry always contains unbound stubs (so tool-name validation and
-//! schemas work everywhere); surfaces that host a live
-//! [`WorkerManager`](crate::core::workers::WorkerManager) — the orchestrator
-//! service (`crate::orchestration`) — replace them with bound instances via
-//! [`ToolRegistry::register_boxed`](super::ToolRegistry::register_boxed).
-//! A turn the service runs in a child process gets [`OrchestratorTool::remote`]
-//! instances instead, which pass each call to the service's manager.
+//! schemas work everywhere). A turn the Go coordinator runs in a child
+//! process gets [`OrchestratorTool::remote`] instances, which pass each call
+//! to the coordinator; it answers through [`run_with_control`] with its
+//! workers (`crate::orchestration::coordinator_ops`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -20,7 +18,7 @@ use serde_json::{Value, json};
 use super::{Tool, ToolContext, ToolDefinition, ToolFuture};
 use crate::core::events::ToolOutput;
 use crate::core::thread_persistence;
-use crate::core::workers::{SteerOutcome, WorkerManager, WorkerSnapshot};
+use crate::core::workers::{SteerOutcome, WorkerSnapshot};
 use crate::orchestration::updates::{BoundedWorkerText, bound_worker_text};
 
 /// Longest queued-prompt excerpt returned per queue entry.
@@ -46,7 +44,7 @@ const ALL_OPS: [Op; 6] = [
     Op::Cancel,
 ];
 
-/// Runs thread-control calls in another process: the engine service, for a
+/// Runs thread-control calls in another process: the Go coordinator, for a
 /// turn it runs in a child process. The service decides which thread the
 /// call acts for; `tool` and `input` are all the child sends.
 pub trait RemoteThreadControls: Send + Sync {
@@ -57,13 +55,11 @@ pub trait RemoteThreadControls: Send + Sync {
 #[derive(Clone)]
 enum Backend {
     Unbound,
-    Local(Arc<WorkerManager>),
     Remote(Arc<dyn RemoteThreadControls>),
 }
 
-/// What `Create_Thread` and `Get_Thread_Status` need of a worker manager:
-/// the engine service's [`WorkerManager`], or a Go coordinator's workers
-/// (described to `zdx engine thread-op`).
+/// What the thread controls need of a worker manager: a Go coordinator's
+/// workers, described to `zdx engine thread-op`.
 pub trait WorkerControl: Send + Sync {
     /// Creates a worker thread and queues its first prompt; its id.
     ///
@@ -83,7 +79,7 @@ pub trait WorkerControl: Send + Sync {
     /// Queues `message` for the worker (re-attaching an unmanaged thread).
     ///
     /// # Errors
-    /// As [`WorkerManager::send_message`].
+    /// When the coordinator refuses the call.
     fn send_message(
         &self,
         owner_thread_id: &str,
@@ -93,7 +89,7 @@ pub trait WorkerControl: Send + Sync {
     /// Adds `message` to the worker's running turn, or queues it.
     ///
     /// # Errors
-    /// As [`WorkerManager::steer`].
+    /// When the coordinator refuses the call.
     fn steer(
         &self,
         owner_thread_id: &str,
@@ -103,12 +99,12 @@ pub trait WorkerControl: Send + Sync {
     /// Renames a worker thread that is not running a turn.
     ///
     /// # Errors
-    /// As [`WorkerManager::update_title`].
+    /// When the coordinator refuses the call.
     fn update_title(&self, thread_id: &str, title: &str) -> anyhow::Result<Option<String>>;
     /// Removes one waiting prompt.
     ///
     /// # Errors
-    /// As [`WorkerManager::remove_queued_prompt`].
+    /// When the coordinator refuses the call.
     fn remove_queued_prompt(
         &self,
         worker_thread_id: &str,
@@ -117,72 +113,8 @@ pub trait WorkerControl: Send + Sync {
     /// Stops the running turn and clears the queue.
     ///
     /// # Errors
-    /// As [`WorkerManager::cancel`].
+    /// When the coordinator refuses the call.
     fn cancel(&self, worker_thread_id: &str) -> anyhow::Result<WorkerSnapshot>;
-}
-
-impl WorkerControl for Arc<WorkerManager> {
-    fn create_worker(
-        &self,
-        owner_thread_id: &str,
-        root: &Path,
-        prompt: &str,
-        title: Option<&str>,
-        model: Option<String>,
-        thinking_level: Option<crate::config::ThinkingLevel>,
-    ) -> anyhow::Result<String> {
-        WorkerManager::create_worker(
-            self,
-            owner_thread_id,
-            root,
-            prompt,
-            title,
-            model,
-            thinking_level,
-        )
-    }
-
-    fn snapshot(&self, worker_thread_id: &str) -> Option<WorkerSnapshot> {
-        WorkerManager::snapshot(self, worker_thread_id)
-    }
-
-    fn list_for_owner(&self, owner_thread_id: &str) -> Vec<WorkerSnapshot> {
-        WorkerManager::list_for_owner(self, owner_thread_id)
-    }
-
-    fn send_message(
-        &self,
-        owner_thread_id: &str,
-        worker_thread_id: &str,
-        message: &str,
-    ) -> anyhow::Result<WorkerSnapshot> {
-        WorkerManager::send_message(self, owner_thread_id, worker_thread_id, message)
-    }
-
-    fn steer(
-        &self,
-        owner_thread_id: &str,
-        worker_thread_id: &str,
-        message: &str,
-    ) -> anyhow::Result<(SteerOutcome, WorkerSnapshot)> {
-        WorkerManager::steer(self, owner_thread_id, worker_thread_id, message)
-    }
-
-    fn update_title(&self, thread_id: &str, title: &str) -> anyhow::Result<Option<String>> {
-        WorkerManager::update_title(self, thread_id, title)
-    }
-
-    fn remove_queued_prompt(
-        &self,
-        worker_thread_id: &str,
-        prompt_id: u64,
-    ) -> anyhow::Result<(crate::core::workers::QueuedPrompt, WorkerSnapshot)> {
-        WorkerManager::remove_queued_prompt(self, worker_thread_id, prompt_id)
-    }
-
-    fn cancel(&self, worker_thread_id: &str) -> anyhow::Result<WorkerSnapshot> {
-        WorkerManager::cancel(self, worker_thread_id)
-    }
 }
 
 /// Whether `name` is one of the six thread-control tools.
@@ -245,7 +177,8 @@ pub async fn run_with_control(
     )
 }
 
-/// One orchestrator thread-control tool, optionally bound to a live manager.
+/// One orchestrator thread-control tool: an unbound stub, or one that passes
+/// its calls to the coordinator.
 pub struct OrchestratorTool {
     op: Op,
     backend: Backend,
@@ -253,7 +186,7 @@ pub struct OrchestratorTool {
 
 impl OrchestratorTool {
     /// Unbound stubs registered in the default registry. They expose the
-    /// schemas but fail at execution time on surfaces without a manager.
+    /// schemas but fail at execution time outside an engine service turn.
     #[must_use]
     pub fn stubs() -> Vec<Self> {
         ALL_OPS
@@ -261,18 +194,6 @@ impl OrchestratorTool {
             .map(|op| Self {
                 op,
                 backend: Backend::Unbound,
-            })
-            .collect()
-    }
-
-    /// Instances bound to a live worker manager.
-    #[must_use]
-    pub fn bound(manager: &Arc<WorkerManager>) -> Vec<Self> {
-        ALL_OPS
-            .into_iter()
-            .map(|op| Self {
-                op,
-                backend: Backend::Local(Arc::clone(manager)),
             })
             .collect()
     }
@@ -288,19 +209,6 @@ impl OrchestratorTool {
             })
             .collect()
     }
-
-    /// The instance named `name` (case-insensitive), bound to `manager`;
-    /// `None` when `name` is not a thread-control tool.
-    #[must_use]
-    pub fn bound_named(manager: &Arc<WorkerManager>, name: &str) -> Option<Self> {
-        ALL_OPS
-            .into_iter()
-            .find(|op| definition_for(*op).name.eq_ignore_ascii_case(name))
-            .map(|op| Self {
-                op,
-                backend: Backend::Local(Arc::clone(manager)),
-            })
-    }
 }
 
 impl Tool for OrchestratorTool {
@@ -308,53 +216,21 @@ impl Tool for OrchestratorTool {
         definition_for(self.op)
     }
 
-    fn execute(&self, input: &Value, ctx: &ToolContext) -> ToolFuture {
+    fn execute(&self, input: &Value, _ctx: &ToolContext) -> ToolFuture {
         let op = self.op;
         let backend = self.backend.clone();
         let input = input.clone();
-        let ctx = ctx.clone();
         Box::pin(async move {
-            let manager = match backend {
-                Backend::Local(manager) => Some(manager),
-                Backend::Remote(controls) => {
-                    return controls.call(definition_for(op).name, input).await;
-                }
-                Backend::Unbound => None,
-            };
-            let Some(manager) = manager else {
-                return ToolOutput::failure(
+            match backend {
+                Backend::Remote(controls) => controls.call(definition_for(op).name, input).await,
+                Backend::Unbound => ToolOutput::failure(
                     "orchestrator_unavailable",
                     "Orchestrator thread controls are not available on this surface",
                     Some(
                         "These tools run only in turns of the engine service (`zdx engine send`)."
                             .to_string(),
                     ),
-                );
-            };
-            let Some(owner) = ctx.current_thread_id.clone() else {
-                return ToolOutput::failure(
-                    "no_thread",
-                    "Orchestrator tools require a persisted thread",
-                    None,
-                );
-            };
-            match op {
-                Op::Create => create_thread(&manager, &owner, &input, &ctx),
-                Op::Send => send_thread_message(&manager, &owner, &input),
-                Op::Status => tokio::task::spawn_blocking(move || {
-                    get_thread_status(&manager, &owner, &input, ctx.config.as_ref())
-                })
-                .await
-                .unwrap_or_else(|err| {
-                    ToolOutput::failure(
-                        "status_failed",
-                        "Failed to read thread status",
-                        Some(err.to_string()),
-                    )
-                }),
-                Op::Update => update_thread(&manager, &input),
-                Op::RemovePrompt => remove_thread_prompt(&manager, &input),
-                Op::Cancel => cancel_thread(&manager, &input),
+                ),
             }
         })
     }
@@ -980,36 +856,42 @@ fn cancel_thread(manager: &dyn WorkerControl, input: &Value) -> ToolOutput {
     }
 }
 
-/// Worker thread id from a successful `Create_Thread` / `Send_Thread_Message`
-/// result: the worker a turn created or prompted.
-#[must_use]
-pub fn touched_worker_id(
-    tool_name: &str,
-    result: &crate::core::events::ToolOutput,
-) -> Option<String> {
-    if !matches!(
-        tool_name.to_ascii_lowercase().as_str(),
-        "create_thread" | "send_thread_message"
-    ) {
-        return None;
-    }
-    let crate::core::events::ToolOutput::Success { data, .. } = result else {
-        return None;
-    };
-    data.get("thread_id")
-        .or_else(|| {
-            data.get("worker")
-                .and_then(|worker| worker.get("thread_id"))
-        })
-        .and_then(|value| value.as_str())
-        .map(str::to_string)
-}
-
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
+    use std::collections::HashMap;
 
     use super::*;
+    use crate::core::workers::WorkerStatus;
+    use crate::orchestration::coordinator_ops::PlannedWorkers;
+
+    /// The coordinator's worker control over `workers`.
+    fn workers(workers: Vec<WorkerSnapshot>) -> Arc<dyn WorkerControl> {
+        PlannedWorkers::for_test(workers, HashMap::new())
+    }
+
+    /// A worker thread on disk, owned by `owner`, as the coordinator
+    /// describes it: `status`, nothing queued, and its last answer.
+    fn described(root: &Path, status: WorkerStatus, last_answer: Option<&str>) -> WorkerSnapshot {
+        let thread_id =
+            crate::core::workers::write_worker_thread("owner", root, None, None, None).unwrap();
+        WorkerSnapshot {
+            thread_id,
+            owner_thread_id: "owner".into(),
+            root: root.to_path_buf(),
+            status,
+            queue_depth: 0,
+            queue: Vec::new(),
+            latest_final_text: last_answer.map(str::to_string),
+            last_error: None,
+            mirror_url: None,
+            mirror: None,
+            current_tool: None,
+            current_tool_input: None,
+            seconds_since_last_activity: None,
+            turn_elapsed_seconds: None,
+            steers: Vec::new(),
+        }
+    }
 
     /// A worker on `mode:<name>` keeps the reference when its root defines
     /// the mode; an unknown mode is refused instead of running the default,
@@ -1117,12 +999,11 @@ mod tests {
     #[tokio::test]
     async fn status_context_reports_latest_input_for_managed_and_unmanaged_threads() {
         let home = crate::test_support::temp_zdx_home();
-        let (manager, _events) =
-            WorkerManager::with_runner(Arc::new(|_| Box::pin(async { Ok("done".into()) })));
-        let id = manager
+        let control = workers(Vec::new());
+        let id = control
             .create_worker("owner", home.path(), "go", None, None, None)
             .unwrap();
-        let empty = get_thread_status(&manager, "owner", &json!({"thread_id": id}), None);
+        let empty = get_thread_status(control.as_ref(), "owner", &json!({"thread_id": id}), None);
         assert!(empty.data().unwrap()["worker"]["context"].is_null());
         let mut thread = thread_persistence::Thread::with_id(id.clone()).unwrap();
         for usage in [
@@ -1143,21 +1024,27 @@ mod tests {
         thread
             .set_model_override(Some("different-current-model".into()))
             .unwrap();
-        let tool = OrchestratorTool {
-            op: Op::Status,
-            backend: Backend::Local(Arc::clone(&manager)),
-        };
         let ctx =
             ToolContext::new(home.path().to_path_buf(), None).with_current_thread_id(Some("owner"));
-        let response = tool.execute(&json!({"thread_id": id}), &ctx).await;
+        let response = run_with_control(
+            Arc::clone(&control),
+            "Get_Thread_Status",
+            &json!({"thread_id": id}),
+            &ctx,
+        )
+        .await;
         let expected = response.data().unwrap()["worker"]["context"].clone();
         assert_eq!(expected["input_tokens"], 105_000);
         assert_eq!(expected["model"], "gpt-6-astra");
-        let listing = get_thread_status(&manager, "owner", &json!({}), None);
+        let listing = get_thread_status(control.as_ref(), "owner", &json!({}), None);
         assert_eq!(listing.data().unwrap()["workers"][0]["context"], expected);
 
-        let (other_manager, _other_events) = WorkerManager::new();
-        let unmanaged = get_thread_status(&other_manager, "owner", &json!({"thread_id": id}), None);
+        let unmanaged = get_thread_status(
+            workers(Vec::new()).as_ref(),
+            "owner",
+            &json!({"thread_id": id}),
+            None,
+        );
         assert_eq!(unmanaged.data().unwrap()["worker"]["managed"], false);
         assert_eq!(unmanaged.data().unwrap()["worker"]["context"], expected);
     }
@@ -1211,23 +1098,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn remove_thread_prompt_lists_and_drops_a_queued_prompt() {
+    #[test]
+    fn remove_thread_prompt_lists_and_drops_a_queued_prompt() {
         let home = crate::test_support::temp_zdx_home();
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-        let (manager, _events) = WorkerManager::with_runner(Arc::new(move |request| {
-            let mut release = release_rx.clone();
-            Box::pin(async move {
-                release.wait_for(|released| *released).await.unwrap();
-                Ok(request.prompt)
-            })
-        }));
-        let id = manager
-            .create_worker("owner", home.path(), "first", None, None, None)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let worker = described(home.path(), WorkerStatus::Running, None);
+        let id = worker.thread_id.clone();
+        let control = workers(vec![worker]);
         let sent = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "stale"}),
         );
@@ -1237,37 +1115,31 @@ mod tests {
         assert_eq!(queue[0]["prompt"], framed);
         let prompt_id = queue[0]["prompt_id"].as_u64().unwrap();
 
-        let removed =
-            remove_thread_prompt(&manager, &json!({"thread_id": id, "prompt_id": prompt_id}));
+        let removed = remove_thread_prompt(
+            control.as_ref(),
+            &json!({"thread_id": id, "prompt_id": prompt_id}),
+        );
         let data = removed.data().unwrap();
         assert_eq!(data["removed"]["prompt"], framed);
         assert_eq!(data["worker"]["queue_depth"], 0);
         assert_eq!(data["worker"]["status"], "running");
 
-        let again =
-            remove_thread_prompt(&manager, &json!({"thread_id": id, "prompt_id": prompt_id}));
+        let again = remove_thread_prompt(
+            control.as_ref(),
+            &json!({"thread_id": id, "prompt_id": prompt_id}),
+        );
         let (code, _, _) = again.error_info().unwrap();
         assert_eq!(code, "remove_thread_prompt_failed");
-        release_tx.send(true).unwrap();
     }
 
-    #[tokio::test]
-    async fn remove_thread_prompt_accepts_a_numeric_string_prompt_id() {
+    #[test]
+    fn remove_thread_prompt_accepts_a_numeric_string_prompt_id() {
         let home = crate::test_support::temp_zdx_home();
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-        let (manager, _events) = WorkerManager::with_runner(Arc::new(move |request| {
-            let mut release = release_rx.clone();
-            Box::pin(async move {
-                release.wait_for(|released| *released).await.unwrap();
-                Ok(request.prompt)
-            })
-        }));
-        let id = manager
-            .create_worker("owner", home.path(), "first", None, None, None)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let worker = described(home.path(), WorkerStatus::Running, None);
+        let id = worker.thread_id.clone();
+        let control = workers(vec![worker]);
         let sent = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "stale"}),
         );
@@ -1276,26 +1148,17 @@ mod tests {
             .unwrap();
 
         let removed = remove_thread_prompt(
-            &manager,
+            control.as_ref(),
             &json!({"thread_id": id, "prompt_id": prompt_id.to_string()}),
         );
         let data = removed.data().unwrap();
         assert_eq!(data["removed"]["prompt_id"], prompt_id);
         assert_eq!(data["worker"]["queue_depth"], 0);
-        release_tx.send(true).unwrap();
     }
 
-    #[tokio::test]
-    async fn send_thread_message_steers_a_running_worker_and_queues_otherwise() {
+    #[test]
+    fn send_thread_message_steers_a_running_worker_and_queues_otherwise() {
         let home = crate::test_support::temp_zdx_home();
-        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
-        let (manager, _events) = WorkerManager::with_runner(Arc::new(move |request| {
-            let mut release = release_rx.clone();
-            Box::pin(async move {
-                release.wait_for(|released| *released).await.unwrap();
-                Ok(request.prompt)
-            })
-        }));
         let schema = definition_for(Op::Send).input_schema;
         assert_eq!(
             schema["properties"]["delivery"]["enum"],
@@ -1308,12 +1171,15 @@ mod tests {
                 .contains(&json!("delivery"))
         );
 
-        let id = manager
-            .create_worker("owner", home.path(), "first", None, None, None)
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        let worker = described(home.path(), WorkerStatus::Running, None);
+        let id = worker.thread_id.clone();
+        let steer_file = home.path().join("steer.jsonl");
+        let control = PlannedWorkers::for_test(
+            vec![worker],
+            HashMap::from([(id.clone(), steer_file.clone())]),
+        );
         let steered = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "detail", "delivery": "steer"}),
         );
@@ -1321,40 +1187,33 @@ mod tests {
         assert_eq!(data["outcome"], "in_turn");
         assert_eq!(data["worker"]["queue_depth"], 0, "nothing queued");
         assert_eq!(data["worker"]["steers"][0]["state"], "pending");
+        let taken = crate::core::steer::SteerFile::new(steer_file).take();
+        assert_eq!(taken.len(), 1, "the running turn's steer file has it");
+        assert!(taken[0].text.ends_with("detail"), "{:?}", taken[0]);
 
         let invalid = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "x", "delivery": "later"}),
         );
         assert_eq!(invalid.error_info().unwrap().0, "invalid_input");
 
         let queued = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "next task"}),
         );
         assert_eq!(queued.data().unwrap()["worker"]["queue_depth"], 1);
-        release_tx.send(true).unwrap();
     }
 
-    #[tokio::test]
-    async fn last_answer_is_returned_only_when_requested() {
+    #[test]
+    fn last_answer_is_returned_only_when_requested() {
         let home = crate::test_support::temp_zdx_home();
-        let (manager, _events) =
-            WorkerManager::with_runner(Arc::new(|_| Box::pin(async { Ok("the answer".into()) })));
-        let id = manager
-            .create_worker("owner", home.path(), "go", None, None, None)
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !manager.snapshot(&id).is_some_and(|s| s.is_idle()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("worker finishes");
+        let worker = described(home.path(), WorkerStatus::Completed, Some("the answer"));
+        let id = worker.thread_id.clone();
+        let control = workers(vec![worker]);
 
-        let status = |input: Value| get_thread_status(&manager, "owner", &input, None);
+        let status = |input: Value| get_thread_status(control.as_ref(), "owner", &input, None);
         let default = status(json!({"thread_id": id}));
         let worker = &default.data().unwrap()["worker"];
         assert_eq!(worker["status"], "completed");
@@ -1372,7 +1231,7 @@ mod tests {
         );
 
         let sent = send_thread_message(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "message": "again"}),
         );
@@ -1383,9 +1242,8 @@ mod tests {
             "mutation results never repeat the previous answer"
         );
 
-        let (other_manager, _other_events) = WorkerManager::new();
         let unmanaged = get_thread_status(
-            &other_manager,
+            workers(Vec::new()).as_ref(),
             "owner",
             &json!({"thread_id": id, "include_last_answer": true}),
             None,
@@ -1393,28 +1251,16 @@ mod tests {
         assert!(unmanaged.data().unwrap()["worker"]["latest_final_text"].is_null());
     }
 
-    #[tokio::test]
-    async fn long_last_answer_points_at_a_file_with_the_full_text() {
+    #[test]
+    fn long_last_answer_points_at_a_file_with_the_full_text() {
         let home = crate::test_support::temp_zdx_home();
         let answer = format!("{}\nline two\nEND", "a".repeat(8500));
-        let runner_answer = answer.clone();
-        let (manager, _events) = WorkerManager::with_runner(Arc::new(move |_| {
-            let text = runner_answer.clone();
-            Box::pin(async move { Ok(text) })
-        }));
-        let id = manager
-            .create_worker("owner", home.path(), "go", None, None, None)
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !manager.snapshot(&id).is_some_and(|s| s.is_idle()) {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("worker finishes");
+        let worker = described(home.path(), WorkerStatus::Completed, Some(&answer));
+        let id = worker.thread_id.clone();
+        let control = workers(vec![worker]);
 
         let status = get_thread_status(
-            &manager,
+            control.as_ref(),
             "owner",
             &json!({"thread_id": id, "include_last_answer": true}),
             None,
@@ -1447,17 +1293,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn bound_tools_require_current_thread_id() {
+    async fn thread_controls_require_current_thread_id() {
         let _home = crate::test_support::temp_zdx_home();
-        let (manager, _rx) = WorkerManager::with_runner(std::sync::Arc::new(|_req| {
-            Box::pin(async { Ok(String::new()) })
-        }));
-        let tool = OrchestratorTool {
-            op: Op::Status,
-            backend: Backend::Local(manager),
-        };
         let ctx = ToolContext::new(std::path::PathBuf::from("."), None);
-        let output = tool.execute(&json!({}), &ctx).await;
+        let output =
+            run_with_control(workers(Vec::new()), "Get_Thread_Status", &json!({}), &ctx).await;
         let (code, _, _) = output.error_info().unwrap();
         assert_eq!(code, "no_thread");
     }

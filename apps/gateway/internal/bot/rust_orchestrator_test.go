@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/tallesborges/zdx/apps/gateway/internal/engine"
-	"github.com/tallesborges/zdx/apps/gateway/internal/sandbox"
 )
 
 // orchestratorTools are the tool names a model request offers, lowercased.
@@ -66,9 +65,8 @@ func threadMessages(r *realRust, thread, role string) []string {
 // Get_Thread_Status; the worker runs as its own `zdx exec` against the mock
 // model; its result comes back to the orchestrator thread as a
 // `[worker update]` turn of its own, routed to the topic, held for the
-// renderer, and delivered there once. Against the Rust service and the Go
-// coordinator; under the coordinator its turns run through its runner and
-// its workers are its own processes.
+// renderer, and delivered there once. Its turns run through the Go
+// coordinator's runner and its workers are the coordinator's processes.
 func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 	var r *realRust
 	root := ""
@@ -99,10 +97,6 @@ func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 	root = r.h.RootForChat(-100)
 	threadID := realThread
 	setup := engine.Submit{ThreadID: &threadID, Root: root, Text: "setup"}
-	if r.coordinator == "" {
-		m := mockModel
-		setup.Model = &m
-	}
 	sub, err := r.eng.SubmitFollow(context.Background(), setup)
 	if err != nil {
 		t.Fatalf("create the orchestrator thread: %v\n%s", err, r.log())
@@ -198,13 +192,11 @@ func TestRealRustOrchestratorWorkerRoundTrip(t *testing.T) {
 		t.Fatalf("the topic turn and the update turn each record pending and final: %+v", d)
 	}
 	r.requireRunner(realThread, 3)
-	if r.coordinator != "" {
-		if !strings.Contains(r.log(), "worker "+worker+" of thread "+realThread+" runs") {
-			t.Fatalf("the coordinator ran the worker:\n%s", r.log())
-		}
-		if kept := r.keptInputs(); len(kept) != 0 {
-			t.Fatalf("every saved turn's input is gone: %+v", kept)
-		}
+	if !strings.Contains(r.log(), "worker "+worker+" of thread "+realThread+" runs") {
+		t.Fatalf("the coordinator ran the worker:\n%s", r.log())
+	}
+	if kept := r.keptInputs(); len(kept) != 0 {
+		t.Fatalf("every saved turn's input is gone: %+v", kept)
 	}
 }
 
@@ -239,10 +231,6 @@ func startOrchestrator(t *testing.T, dst **realRust, reply providerReply) *realR
 	time.Sleep(300 * time.Millisecond) // the bridge resubscribes
 	threadID := realThread
 	setup := engine.Submit{ThreadID: &threadID, Root: r.h.RootForChat(-100), Text: "setup"}
-	if r.coordinator == "" {
-		m := mockModel
-		setup.Model = &m
-	}
 	sub, err := r.eng.SubmitFollow(context.Background(), setup)
 	if err != nil {
 		t.Fatalf("create the orchestrator thread: %v\n%s", err, r.log())
@@ -302,8 +290,7 @@ func dig(v any, keys ...string) any {
 	return v
 }
 
-// The six thread controls on one real worker, the same steps against the
-// Rust service and the Go coordinator. Turn 1, while the worker's first
+// The six thread controls on one real worker, on the Go coordinator. Turn 1, while the worker's first
 // prompt runs: Get_Thread_Status, Send_Thread_Message twice (both wait),
 // a steer, Remove_Thread_Prompt (the second message), and Cancel_Thread.
 // The worker's first prompt is stopped and the waiting ones never run; its
@@ -452,10 +439,8 @@ func TestRealRustOrchestratorSixThreadControls(t *testing.T) {
 	// The cancelled result's one notice, in the topic, before its review.
 	r.requireNoticeBefore(`🚫 Worker 🛠 <a href="https://t.me/x/app?startapp=`+id+`">six worker</a> was cancelled · reviewing…`, "UPDATE-SEEN")
 	r.requireRunner(realThread, 4)
-	if r.coordinator != "" {
-		if kept := r.keptInputs(); len(kept) != 0 {
-			t.Fatalf("no input is left kept: %+v", kept)
-		}
+	if kept := r.keptInputs(); len(kept) != 0 {
+		t.Fatalf("no input is left kept: %+v", kept)
 	}
 }
 
@@ -578,9 +563,6 @@ func (r *realRust) requireNoticeBefore(notice, answer string) {
 // and its result is delivered once. The message's input stays kept as the
 // coordinator recorded it (its turn may have run in part), never pending.
 func TestRealRustOrchestratorRunnerKilledAfterCreate(t *testing.T) {
-	if sandbox.Coordinator(t) == "" {
-		t.Skip("a runner of its own to kill: the Go coordinator's")
-	}
 	r, requests := stopAfterCreate(t, func(r *realRust) {
 		out, _ := exec.Command("pkill", "-KILL", "-f", "engine chat-turn --thread "+realThread).CombinedOutput()
 		r.t.Logf("killed the runner: %s", out)
@@ -608,7 +590,7 @@ func TestRealRustOrchestratorRunnerKilledAfterCreate(t *testing.T) {
 
 // A cancel right after Create_Thread took effect: the turn ends cancelled,
 // nothing of it runs again, the worker it created still runs once, and
-// its result is delivered once. The same against the Rust service.
+// its result is delivered once.
 func TestRealRustOrchestratorCancelAfterCreate(t *testing.T) {
 	r, requests := stopAfterCreate(t, func(r *realRust) {
 		r.h.HandleCallback(context.Background(), tap(r.t, "cancel:-100:42", 1, ""))
@@ -621,10 +603,8 @@ func TestRealRustOrchestratorCancelAfterCreate(t *testing.T) {
 		t.Fatalf("a cancelled turn is no failure: %v", r.events(realThread, "notice"))
 	}
 	r.requireRunner(realThread, 3)
-	if r.coordinator != "" {
-		if kept := r.keptInputs(); len(kept) != 0 {
-			t.Fatalf("an interrupted, saved turn keeps no input: %+v", kept)
-		}
+	if kept := r.keptInputs(); len(kept) != 0 {
+		t.Fatalf("an interrupted, saved turn keeps no input: %+v", kept)
 	}
 }
 
@@ -802,7 +782,7 @@ func steerIDOf(t *testing.T, result map[string]any) string {
 // A steer to a running worker reaches the prompt it runs: the worker's
 // next model request (after its tool) carries it, its thread saves it once,
 // the worker runs no other prompt, and the one update says it was read in
-// that turn. The same against the Rust service and the Go coordinator.
+// that turn.
 func TestRealRustOrchestratorSteerReachesTheRunningWorker(t *testing.T) {
 	sw := runSteerWorld(t, []step{steerStep("toolu_steer", "STEER-NOTE")}, func(ctx context.Context, n int, w http.ResponseWriter) {
 		if n == 0 {
@@ -840,8 +820,7 @@ func TestRealRustOrchestratorSteerReachesTheRunningWorker(t *testing.T) {
 // request already out) is queued as the next prompt when the turn ends,
 // behind a message that was waiting already: the worker runs the waiting
 // message, then the steer, each once; the first update says the steer was
-// not read in time. The same against the Rust service and the Go
-// coordinator.
+// not read in time.
 func TestRealRustOrchestratorLateSteerQueuesBehindWaitingPrompts(t *testing.T) {
 	queued := step{id: "toolu_queue", tool: "Send_Thread_Message", input: func(w string) map[string]any {
 		return map[string]any{"thread_id": w, "message": "QUEUED-NOTE"}

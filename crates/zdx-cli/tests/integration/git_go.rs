@@ -127,8 +127,7 @@ fn json(output: &std::process::Output) -> Value {
 /// not running in the sandbox) and falls back to `--root`.
 #[test]
 fn test_real_zdx_go_answers_git_views() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let sb = sandbox();
@@ -138,7 +137,7 @@ fn test_real_zdx_go_answers_git_views() {
     git(&sb.root, &["commit", "-q", "-m", "first"]);
     std::fs::write(sb.root.join("a.txt"), "two\n").unwrap();
     std::fs::write(sb.root.join("new.txt"), "new\n").unwrap();
-    let program = PathBuf::from(bin);
+    let program = bin;
 
     let status = json(&zdx_git(&sb, &program, &["status"]).output().unwrap());
     assert_eq!(status["repository"]["root"], sb.root.to_str().unwrap());

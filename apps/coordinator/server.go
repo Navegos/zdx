@@ -82,11 +82,11 @@ const CanonicalTimeout = 2 * time.Minute
 // threadViews are the views of the thread_views capability.
 var threadViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_trajectory": true, "thread_workers": true, "thread_context": true}
 
-// liveWorkerViews are the thread views built with this server's live
-// workers (their status, queue, error, and the list rollups), passed to the
-// runner with the request, as the engine service builds them from its own
-// worker manager.
-var liveWorkerViews = map[string]bool{"threads_list": true, "thread_view": true, "thread_workers": true}
+// liveWorkerViews are the catalog and the thread views built with this
+// server's live workers (their status, queue, error, the list rollups, an
+// orchestrator's card, and which threads are managed workers), passed to the
+// runner with the request.
+var liveWorkerViews = map[string]bool{"catalog": true, "threads_list": true, "thread_view": true, "thread_workers": true}
 
 // ThreadOpTimeout bounds one runner-answered catalog or update_thread.
 const ThreadOpTimeout = 30 * time.Second
@@ -106,8 +106,8 @@ const requestLimit = 64 << 20
 type Server struct {
 	Home   string
 	Runner string
-	// Root is the views root: thread views are built for it (as `zdx
-	// engine serve --root`). Empty is the ZDX home's parent working
+	// Root is the views root: thread views are built for it (`zdx-go
+	// coordinator --root`). Empty is the ZDX home's parent working
 	// directory at Serve.
 	Root string
 	// Env is the runners' environment; nil is this process's.
@@ -118,7 +118,11 @@ type Server struct {
 	mu      sync.Mutex
 	nextID  uint64
 	threads map[string]*threadState
-	subs    map[*subscriber]struct{}
+	// profiles are the persistent profiles of the threads this server
+	// opened as profile threads (the runner names it in its answer) or
+	// gave one (`update_thread`), by thread id; `status` reports them.
+	profiles map[string]string
+	subs     map[*subscriber]struct{}
 	// draining are runners whose turn is saved and who still wait for
 	// their background commands; they hold no lease.
 	draining map[chan struct{}]func()
@@ -365,9 +369,9 @@ func errorReply(code, format string, args ...any) map[string]any {
 }
 
 // Listen takes the home's engine socket for this server. It refuses when
-// an engine service (Rust or another coordinator) runs on the home, and
-// writes run/engine.pid with this process, so `zdx engine serve` refuses
-// to start while it runs. The returned stop closes the listener and
+// an engine service (another coordinator, or an older build's Rust engine
+// service) runs on the home, and writes run/engine.pid with this process,
+// so such a service refuses to start while it runs. The returned stop closes the listener and
 // removes both files it still owns.
 func (s *Server) Listen() (net.Listener, func(), error) {
 	run := filepath.Join(s.Home, "run")
@@ -498,8 +502,7 @@ func (s *Server) drain() {
 	}
 	s.workers.wg.Wait()
 	s.startup.Wait()
-	// Runners still waiting for background commands stop with the server,
-	// as the Rust service's children stop with it.
+	// Runners still waiting for background commands stop with the server.
 	s.mu.Lock()
 	var waits []chan struct{}
 	for done, stop := range s.draining {
@@ -678,7 +681,7 @@ func (s *Server) status(conn net.Conn, line []byte) {
 	// settled is the whole server's (Rust settled(None)), whichever
 	// thread the request names.
 	for id, th := range s.threads {
-		st := threadStatus(id, th)
+		st := s.threadStatus(id, th)
 		if s.ownerBusy(id) {
 			st["settled"] = false
 		}
@@ -690,7 +693,7 @@ func (s *Server) status(conn net.Conn, line []byte) {
 		threads = append(threads, st)
 	}
 	if req.ThreadID != nil && len(threads) == 0 {
-		st := threadStatus(*req.ThreadID, &threadState{})
+		st := s.threadStatus(*req.ThreadID, &threadState{})
 		st["workers"] = s.ownerWorkers(*req.ThreadID)
 		if s.ownerBusy(*req.ThreadID) {
 			st["settled"] = false
@@ -706,7 +709,10 @@ func (s *Server) status(conn net.Conn, line []byte) {
 	}})
 }
 
-func threadStatus(id string, th *threadState) map[string]any {
+// threadStatus is one thread's status (s.mu held). Its profile is the one
+// this server knows (profiles), else null: an ordinary thread, or a profile
+// thread it has not opened since it started.
+func (s *Server) threadStatus(id string, th *threadState) map[string]any {
 	state, turn := "idle", any(nil)
 	switch {
 	case th.running != nil:
@@ -720,8 +726,12 @@ func threadStatus(id string, th *threadState) map[string]any {
 	if th.route != nil {
 		route = th.route
 	}
+	var profile any
+	if name, ok := s.profiles[id]; ok {
+		profile = name
+	}
 	return map[string]any{
-		"thread_id": id, "profile": nil, "state": state, "running_turn": turn,
+		"thread_id": id, "profile": profile, "state": state, "running_turn": turn,
 		"queued_inputs": len(th.queue), "route": route, "settled": th.running == nil && th.held == nil && len(th.queue) == 0 && !th.reconciling && !th.exclusive && th.feedback == 0, "workers": []any{},
 	}
 }
@@ -1085,8 +1095,7 @@ func (s *Server) drainThread(ctx context.Context, threadID string) {
 		cancelled := turnCtx.Err() != nil
 		cancel()
 		if !sawFinished {
-			// The runner reported no outcome: say how the turn ended, as
-			// the Rust service ends a turn that could not run.
+			// The runner reported no outcome: say how the turn ended.
 			status := map[string]any{"status": "failed", "kind": "internal", "message": outcomeMessage(out)}
 			if out.Result == NotStarted && cancelled {
 				status = map[string]any{"status": "interrupted"}
@@ -1475,7 +1484,8 @@ func (s *Server) openThread(t Turn, profile, model *string) map[string]any {
 		return nil
 	}
 	line, _ := json.Marshal(map[string]any{"op": "coordinator_open_ordinary_thread", "thread_id": t.ThreadID, "root": t.Root, "model": *model})
-	return s.threadOpened(line)
+	_, refusal := s.threadOpened(line)
+	return refusal
 }
 
 // resetThread deletes a thread's history (`/new` in a chat without
@@ -1523,6 +1533,9 @@ func (s *Server) resetThread(ctx context.Context, conn net.Conn, line []byte) {
 	}
 	reset := err == nil && json.Unmarshal(reply, &head) == nil && head.Reply == "ok"
 	if reset {
+		s.mu.Lock()
+		delete(s.profiles, id)
+		s.mu.Unlock()
 		for _, in := range stale {
 			if err := remove(s.Home, in.ID); err != nil {
 				log.Printf("zdx-go coordinator: thread %s was reset, but its kept input %s (%s) cannot be dropped: %v", id, in.ID, in.State, err)
@@ -1594,6 +1607,13 @@ func (s *Server) updateThread(ctx context.Context, conn net.Conn, line []byte) {
 	if err != nil {
 		write(conn, errorReply("internal", "%v", err))
 		return
+	}
+	var answer struct {
+		Reply string `json:"reply"`
+	}
+	var name string
+	if json.Unmarshal(reply, &answer) == nil && answer.Reply == "thread_updated" && json.Unmarshal(req.PersistentProfile, &name) == nil {
+		s.setProfile(req.ThreadID, name)
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	_, _ = conn.Write(append(reply, '\n'))

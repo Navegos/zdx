@@ -1,5 +1,5 @@
 // Package cli is `zdx-go gateway`, the Go Telegram bot and Mini App gateway
-// for zdx. It talks to the Rust engine service over its Unix socket
+// for zdx. It talks to the engine service over its Unix socket
 // and owns only Telegram transport, presentation and HTTP.
 //
 // `serve` refuses to start: the bot runs as the service argv

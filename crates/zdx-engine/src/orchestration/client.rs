@@ -66,7 +66,7 @@ impl EngineClient {
             std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
         ) {
             anyhow::anyhow!(
-                "the engine service is not running (no listener at {}); install it once with `zdx service install engine`, then start it with `zdx service start engine` (or run `zdx engine serve` in the foreground)",
+                "the engine service is not running (no listener at {}); install it once with `zdx service install engine`, then start it with `zdx service start engine`",
                 self.socket.display()
             )
         } else {
@@ -204,5 +204,26 @@ pub fn ok(reply: Reply) -> Result<Reply> {
     match reply {
         Reply::Error { message, .. } => bail!("{message}"),
         other => Ok(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::orchestration::protocol::Request;
+
+    #[tokio::test]
+    async fn a_missing_service_names_the_command_to_start_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = EngineClient::at(dir.path().join("none.sock"));
+        let err = client
+            .call(&Request::Status { thread_id: None })
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("zdx service start engine"),
+            "{err}"
+        );
+        assert!(client.workers(None).await.is_empty());
     }
 }

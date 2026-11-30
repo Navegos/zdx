@@ -2,9 +2,9 @@
 //! Rust runner for, through `zdx engine thread-op`, for persistent-profile
 //! (orchestrator) threads: open one, run one of its thread controls (or a
 //! worker control of the bot: cancel, a mirror topic's message) against the
-//! coordinator's workers, with the worker events the engine service's
-//! `WorkerManager` would emit for it, write a worker's `[worker update]`
-//! text, and list the workers' legacy mirror topics.
+//! coordinator's workers, with the worker events the call causes, write a
+//! worker's `[worker update]` text, and list the workers' legacy mirror
+//! topics.
 //! The coordinator owns the workers (their queue and processes); Rust keeps
 //! every thread write and the tools' own rules (SPEC §18 Go coordinator).
 
@@ -128,9 +128,9 @@ enum CoordinatorOp {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum WorkerAction {
-    /// `WorkerManager::cancel`.
+    /// Stops the running turn and clears the queue.
     Cancel,
-    /// `WorkerManager::enqueue_from_topic`: a message typed in the worker's
+    /// A message typed in the worker's
     /// mirror topic. A managed worker keeps its owner; an unmanaged thread is
     /// re-attached owning itself.
     EnqueueFromTopic,
@@ -151,7 +151,7 @@ enum Effect {
     /// Stop the worker's running turn (a cancel); it ends `cancelled`.
     Stop { thread_id: String },
     /// A steer was appended to the running turn's steer file: settle it
-    /// when the turn ends, as `crate::core::workers` settles its own.
+    /// when the turn ends.
     SteerPending {
         thread_id: String,
         steer_id: u64,
@@ -231,7 +231,7 @@ async fn thread_input(op: CoordinatorOp) -> Result<Value> {
                 .canonicalize()
                 .with_context(|| format!("project root does not exist: {}", root.display()))?;
             let id = tokio::task::spawn_blocking(move || {
-                super::runtime::open_ordinary_thread(Some(&thread_id), &root, Some(&model))
+                super::turns::open_ordinary_thread(Some(&thread_id), &root, Some(&model))
             })
             .await
             .context("open the thread")??;
@@ -289,17 +289,19 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             let root = root
                 .canonicalize()
                 .with_context(|| format!("project root does not exist: {}", root.display()))?;
-            let id = tokio::task::spawn_blocking(move || {
-                super::runtime::open_profile_thread(
+            let (id, profile) = tokio::task::spawn_blocking(move || {
+                let id = super::turns::open_profile_thread(
                     Some(&thread_id),
                     &root,
                     profile.as_deref(),
                     model.as_deref(),
-                )
+                )?;
+                let profile = crate::core::thread_persistence::read_persistent_profile(&id)?;
+                anyhow::Ok((id, profile))
             })
             .await
             .context("open the thread")??;
-            Ok(json!({"reply": "thread_opened", "thread_id": id}))
+            Ok(json!({"reply": "thread_opened", "thread_id": id, "profile": profile}))
         }
         op @ (CoordinatorOp::OpenOrdinaryThread { .. } | CoordinatorOp::LastUserMessage { .. }) => {
             thread_input(op).await
@@ -315,7 +317,7 @@ async fn run(op: CoordinatorOp) -> Result<Value> {
             mirrors,
             next_prompt_id,
         } => {
-            let scope = super::runtime::ThreadControlScope::load(&owner_thread_id, &config_root)?;
+            let scope = super::turns::ThreadControlScope::load(&owner_thread_id, &config_root)?;
             let planned = Arc::new(PlannedWorkers {
                 state: Mutex::new(Planned {
                     workers,
@@ -426,10 +428,9 @@ async fn worker_mirrors() -> Result<Value> {
 }
 
 /// A coordinator's workers, as it described them, changed by one thread
-/// control call the way the engine service's `WorkerManager` changes its
-/// own (`crate::core::workers`): the coordinator then applies the changed
+/// control call: the coordinator then applies the changed
 /// workers and the effects, under the same lock it held while it asked.
-struct PlannedWorkers {
+pub(crate) struct PlannedWorkers {
     state: Mutex<Planned>,
 }
 
@@ -444,8 +445,8 @@ struct Planned {
     /// Workers the call touched (Rust `touched_at`: created, re-attached,
     /// or steered), newest last.
     touched: Vec<String>,
-    /// The worker events of the call, in the order the engine service's
-    /// `WorkerManager` emits them: `created`, `prompted`, `queue_changed`
+    /// The worker events of the call, in order: `created`, `prompted`,
+    /// `queue_changed`
     /// (the coordinator emits `activity` and `completed` itself).
     events: Vec<WorkerEvent>,
 }
@@ -648,6 +649,21 @@ fn queued_worker(thread_id: &str, owner: &str, root: PathBuf) -> WorkerSnapshot 
 }
 
 impl PlannedWorkers {
+    /// The coordinator's worker control over `workers`, for tests of the
+    /// thread-control tools; `steer_files` are the running turns that take
+    /// steers.
+    #[cfg(test)]
+    pub(crate) fn for_test(
+        workers: Vec<WorkerSnapshot>,
+        steer_files: std::collections::HashMap<String, PathBuf>,
+    ) -> Arc<dyn WorkerControl> {
+        let mut planned = Planned::new(workers, Vec::new(), std::collections::HashMap::new(), 1);
+        planned.steer_files = steer_files;
+        Arc::new(Self {
+            state: Mutex::new(planned),
+        })
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Planned> {
         self.state
             .lock()
@@ -749,8 +765,7 @@ impl WorkerControl for PlannedWorkers {
                 snapshot,
             ));
         };
-        // The engine service's rules for a local worker
-        // (`WorkerManager::steer`): the caller owns the worker from now on,
+        // The rules for a local worker: the caller owns the worker from now on,
         // whatever happens next; a running turn whose steer file is open
         // takes the steer at its next safe point; otherwise it is queued.
         let running = worker.status == WorkerStatus::Running;
@@ -892,7 +907,7 @@ impl WorkerControl for PlannedWorkers {
 }
 
 impl PlannedWorkers {
-    /// `WorkerManager::enqueue_from_topic`: no `prompted` event (the
+    /// A message typed in the worker's mirror topic: no `prompted` event (the
     /// user's message is already in the topic).
     fn enqueue_from_topic(&self, worker_thread_id: &str, message: &str) -> Result<WorkerSnapshot> {
         ensure!(!message.trim().is_empty(), "Worker message cannot be empty");

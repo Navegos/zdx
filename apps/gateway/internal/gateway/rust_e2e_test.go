@@ -82,13 +82,15 @@ func textIn(topic float64, prefix string) func(map[string]any) bool {
 	}
 }
 
-// The whole gateway against a real `zdx engine serve` (temp home,
-// mock model endpoint, fake Bot API), wired as serve wires it: a polled
+// The whole gateway against a real engine service (the Go coordinator with a
+// real zdx runner; temp home, mock model endpoint, fake Bot API), wired as
+// serve wires it: a polled
 // message runs a followed turn and its reply goes out; Mini App feedback
 // posted over HTTP gets the chat notice, and its unfollowed turn is
 // delivered by the renderer bridge.
 func TestRealGatewayEndToEnd(t *testing.T) {
 	bin := sandbox.RustBinary(t)
+	coordinator := sandbox.Coordinator(t)
 	home, err := os.MkdirTemp("", "zg")
 	if err != nil {
 		t.Fatal(err)
@@ -119,7 +121,7 @@ func TestRealGatewayEndToEnd(t *testing.T) {
 	socket := engine.SocketPath(home)
 	// startService runs the service and returns its stop.
 	startService := func() (stop func()) {
-		cmd := exec.Command(bin, "--root", root, "engine", "serve")
+		cmd := exec.Command(coordinator, "coordinator", "--root", root, "serve", "--runner", bin)
 		cmd.Dir = root
 		cmd.Env = []string{"PATH=" + os.Getenv("PATH"), "TMPDIR=" + os.Getenv("TMPDIR"), "HOME=" + home, "ZDX_HOME=" + home,
 			"ANTHROPIC_API_KEY=test-api-key", "ANTHROPIC_BASE_URL=" + provider.URL}

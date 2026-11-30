@@ -24,9 +24,10 @@ import (
 	"github.com/tallesborges/zdx/apps/shared/protocol"
 )
 
-// service is an engine socket server in its own process: the Rust engine
-// service (`zdx engine serve`, chat_turns in_process or child) or `zdx-go
-// coordinator serve`, so a test can kill it with SIGKILL.
+// service is an engine socket server in its own process, so a test can
+// kill it with SIGKILL: `zdx-go coordinator serve` ("go"), or the Rust
+// engine service of a retained older build ("in_process", `zdx engine
+// serve`; this build has none).
 type service struct {
 	t     *testing.T
 	mode  string
@@ -198,33 +199,38 @@ type drainRun struct {
 
 // The server dies (SIGKILL) after turn 1 is saved, while that turn's
 // runner still waits for two commands: one moved to the background after
-// the foreground bound, and one started with `background: true`. The Rust
-// service (in process, and with child turns) and the Go coordinator must
-// leave the same result: the waiting runner stops with its server, the
-// moved command stops with its runner, and the `background: true` command
-// keeps running. After a restart the next turn runs, `background_output`
-// reports both jobs the same way, and the thread has the same shape.
+// the foreground bound, and one started with `background: true`. The Go
+// coordinator must leave the result the retained older build's Rust
+// engine service left (RollbackZdxEnv): the waiting runner stops with its
+// server, the moved command stops with its runner, and the `background:
+// true` command keeps running. After a restart the next turn runs,
+// `background_output` reports both jobs the same way, and the thread has
+// the same shape.
 func TestRealServerDeathDuringABackgroundDrainMatchesRust(t *testing.T) {
 	runner := realRunner(t)
 	zdxGo := os.Getenv(ZdxGoEnv)
 	if zdxGo == "" {
 		missing(t, ZdxGoEnv+" not set")
 	}
+	oldZdx := os.Getenv(RollbackZdxEnv)
+	if oldZdx == "" {
+		missing(t, RollbackZdxEnv+" not set")
+	}
 	runs := map[string]drainRun{}
-	for _, mode := range []string{"in_process", "child", "go"} {
+	for mode, bin := range map[string]string{"in_process": oldZdx, "go": runner} {
 		t.Run(mode, func(t *testing.T) {
-			runs[mode] = crashDuringDrain(t, mode, runner, zdxGo)
+			runs[mode] = crashDuringDrain(t, mode, bin, zdxGo)
 			t.Logf("%+v", runs[mode])
 		})
 	}
-	if len(runs) != 3 {
+	if len(runs) != 2 {
 		return
 	}
 	want := runs["in_process"]
-	for _, mode := range []string{"child", "go"} {
+	for _, mode := range []string{"go"} {
 		got := runs[mode]
 		if strings.Join(got.Shape, "|") != strings.Join(want.Shape, "|") || got.Moved != want.Moved || got.Detached != want.Detached {
-			t.Errorf("%s differs from the Rust service in process:\n%+v\n%+v", mode, got, want)
+			t.Errorf("%s differs from the older build's Rust service:\n%+v\n%+v", mode, got, want)
 		}
 	}
 	t.Logf("in process: %+v", want)
@@ -272,9 +278,6 @@ func crashDuringDrain(t *testing.T, mode, runner, zdxGo string) drainRun {
 	}))
 	t.Cleanup(srv.Close)
 	config := "model = \"anthropic:claude-sonnet-5\"\nbash_foreground_bound_secs = 1\n"
-	if mode != "go" {
-		config += "\n[engine]\nchat_turns = \"" + mode + "\"\n"
-	}
 	if err := os.WriteFile(filepath.Join(f.home, "config.toml"), []byte(config), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -325,11 +328,6 @@ func crashDuringDrain(t *testing.T, mode, runner, zdxGo string) drainRun {
 	}
 
 	s.start()
-	if mode != "go" {
-		if entries, _ := os.ReadDir(filepath.Join(f.home, "run", "chat-turns")); len(entries) != 0 {
-			t.Fatalf("chat-turn files left: %v", entries)
-		}
-	}
 	if got := final(turn("after restart")); got != "completed:T2" {
 		t.Fatalf("turn 2: %q\n%s", got, s.output())
 	}

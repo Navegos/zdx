@@ -192,8 +192,7 @@ fn test_jobs_history_stays_in_rust() {
 /// consumes the occurrence, archives the file, and records one attempt.
 #[tokio::test]
 async fn test_real_jobs_program_runs_a_once_job_through_rust() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let sb = sandbox();
@@ -253,8 +252,7 @@ async fn test_real_jobs_program_runs_a_once_job_through_rust() {
 /// interrupted, and removes its PID file and context record when stopped.
 #[tokio::test]
 async fn test_real_jobs_scheduler_runs_and_recovers_once_jobs() {
-    let Some(bin) = std::env::var_os("ZDX_GO_TEST_BIN").filter(|bin| !bin.is_empty()) else {
-        eprintln!("skipped: ZDX_GO_TEST_BIN not set");
+    let Some(bin) = crate::fixtures::go_test_bin() else {
         return;
     };
     let sb = sandbox();
