@@ -30,6 +30,23 @@ pub fn png_noise(width: u32, height: u32, mut seed: u32) -> Vec<u8> {
     })
 }
 
+/// `png` with an `eXIf` chunk holding EXIF orientation `orientation` (1 to
+/// 8) right after its header.
+///
+/// # Panics
+/// When `png` is not a PNG.
+#[must_use]
+pub fn png_with_orientation(png: &[u8], orientation: u8) -> Vec<u8> {
+    assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n", "not a PNG");
+    let mut tiff = b"MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
+    tiff.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
+    let header_end = 8 + 8 + 13 + 4;
+    let mut out = png[..header_end].to_vec();
+    chunk(&mut out, *b"eXIf", &tiff);
+    out.extend_from_slice(&png[header_end..]);
+    out
+}
+
 /// The width and height in a PNG's header.
 ///
 /// # Panics

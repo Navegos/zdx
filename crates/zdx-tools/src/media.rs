@@ -4,9 +4,10 @@
 //! or re-encodes pixels itself.
 //!
 //! Each call starts `zdx-go media`, writes one JSON request on its stdin,
-//! and reads one JSON reply. The program is `$ZDX_GO` (an absolute path) or
-//! the installed `~/.local/bin/zdx-go`, as for every `zdx-go` command; it
-//! needs no network, root, or running service. Only image paths start it,
+//! and reads one JSON reply. The program is `$ZDX_GO` (an absolute path),
+//! else the `zdx-go` next to this executable (the pair a deploy or an engine
+//! generation installs together), else `~/.local/bin/zdx-go`; it needs no
+//! network, root, or running service. Only image paths start it,
 //! so text-only runs never need it. A missing or mismatched helper is a
 //! clear [`MediaError::Unavailable`], never a silent pass-through.
 
@@ -71,13 +72,23 @@ impl std::fmt::Display for MediaError {
 
 impl std::error::Error for MediaError {}
 
-/// The helper program: `$ZDX_GO`, else `~/.local/bin/zdx-go`.
+/// The helper program: `$ZDX_GO`, else the `zdx-go` next to this executable
+/// (its pair: `~/.local/bin`, or an engine generation's directory), else
+/// `~/.local/bin/zdx-go`.
 fn program() -> Result<PathBuf, MediaError> {
+    let sibling = || {
+        std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("zdx-go")))
+            .filter(|path| path.is_file())
+    };
     let program = match std::env::var_os(PROGRAM_ENV) {
         Some(path) if !path.is_empty() => PathBuf::from(path),
-        _ => std::env::var_os("HOME")
-            .map_or_else(|| PathBuf::from("."), PathBuf::from)
-            .join(".local/bin/zdx-go"),
+        _ => sibling().unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map_or_else(|| PathBuf::from("."), PathBuf::from)
+                .join(".local/bin/zdx-go")
+        }),
     };
     if !program.is_absolute() {
         return Err(MediaError::Unavailable(format!(
@@ -298,6 +309,132 @@ pub fn photo_file(path: &std::path::Path, policy: &str) -> Result<Photo, MediaEr
         mime_type: photo["mime_type"].as_str().unwrap_or_default().to_string(),
         changed,
     })
+}
+
+/// The canonical copy of an image artifact, as the helper made it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CanonicalCopy {
+    pub bytes: Vec<u8>,
+    /// `image/jpeg`, or `image/png` when the image uses transparency.
+    pub mime: String,
+    /// Upright, at most 1568 px on the long edge, within 768 KiB.
+    pub width: u32,
+    pub height: u32,
+    /// `PNG`, `JPEG`, or `WebP`.
+    pub source_format: String,
+    /// The original's size as stored, before EXIF orientation.
+    pub source_width: u32,
+    pub source_height: u32,
+    /// The EXIF orientation applied (1 means none).
+    pub source_orientation: u8,
+}
+
+/// Makes the canonical copy of an original image artifact: decoded within
+/// `max_pixels` (from the header, before decoding) and `max_decoded_bytes`,
+/// shrunk with a box filter, turned upright, and encoded as PNG when some
+/// pixel is not opaque and it fits, else JPEG (quality 90 to 70, then
+/// halved until it fits).
+///
+/// # Errors
+/// [`MediaError::Failed`] with code `unsupported` (`what`: `GIF`, `SVG`, or
+/// `this kind of`), `unreadable`, `too_many_pixels` (`width`, `height`),
+/// `too_much_memory`, `exif_unreadable`, or `encode`;
+/// [`MediaError::Unavailable`] when the helper is.
+pub fn canonical(
+    data: &[u8],
+    max_pixels: u64,
+    max_decoded_bytes: u64,
+) -> Result<CanonicalCopy, MediaError> {
+    let reply = call(json!({
+        "op": "canonical",
+        "data": BASE64.encode(data),
+        "max_pixels": max_pixels,
+        "max_decoded_bytes": max_decoded_bytes,
+    }))?;
+    let copy = &reply["canonical"];
+    Ok(CanonicalCopy {
+        bytes: bytes_field(copy, "data")?,
+        mime: copy["mime"].as_str().unwrap_or_default().to_string(),
+        width: u32_field(copy, "width")?,
+        height: u32_field(copy, "height")?,
+        source_format: copy["source_format"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string(),
+        source_width: u32_field(copy, "source_width")?,
+        source_height: u32_field(copy, "source_height")?,
+        source_orientation: u8::try_from(u32_field(copy, "source_orientation")?).unwrap_or(1),
+    })
+}
+
+/// One note's mark, as fractions of the copy's width and height.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MarkShape {
+    Pin((f64, f64)),
+    Area(Vec<Vec<(f64, f64)>>),
+}
+
+/// An image drawn for the agent: the marked copy (`note: None`) or a
+/// note's close-up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkedImage {
+    pub note: Option<usize>,
+    /// `png` or `jpg`.
+    pub ext: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Draws numbered marks (`(note, shape)`) on a canonical copy (`data`,
+/// `mime`, `width`×`height` as its meta says): the marked copy at the
+/// copy's size and format within 1 MiB (always, even without marks), then a
+/// close-up per mark that covers a small part of the image.
+///
+/// # Errors
+/// [`MediaError::Failed`] with code `too_long` (`note`: the costliest
+/// drawing) when the drawings take too long to draw, or `failed`;
+/// [`MediaError::Unavailable`] when the helper is.
+pub fn marks(
+    data: &[u8],
+    mime: &str,
+    (width, height): (u32, u32),
+    marks: &[(usize, MarkShape)],
+) -> Result<Vec<MarkedImage>, MediaError> {
+    let point = |(x, y): (f64, f64)| json!({"x": x, "y": y});
+    let marks: Vec<Value> = marks
+        .iter()
+        .map(|(note, shape)| match shape {
+            MarkShape::Pin(at) => json!({"note": note, "pin": point(*at)}),
+            MarkShape::Area(strokes) => json!({
+                "note": note,
+                "strokes": strokes
+                    .iter()
+                    .map(|stroke| stroke.iter().copied().map(point).collect::<Vec<_>>())
+                    .collect::<Vec<_>>(),
+            }),
+        })
+        .collect();
+    let reply = call(json!({
+        "op": "marks",
+        "data": BASE64.encode(data),
+        "mime": mime,
+        "width": width,
+        "height": height,
+        "marks": marks,
+    }))?;
+    let images = reply["images"]
+        .as_array()
+        .ok_or_else(|| MediaError::Unavailable("the media reply has no `images`".to_string()))?;
+    images
+        .iter()
+        .map(|image| {
+            let note = image["note"].as_u64().and_then(|n| usize::try_from(n).ok());
+            Ok(MarkedImage {
+                note: note.filter(|n| *n != 0),
+                ext: image["ext"].as_str().unwrap_or("jpg").to_string(),
+                bytes: bytes_field(image, "data")?,
+            })
+        })
+        .collect()
 }
 
 /// Whether tests may run the real helper: `ZDX_GO` names a built `zdx-go`

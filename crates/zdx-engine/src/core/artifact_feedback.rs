@@ -1138,11 +1138,12 @@ fn decode_one(media: &FeedbackMedia, n: usize) -> Result<DecodedMedia, FeedbackE
                     )));
                 }
             };
-            let dimensions = image::ImageReader::new(std::io::Cursor::new(&bytes))
-                .with_guessed_format()
-                .ok()
-                .and_then(|reader| reader.into_dimensions().ok());
-            match dimensions {
+            let dimensions = zdx_tools::media::probe(&bytes).map_err(|err| {
+                FeedbackError::Storage(
+                    anyhow::anyhow!(err.to_string()).context(format!("check an image on note {n}")),
+                )
+            })?;
+            match dimensions.map(|header| (header.width, header.height)) {
                 Some((width, height))
                     if u64::from(width) * u64::from(height) <= MAX_IMAGE_PIXELS => {}
                 Some(_) => {
@@ -1803,6 +1804,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one bundle checked end to end
     fn saves_bundle_with_labelled_media_and_renders_prompt() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let (thread_id, _file) = setup_thread();
         let sub = submission(serde_json::json!([
@@ -2020,6 +2024,9 @@ mod tests {
 
     #[test]
     fn rejects_foreign_paths_bad_media_and_empty_comments() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let (thread_id, _file) = setup_thread();
 
@@ -2113,44 +2120,27 @@ mod tests {
         !crc
     }
 
-    /// A JPEG of `width`×`height` stored pixels, its left half red, with an
-    /// EXIF orientation tag inserted right after the SOI marker.
-    fn jpeg_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
-        let mut pixels = image::RgbImage::new(width, height);
-        for (x, _, pixel) in pixels.enumerate_pixels_mut() {
-            *pixel = if x < width / 2 {
-                image::Rgb([220, 20, 20])
+    /// A PNG of `width`×`height` stored pixels, its left half red, with an
+    /// EXIF orientation tag in an `eXIf` chunk.
+    fn png_with_orientation(width: u32, height: u32, orientation: u8) -> Vec<u8> {
+        let png = zdx_tools::test_images::png_rgb(width, height, |x, _| {
+            if x < width / 2 {
+                [220, 20, 20]
             } else {
-                image::Rgb([20, 20, 220])
-            };
-        }
-        let mut jpeg = Vec::new();
-        image::DynamicImage::ImageRgb8(pixels)
-            .write_to(
-                &mut std::io::Cursor::new(&mut jpeg),
-                image::ImageFormat::Jpeg,
-            )
-            .unwrap();
-        let mut exif = b"Exif\0\0MM\0\x2a\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0".to_vec();
-        exif.extend_from_slice(&[orientation, 0, 0, 0, 0, 0, 0]);
-        let length = u16::try_from(exif.len() + 2).unwrap().to_be_bytes();
-        let mut out = jpeg[..2].to_vec();
-        out.extend_from_slice(&[0xFF, 0xE1, length[0], length[1]]);
-        out.extend_from_slice(&exif);
-        out.extend_from_slice(&jpeg[2..]);
-        out
+                [20, 20, 220]
+            }
+        });
+        zdx_tools::test_images::png_with_orientation(&png, orientation)
     }
 
     fn png_of(width: u32, height: u32) -> Vec<u8> {
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
-            width,
-            height,
-            image::Rgba([40, 40, 40, 255]),
-        ))
-        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-        .unwrap();
-        png
+        zdx_tools::test_images::png_rgba(width, height, |_, _| [40, 40, 40, 255])
+    }
+
+    /// The size the media helper reads from `bytes`.
+    fn size_of(bytes: &[u8]) -> (u32, u32) {
+        let header = zdx_tools::media::probe(bytes).unwrap().expect("an image");
+        (header.width, header.height)
     }
 
     /// A thread whose only artifact is `name` with `bytes`.
@@ -2210,6 +2200,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one bundle checked end to end
     fn image_artifact_bundle_draws_marks_on_the_canonical_copy() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let png = png_of(1600, 800);
         let (thread_id, file) = setup_image_thread("chart.png", &png);
@@ -2269,22 +2262,8 @@ mod tests {
             ]
         );
         let marked = fs::read(&saved.images[0].path).unwrap();
-        assert!(marked.len() <= image_marks::MARKED_MAX_BYTES);
-        let rgb = image::load_from_memory(&marked).unwrap().to_rgb8();
-        assert_eq!(rgb.dimensions(), (1568, 784), "the copy's own size");
-        // The pin ring at 25%,25% (unit 3.92 px, red from 4.5 to 7 units):
-        // red 22 px left of the centre, the centre itself still the image.
-        let (cx, cy) = (392, 196);
-        let ring = rgb.get_pixel(cx - 22, cy);
-        assert!(ring[0] > 150 && ring[1] < 120, "{ring:?}");
-        let centre = rgb.get_pixel(cx, cy);
-        assert!(centre[0] < 90 && centre[1] < 90, "{centre:?}");
-        // Away from every mark it is the copy's pixels (JPEG re-encode only).
-        let clean = image::load_from_memory(&copy.bytes).unwrap().to_rgb8();
-        for (x, y) in [(1400, 100), (100, 700), (784, 50)] {
-            let (a, b) = (rgb.get_pixel(x, y), clean.get_pixel(x, y));
-            assert!((0..3).all(|c| a[c].abs_diff(b[c]) <= 4), "{a:?} vs {b:?}");
-        }
+        assert!(marked.len() <= 1024 * 1024);
+        assert_eq!(size_of(&marked), (1568, 784), "the copy's own size");
 
         assert_eq!(
             fs::read(&file).unwrap(),
@@ -2338,22 +2317,21 @@ mod tests {
     /// one frame. A submission naming another frame is refused.
     #[test]
     fn exif_orientation_is_applied_once_in_the_copy() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         // Stored 400×200 landscape, EXIF 6 (rotate 90° clockwise): the copy
-        // is 200×400 portrait, with the stored left (red) half on top.
-        let jpeg = jpeg_with_orientation(400, 200, 6);
-        let (thread_id, _file) = setup_image_thread("photo.jpg", &jpeg);
-        let copy = canonical::canonical_for_artifact(&thread_id, "photo.jpg").unwrap();
+        // is 200×400 portrait (the pixels are checked in the Go helper).
+        let jpeg = png_with_orientation(400, 200, 6);
+        let (thread_id, _file) = setup_image_thread("photo.png", &jpeg);
+        let copy = canonical::canonical_for_artifact(&thread_id, "photo.png").unwrap();
         assert_eq!((copy.meta.width, copy.meta.height), (200, 400));
         assert_eq!(copy.meta.source_orientation, 6);
-        let shown = image::load_from_memory(&copy.bytes).unwrap().to_rgb8();
-        assert_eq!(shown.dimensions(), (200, 400), "no EXIF left to reapply");
-        let (top, bottom) = (shown.get_pixel(100, 100), shown.get_pixel(100, 300));
-        assert!(top[0] > 150 && top[2] < 100, "{top:?}");
-        assert!(bottom[2] > 150 && bottom[0] < 100, "{bottom:?}");
+        assert_eq!(size_of(&copy.bytes), (200, 400), "no EXIF left to reapply");
 
         // A frame from a viewer that ignored the flag is refused.
-        let mut unrotated = image_submission("photo.jpg", &jpeg, pin_at(0.5, 0.1));
+        let mut unrotated = image_submission("photo.png", &jpeg, pin_at(0.5, 0.1));
         unrotated.image = Some(FeedbackImageFrame {
             canonical_sha256: copy.meta.sha256.clone(),
             width: 400,
@@ -2366,19 +2344,19 @@ mod tests {
             other => panic!("expected a frame refusal, got {other:?}"),
         }
 
-        let upright = image_submission("photo.jpg", &jpeg, pin_at(0.5, 0.1));
+        let upright = image_submission("photo.png", &jpeg, pin_at(0.5, 0.1));
         let saved = saved(save_feedback(&thread_id, BINDING, &upright).unwrap());
         assert!(
             saved.prompt.contains(
-                "the original is JPEG 200×400 px upright (stored 400×200 px with EXIF orientation 6)"
+                "the original is PNG 200×400 px upright (stored 400×200 px with EXIF orientation 6)"
             ),
             "{}",
             saved.prompt
         );
-        let marked = image::load_from_memory(&fs::read(&saved.images[0].path).unwrap())
-            .unwrap()
-            .to_rgb8();
-        assert_eq!(marked.dimensions(), (200, 400));
+        assert_eq!(
+            size_of(&fs::read(&saved.images[0].path).unwrap()),
+            (200, 400)
+        );
     }
 
     /// WebP rotation flags, with or without the `Exif\0\0` header, turn the
@@ -2386,27 +2364,28 @@ mod tests {
     /// saw at that spot of the copy.
     #[test]
     fn rotated_webp_copies_are_upright() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
-        // 40×20, left half red. (orientation, prefixed, copy size, red at
-        // copy pixel 10,10)
-        let red = |p: &image::Rgb<u8>| p[0] > 150 && p[2] < 100;
-        for (orientation, prefixed, size, red_at_quarter) in [
-            (None, false, (40, 20), true),
-            (Some(1), false, (40, 20), true),
-            (Some(2), false, (40, 20), false),
-            (Some(3), false, (40, 20), false),
-            (Some(3), true, (40, 20), false),
-            (Some(6), false, (20, 40), true),
-            (Some(8), true, (20, 40), false),
+        // 40×20. (orientation, prefixed, copy size); the pixels of each
+        // orientation are checked in the Go helper.
+        for (orientation, prefixed, size) in [
+            (None, false, (40, 20)),
+            (Some(1), false, (40, 20)),
+            (Some(2), false, (40, 20)),
+            (Some(3), false, (40, 20)),
+            (Some(3), true, (40, 20)),
+            (Some(6), false, (20, 40)),
+            (Some(8), true, (20, 40)),
         ] {
             let webp = webp_with_orientation(orientation, prefixed);
             let (thread_id, _file) = setup_image_thread("shot.webp", &webp);
             let copy = canonical::canonical_for_artifact(&thread_id, "shot.webp").unwrap();
             assert_eq!((copy.meta.width, copy.meta.height), size, "{orientation:?}");
-            let pixels = image::load_from_memory(&copy.bytes).unwrap().to_rgb8();
             assert_eq!(
-                red(pixels.get_pixel(10, 10)),
-                red_at_quarter,
+                orientation.unwrap_or(1),
+                copy.meta.source_orientation,
                 "{orientation:?} {prefixed}"
             );
             let saved = saved(
@@ -2429,17 +2408,17 @@ mod tests {
     /// marked copy, transparent where it was, at the same size.
     #[test]
     fn transparent_images_keep_a_png_copy() {
-        let _home = crate::test_support::temp_zdx_home();
-        let mut pixels = image::RgbaImage::from_pixel(300, 200, image::Rgba([0, 0, 0, 0]));
-        for (x, _, pixel) in pixels.enumerate_pixels_mut() {
-            if x >= 150 {
-                *pixel = image::Rgba([20, 120, 20, 255]);
-            }
+        if !zdx_tools::media::helper_for_tests() {
+            return;
         }
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
+        let _home = crate::test_support::temp_zdx_home();
+        let png = zdx_tools::test_images::png_rgba(300, 200, |x, _| {
+            if x >= 150 {
+                [20, 120, 20, 255]
+            } else {
+                [0, 0, 0, 0]
+            }
+        });
         let (thread_id, _file) = setup_image_thread("logo.png", &png);
         let copy = canonical::canonical_for_artifact(&thread_id, "logo.png").unwrap();
         assert_eq!(copy.meta.mime, "image/png");
@@ -2452,12 +2431,9 @@ mod tests {
             .unwrap(),
         );
         assert!(saved.images[0].path.ends_with("marked-image.png"));
-        let marked = image::load_from_memory(&fs::read(&saved.images[0].path).unwrap())
-            .unwrap()
-            .to_rgba8();
-        assert_eq!(marked.dimensions(), (300, 200));
-        assert_eq!(marked.get_pixel(20, 20)[3], 0, "still transparent");
-        assert_eq!(marked.get_pixel(280, 20)[3], 255);
+        let marked = fs::read(&saved.images[0].path).unwrap();
+        assert_eq!(&marked[..4], b"\x89PNG");
+        assert_eq!(size_of(&marked), (300, 200));
         assert!(saved.dir.join("annotated-canonical.png").is_file());
     }
 
@@ -2465,29 +2441,22 @@ mod tests {
     /// for noise that does not compress.
     #[test]
     fn large_originals_get_a_bounded_copy() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         // Noise does not compress: a JPEG copy at 1568 px only fits 768 KiB
         // further down the quality ladder or halved. The original stays
         // within the source limits (25 MiB, 40 MP).
-        let mut noise = image::RgbImage::new(2000, 1500);
-        let mut seed: u32 = 7;
-        for pixel in noise.pixels_mut() {
-            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            *pixel = image::Rgb([(seed >> 16) as u8, (seed >> 8) as u8, seed as u8]);
-        }
-        let png = canonical::encode_jpeg(&noise, 60).unwrap();
+        let png = zdx_tools::test_images::png_noise(2000, 1500, 7);
         assert!(
             png.len() as u64 <= canonical::MAX_SOURCE_BYTES,
             "{}",
             png.len()
         );
         let copy = canonical::canonical_from_bytes(&png).unwrap();
-        assert!(copy.meta.width.max(copy.meta.height) <= canonical::CANONICAL_MAX_EDGE);
-        assert!(
-            copy.bytes.len() <= canonical::CANONICAL_MAX_BYTES,
-            "{}",
-            copy.bytes.len()
-        );
+        assert!(copy.meta.width.max(copy.meta.height) <= 1568);
+        assert!(copy.bytes.len() <= 768 * 1024, "{}", copy.bytes.len());
         assert_eq!(
             (copy.meta.source_width, copy.meta.source_height),
             (2000, 1500)
@@ -2498,38 +2467,29 @@ mod tests {
     /// of aliasing into bands, and solid areas keep their colour.
     #[test]
     fn the_shrink_averages_instead_of_aliasing() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
-        let stripes = image::RgbImage::from_fn(3137, 400, |x, y| {
-            if y < 200 {
-                if x % 2 == 0 {
-                    image::Rgb([0, 0, 0])
-                } else {
-                    image::Rgb([255, 255, 255])
-                }
-            } else {
-                image::Rgb([200, 30, 30])
-            }
+        // The averaging itself is checked in the Go helper; here the size
+        // and the hash the copy is made from.
+        let png = zdx_tools::test_images::png_rgb(3137, 400, |x, y| match (y < 200, x % 2) {
+            (true, 0) => [0, 0, 0],
+            (true, _) => [255, 255, 255],
+            (false, _) => [200, 30, 30],
         });
-        let mut png = Vec::new();
-        image::DynamicImage::ImageRgb8(stripes)
-            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
-            .unwrap();
         let copy = canonical::canonical_from_bytes(&png).unwrap();
         assert_eq!(copy.meta.source_sha256, sha256_hex(&png), "hashed here");
         assert_eq!((copy.meta.width, copy.meta.height), (1568, 200));
-        let pixels = image::load_from_memory(&copy.bytes).unwrap().to_rgb8();
-        for x in (10..1550).step_by(97) {
-            let grey = pixels.get_pixel(x, 50);
-            assert!((100..=155).contains(&grey[0]), "x {x}: {grey:?}");
-            let red = pixels.get_pixel(x, 150);
-            assert!(red[0] > 170 && red[1] < 60, "x {x}: {red:?}");
-        }
     }
 
     /// A copy made by an earlier normalization version is never reused: its
     /// pixels may differ, so drafts on it must go stale, not move.
     #[test]
     fn copies_from_another_version_are_not_reused() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
@@ -2577,6 +2537,9 @@ mod tests {
     /// annotated, whichever version the notes were made on.
     #[test]
     fn send_anyway_is_refused_when_the_file_grew_past_the_limit() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("grow.png", &png);
@@ -2603,6 +2566,9 @@ mod tests {
     fn oversized_originals_are_refused_before_reading() {
         use std::os::unix::fs::PermissionsExt as _;
 
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("huge.png", &png);
@@ -2634,15 +2600,7 @@ mod tests {
     /// A valid PNG of `width`×`height`, padded with trailing bytes (which
     /// decoders ignore after IEND) to exactly `length` bytes when given.
     fn png_padded(width: u32, height: u32, length: Option<u64>) -> Vec<u8> {
-        use image::ImageEncoder as _;
-        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
-        // Black and unfiltered: every byte is zero, so even an 8-megapixel
-        // test image compresses to a few KiB.
-        let pixels = image::RgbImage::new(width, height);
-        let mut png = Vec::new();
-        PngEncoder::new_with_quality(&mut png, CompressionType::Default, FilterType::NoFilter)
-            .write_image(&pixels, width, height, image::ExtendedColorType::Rgb8)
-            .unwrap();
+        let mut png = zdx_tools::test_images::png_black(width, height);
         if let Some(length) = length {
             png.resize(usize::try_from(length).unwrap(), 0);
         }
@@ -2677,40 +2635,44 @@ mod tests {
         }
     }
 
-    /// A large camera-style original (12 MP, over 5 MiB) is not refused: it
-    /// is shrunk to the optimized copy, which previews, takes notes, and is
+    /// A large camera-style original (over 5 MiB) is not refused: it is
+    /// shrunk to the optimized copy, which previews, takes notes, and is
     /// what the agent gets; the original is kept untouched.
     #[test]
     fn large_originals_are_annotated_on_an_optimized_copy() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
-        let photo = image::RgbImage::from_fn(4000, 3000, |x, y| {
-            image::Rgb([
-                u8::try_from(x / 16).unwrap(),
-                u8::try_from(y / 12).unwrap(),
+        // Stored without compression: 2400×1800 RGB is about 13 MiB.
+        let jpeg = zdx_tools::test_images::png_rgb(2400, 1800, |x, y| {
+            [
+                u8::try_from(x / 10).unwrap(),
+                u8::try_from(y / 8).unwrap(),
                 90,
-            ])
+            ]
         });
-        let mut jpeg = canonical::encode_jpeg(&photo, 85).unwrap();
-        // Trailing bytes after the image data: a 5 MiB file, like a camera's.
-        jpeg.resize(5 * 1024 * 1024, 0);
-        let (thread_id, file) = setup_image_thread("camera.jpg", &jpeg);
-        let copy = canonical::canonical_for_artifact(&thread_id, "camera.jpg").unwrap();
+        assert!(jpeg.len() > 5 * 1024 * 1024);
+        let (thread_id, file) = setup_image_thread("camera.png", &jpeg);
+        let copy = canonical::canonical_for_artifact(&thread_id, "camera.png").unwrap();
         assert_eq!((copy.meta.width, copy.meta.height), (1568, 1176));
-        assert!(copy.bytes.len() <= canonical::CANONICAL_MAX_BYTES);
+        assert!(copy.bytes.len() <= 768 * 1024);
         assert_eq!(copy.meta.source_bytes, jpeg.len() as u64);
         let sent = saved(
             save_feedback(
                 &thread_id,
                 BINDING,
-                &image_submission("camera.jpg", &jpeg, pin_at(0.5, 0.5)),
+                &image_submission("camera.png", &jpeg, pin_at(0.5, 0.5)),
             )
             .unwrap(),
         );
-        let marked = image::load_from_memory(&fs::read(&sent.images[0].path).unwrap()).unwrap();
-        assert_eq!((marked.width(), marked.height()), (1568, 1176));
+        assert_eq!(
+            size_of(&fs::read(&sent.images[0].path).unwrap()),
+            (1568, 1176)
+        );
         assert!(
             sent.prompt
-                .contains("the original is JPEG 4000×3000 px. The user annotated its canonical copy: JPEG 1568×1176 px"),
+                .contains("the original is PNG 2400×1800 px. The user annotated its canonical copy: JPEG 1568×1176 px"),
             "{}",
             sent.prompt
         );
@@ -2723,6 +2685,9 @@ mod tests {
     /// hashed once: the save at the limit is covered by the 5 MiB test.)
     #[test]
     fn source_byte_limit_is_exact() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let at = png_padded(64, 32, Some(canonical::MAX_SOURCE_BYTES));
         let (thread_id, _file) = setup_image_thread("at.png", &at);
@@ -2759,6 +2724,9 @@ mod tests {
     /// refused as too many pixels before any decoding.
     #[test]
     fn source_pixel_limit_is_exact_for_any_shape() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let refusal = |width: u32, height: u32| match canonical::canonical_from_bytes(&png_header(
             width, height, 8,
@@ -2783,12 +2751,12 @@ mod tests {
                 "{width}×{height}"
             );
         }
-        // A real decode near a skinny extreme, turned by EXIF: 4000×2000
-        // stored, 2000×4000 upright, copy 784×1568.
-        let jpeg = jpeg_with_orientation(4000, 2000, 6);
+        // A real decode turned by EXIF: 2000×1000 stored, 1000×2000
+        // upright, copy 784×1568.
+        let jpeg = png_with_orientation(2000, 1000, 6);
         let made = canonical::canonical_from_bytes(&jpeg).unwrap();
         assert_eq!((made.meta.width, made.meta.height), (784, 1568));
-        assert_eq!(made.meta.source_upright(), (2000, 4000));
+        assert_eq!(made.meta.source_upright(), (1000, 2000));
         let skinny = png_padded(16, 20_000, None);
         let made = canonical::canonical_from_bytes(&skinny).unwrap();
         assert_eq!((made.meta.width, made.meta.height), (1, 1568));
@@ -2848,6 +2816,9 @@ mod tests {
     /// The cache is checked, not trusted: a tampered copy is made again.
     #[test]
     fn a_tampered_cached_copy_is_not_used() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let sha = sha256_hex(&png);
@@ -2865,6 +2836,9 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)] // one refusal table
     fn image_targets_formats_and_limits_are_checked() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let home = crate::test_support::temp_zdx_home();
         let png = png_of(64, 32);
         let (thread_id, file) = setup_image_thread("icon.png", &png);
@@ -2982,25 +2956,12 @@ mod tests {
         }
     }
 
-    /// A lossless 40×20 WebP (left half red, right half blue), in the
+    /// A lossless 40×20 WebP (left half red, right half blue; a fixture the
+    /// Rust image crate wrote), in the
     /// extended format with an EXIF chunk holding `orientation` when given.
     /// `prefixed` writes the `Exif\0\0` header some encoders add.
     fn webp_with_orientation(orientation: Option<u8>, prefixed: bool) -> Vec<u8> {
-        let mut pixels = image::RgbaImage::new(40, 20);
-        for (x, _, pixel) in pixels.enumerate_pixels_mut() {
-            *pixel = if x < 20 {
-                image::Rgba([220, 20, 20, 255])
-            } else {
-                image::Rgba([20, 20, 220, 255])
-            };
-        }
-        let mut simple = Vec::new();
-        image::DynamicImage::ImageRgba8(pixels)
-            .write_to(
-                &mut std::io::Cursor::new(&mut simple),
-                image::ImageFormat::WebP,
-            )
-            .unwrap();
+        let simple = include_bytes!("artifact_feedback/testdata/halves-40x20.webp").to_vec();
         assert_eq!(&simple[12..16], b"VP8L");
         let Some(orientation) = orientation else {
             return simple;
@@ -3035,6 +2996,9 @@ mod tests {
     /// rendered line length, not only the point count.
     #[test]
     fn overlong_drawings_are_refused_before_rendering() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let _home = crate::test_support::temp_zdx_home();
         let png = png_of(1600, 1000);
         let (thread_id, _file) = setup_image_thread("wide.png", &png);

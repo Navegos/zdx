@@ -41,12 +41,7 @@ func readRow(img image.Image, y int, dst []uint8) {
 			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = v, v, v, 0xff
 		}
 	case *image.YCbCr:
-		for x := range w {
-			yi := m.YOffset(b.Min.X+x, sy)
-			ci := m.COffset(b.Min.X+x, sy)
-			r, g, bl := color.YCbCrToRGB(m.Y[yi], m.Cb[ci], m.Cr[ci])
-			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = r, g, bl, 0xff
-		}
+		ycbcrRow(m, b.Min.X, sy, w, dst)
 	case *image.NYCbCrA:
 		for x := range w {
 			yi := m.YOffset(b.Min.X+x, sy)
@@ -80,6 +75,48 @@ func readRow(img image.Image, y int, dst []uint8) {
 			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = c.R, c.G, c.B, c.A
 		}
 	}
+}
+
+// ycbcrRow is readRow for YCbCr without per-pixel offset math: one luma
+// row, one chroma row, and the chroma step of the subsampling.
+func ycbcrRow(m *image.YCbCr, x0, sy, w int, dst []uint8) {
+	yRow := m.Y[(sy-m.Rect.Min.Y)*m.YStride+(x0-m.Rect.Min.X):]
+	cy := sy - m.Rect.Min.Y
+	if m.SubsampleRatio == image.YCbCrSubsampleRatio420 || m.SubsampleRatio == image.YCbCrSubsampleRatio440 {
+		cy = sy/2 - m.Rect.Min.Y/2
+	}
+	half := m.SubsampleRatio == image.YCbCrSubsampleRatio420 || m.SubsampleRatio == image.YCbCrSubsampleRatio422
+	if !half && m.SubsampleRatio != image.YCbCrSubsampleRatio444 && m.SubsampleRatio != image.YCbCrSubsampleRatio440 {
+		for x := range w {
+			yi, ci := m.YOffset(x0+x, sy), m.COffset(x0+x, sy)
+			r, g, bl := color.YCbCrToRGB(m.Y[yi], m.Cb[ci], m.Cr[ci])
+			dst[4*x], dst[4*x+1], dst[4*x+2], dst[4*x+3] = r, g, bl, 0xff
+		}
+		return
+	}
+	cRow := cy * m.CStride
+	for x := range w {
+		cx := x0 + x - m.Rect.Min.X
+		if half {
+			cx = (x0+x)/2 - m.Rect.Min.X/2
+		}
+		yy := int32(yRow[x]) * 0x10101
+		cb := int32(m.Cb[cRow+cx]) - 128
+		cr := int32(m.Cr[cRow+cx]) - 128
+		d := dst[4*x : 4*x+4 : 4*x+4]
+		d[0] = clampFixed(yy + 91881*cr)
+		d[1] = clampFixed(yy - 22554*cb - 46802*cr)
+		d[2] = clampFixed(yy + 116130*cb)
+		d[3] = 0xff
+	}
+}
+
+// clampFixed is image/color's 16.16 fixed-point clamp to a byte.
+func clampFixed(v int32) uint8 {
+	if uint32(v)&0xff000000 == 0 {
+		return uint8(v >> 16)
+	}
+	return uint8(^(v >> 31))
 }
 
 // toNRGBA converts img to 8-bit non-premultiplied RGBA at the origin.

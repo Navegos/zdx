@@ -1307,10 +1307,16 @@ mod tests {
 
     #[tokio::test]
     async fn read_returns_images_as_images() {
+        if !zdx_tools::media::helper_for_tests() {
+            return;
+        }
         let fx = Fixture::new();
         let dir = fx.add_skill("demo");
-        let image = image::RgbImage::from_pixel(2, 2, image::Rgb([10, 20, 30]));
-        image.save(dir.join("assets.png")).unwrap();
+        fs::write(
+            dir.join("assets.png"),
+            zdx_tools::test_images::png_rgb(2, 2, |_, _| [10, 20, 30]),
+        )
+        .unwrap();
 
         let output = execute_skill(
             &json!({"name": "demo", "file": "assets.png"}),

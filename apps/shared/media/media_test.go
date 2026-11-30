@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"hash/crc32"
 	"image"
 	"image/color"
@@ -478,5 +479,114 @@ func TestMarksRefuseADrawingTooLongToDraw(t *testing.T) {
 	tl, ok := AsTooLong(err)
 	if !ok || tl.Note != 2 {
 		t.Fatalf("got %v", err)
+	}
+}
+
+func TestOrientMapsEveryEXIFOrientation(t *testing.T) {
+	// A 3x2 image whose pixels are numbered row by row.
+	src := image.NewNRGBA(image.Rect(0, 0, 3, 2))
+	for i := range 6 {
+		src.Pix[4*i] = uint8(i + 1)
+	}
+	at := func(m *image.NRGBA) [][]uint8 {
+		var rows [][]uint8
+		for y := range m.Rect.Dy() {
+			var row []uint8
+			for x := range m.Rect.Dx() {
+				row = append(row, m.Pix[m.PixOffset(x, y)])
+			}
+			rows = append(rows, row)
+		}
+		return rows
+	}
+	want := map[int][][]uint8{
+		1: {{1, 2, 3}, {4, 5, 6}},
+		2: {{3, 2, 1}, {6, 5, 4}},
+		3: {{6, 5, 4}, {3, 2, 1}},
+		4: {{4, 5, 6}, {1, 2, 3}},
+		5: {{1, 4}, {2, 5}, {3, 6}},
+		6: {{4, 1}, {5, 2}, {6, 3}},
+		7: {{6, 3}, {5, 2}, {4, 1}},
+		8: {{3, 6}, {2, 5}, {1, 4}},
+	}
+	for o, rows := range want {
+		if got := at(orient(src, o)); fmt.Sprint(got) != fmt.Sprint(rows) {
+			t.Errorf("orientation %d: got %v, want %v", o, got, rows)
+		}
+	}
+}
+
+func TestTheCanonicalShrinkAveragesInsteadOfAliasing(t *testing.T) {
+	// One-pixel stripes above, solid red below: the box filter averages the
+	// stripes to grey and keeps the solid colour.
+	stripes := opaqueRGB(314, 40)
+	for y := range 40 {
+		for x := range 314 {
+			i := stripes.PixOffset(x, y)
+			switch {
+			case y >= 20:
+				stripes.Pix[i], stripes.Pix[i+1], stripes.Pix[i+2] = 200, 30, 30
+			case x%2 == 1:
+				stripes.Pix[i], stripes.Pix[i+1], stripes.Pix[i+2] = 255, 255, 255
+			}
+		}
+	}
+	c, err := canonical(encodePNGOf(t, stripes), canonicalLimits, 157, CanonicalMaxBytes)
+	if err != nil || c.Width != 157 || c.Height != 20 {
+		t.Fatalf("%+v %v", c, err)
+	}
+	img, _ := jpeg.Decode(bytes.NewReader(c.Data))
+	for x := 5; x < 150; x += 13 {
+		if r, _, _, _ := img.At(x, 4).RGBA(); r>>8 < 100 || r>>8 > 155 {
+			t.Fatalf("x %d: %d is not grey", x, r>>8)
+		}
+		if r, g, _, _ := img.At(x, 16).RGBA(); r>>8 < 170 || g>>8 > 60 {
+			t.Fatalf("x %d: %d,%d is not red", x, r>>8, g>>8)
+		}
+	}
+}
+
+func TestMarksLeaveTheRestOfTheCopyAndItsTransparency(t *testing.T) {
+	copyImg := solid(300, 200, color.NRGBA{})
+	for y := range 200 {
+		for x := 150; x < 300; x++ {
+			copyImg.SetNRGBA(x, y, color.NRGBA{20, 120, 20, 255})
+		}
+	}
+	images, err := RenderMarks(encodePNGOf(t, copyImg), "image/png", 300, 200, []Mark{{Note: 1, Pin: &Point{X: 0.75, Y: 0.5}}})
+	if err != nil || images[0].Ext != "png" {
+		t.Fatalf("%+v %v", images, err)
+	}
+	marked, err := png.Decode(bytes.NewReader(images[0].Data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, a := marked.At(20, 20).RGBA(); a != 0 {
+		t.Fatalf("alpha %d, want transparent", a)
+	}
+	if r, g, b, a := marked.At(280, 20).RGBA(); a>>8 != 255 || r>>8 != 20 || g>>8 != 120 || b>>8 != 20 {
+		t.Fatalf("away from the mark: %d,%d,%d,%d", r>>8, g>>8, b>>8, a>>8)
+	}
+}
+
+func TestYCbCrRowsMatchTheStandardConversion(t *testing.T) {
+	for _, ratio := range []image.YCbCrSubsampleRatio{image.YCbCrSubsampleRatio444, image.YCbCrSubsampleRatio422, image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio411} {
+		m := image.NewYCbCr(image.Rect(1, 1, 8, 6), ratio)
+		for i := range m.Y {
+			m.Y[i] = uint8(i * 37)
+		}
+		for i := range m.Cb {
+			m.Cb[i], m.Cr[i] = uint8(i*53), uint8(255-i*29)
+		}
+		row := make([]uint8, 4*7)
+		for y := range 5 {
+			readRow(m, y, row)
+			for x := range 7 {
+				want := color.NRGBAModel.Convert(m.At(1+x, 1+y)).(color.NRGBA)
+				if got := (color.NRGBA{row[4*x], row[4*x+1], row[4*x+2], row[4*x+3]}); got != want {
+					t.Fatalf("%v at %d,%d: %v, want %v", ratio, x, y, got, want)
+				}
+			}
+		}
 	}
 }

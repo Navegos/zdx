@@ -21,24 +21,22 @@
 //! bound what is read and decoded. They are checked before reading and
 //! before decoding, and again for cached copies.
 //!
-//! Memory: making a copy holds the original's bytes (at most 25 MiB), its
-//! decoded pixels (at most [`MAX_DECODED_BYTES`]), and the decoder's working
-//! buffers, which for some encodings (progressive JPEG, CMYK JPEG, lossy WebP
-//! with alpha) are about three times the decoded output: measured near 480 MB
-//! of heap for one 40-megapixel original. The shrink is a box filter that
-//! writes the small output directly, so it adds little. At most
-//! [`MAX_NORMALIZATIONS`] copies are made at once in the whole process, for
+//! Pixel work: the Go media helper (`zdx_tools::media::canonical`, the
+//! `media.Canonical` port of this module's former Rust code) decodes,
+//! shrinks, orients, and encodes; this module owns identity, the cache, the
+//! limits on originals, and the slot gate. Making a copy runs one helper
+//! process that holds the original's bytes (at most 25 MiB), its decoded
+//! pixels (at most [`MAX_DECODED_BYTES`]), and a converted 8-bit copy of
+//! them; the box filter writes the small output directly. At most
+//! [`MAX_NORMALIZATIONS`] copies are made at once in this process, for
 //! every caller (preview and feedback alike), and a slot is held until the
-//! decode and shrink finish, whoever was waiting for the result.
+//! helper finishes, whoever was waiting for the result.
 
 use std::fs;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder as _, ImageFormat, RgbImage, RgbaImage};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -49,18 +47,17 @@ use crate::core::artifacts::{self, ArtifactKind};
 /// Bumped whenever the copy's pixels would change for the same original:
 /// a new version makes new copies, and drafts made on an older copy are
 /// refused instead of being drawn on a different frame.
-/// 2: box-filter shrink (`thumbnail`) instead of a triangle filter.
+/// 2: box-filter shrink (`thumbnail`) instead of a triangle filter. The Go
+/// helper keeps that rule (same sizes, format, and orientation) with
+/// another encoder, so a copy made now has other bytes than one the Rust
+/// code made. Copies already cached stay valid and keep serving, so drafts
+/// on them keep their frame; only an original never copied (or whose copy
+/// was lost) gets the helper's bytes.
 pub const CANONICAL_VERSION: u32 = 2;
 /// Copies made at once in the process (decode and shrink), for every caller.
 pub const MAX_NORMALIZATIONS: usize = 2;
 /// How long a caller waits for a free slot before [`FeedbackError::Busy`].
 const SLOT_WAIT: Duration = Duration::from_mins(1);
-/// Long edge of the copy. Matches the bot's inline image edge, so the marked
-/// copy reaches the model without being resized again.
-pub const CANONICAL_MAX_EDGE: u32 = 1568;
-/// Byte budget of the copy. Leaves room under the bot's 1 MiB inline limit
-/// for the marked copy, which is re-encoded with the marks drawn on it.
-pub const CANONICAL_MAX_BYTES: usize = 768 * 1024;
 /// Largest original that can be annotated, in bytes (25 MiB). Larger
 /// originals are not a problem for the copy (it is always small); this
 /// bounds what is read, hashed, and decoded. Image-annotation only: attached
@@ -75,8 +72,6 @@ pub const MAX_SOURCE_PIXELS: u64 = 40_000_000;
 /// bounds the output buffer only, not peak memory: decoder working buffers
 /// come on top (see the module docs).
 pub const MAX_DECODED_BYTES: u64 = MAX_SOURCE_PIXELS * 4;
-/// JPEG qualities tried highest first, before shrinking further.
-const JPEG_LADDER: [u8; 3] = [90, 80, 70];
 
 /// What the canonical copy is and where it came from (also its cache record).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,7 +83,7 @@ pub struct CanonicalMeta {
     pub sha256: String,
     /// `image/jpeg`, or `image/png` when the image uses transparency.
     pub mime: String,
-    /// The copy's size: upright, at most [`CANONICAL_MAX_EDGE`] on its long edge.
+    /// The copy's size: upright, at most 1568 px on its long edge.
     pub width: u32,
     pub height: u32,
     /// `PNG`, `JPEG`, or `WebP`.
@@ -412,204 +407,53 @@ fn store(image: &CanonicalImage) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Formats that can be annotated, typed by their bytes.
-fn image_format(bytes: &[u8]) -> Result<(ImageFormat, &'static str), FeedbackError> {
-    match infer::get(bytes).map(|kind| kind.mime_type()) {
-        Some("image/png") => Ok((ImageFormat::Png, "PNG")),
-        Some("image/jpeg") => Ok((ImageFormat::Jpeg, "JPEG")),
-        Some("image/webp") => Ok((ImageFormat::WebP, "WebP")),
-        Some("image/gif") => Err(FeedbackError::UnsupportedArtifact("GIF")),
-        _ if looks_like_svg(bytes) => Err(FeedbackError::UnsupportedArtifact("SVG")),
-        _ => Err(FeedbackError::UnsupportedArtifact("this kind of")),
-    }
-}
-
-fn looks_like_svg(bytes: &[u8]) -> bool {
-    let head = &bytes[..bytes.len().min(1024)];
-    String::from_utf8_lossy(head).contains("<svg")
-}
-
-/// Decodes the original within limits (pixel count from the header first,
-/// decoded size, decoder held to the header size), shrinks it as stored,
-/// then turns the small result upright, so no full-size rotated buffer is
-/// ever made, and encodes it within [`CANONICAL_MAX_BYTES`].
+/// Has the helper make the copy within the limits on originals.
 fn normalize(source_sha256: &str, bytes: &[u8]) -> Result<CanonicalImage, FeedbackError> {
-    let (format, format_name) = image_format(bytes)?;
-    let unreadable = || FeedbackError::Invalid("The image file could not be read.".to_string());
-    let reader = || image::ImageReader::with_format(Cursor::new(bytes), format);
-    let (stored_width, stored_height) = reader().into_dimensions().map_err(|_err| unreadable())?;
-    if !within_source_limits(bytes.len() as u64, stored_width, stored_height) {
-        return Err(if bytes.len() as u64 > MAX_SOURCE_BYTES {
-            too_large()
-        } else {
-            too_many_pixels(stored_width, stored_height)
-        });
-    }
-    let mut limited = reader();
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(stored_width);
-    limits.max_image_height = Some(stored_height);
-    limited.limits(limits);
-    let mut decoder = limited.into_decoder().map_err(|_err| unreadable())?;
-    let orientation = orientation(&mut decoder, format)?;
-    if decoder.total_bytes() > MAX_DECODED_BYTES {
-        return Err(FeedbackError::Invalid(format!(
-            "This image needs more than {} MB of memory to decode (16-bit colour?). Convert it to an 8-bit PNG or JPEG.",
-            MAX_DECODED_BYTES / 1_000_000
-        )));
-    }
-    let small = {
-        let original = DynamicImage::from_decoder(decoder).map_err(|_err| unreadable())?;
-        shrink(&original, CANONICAL_MAX_EDGE)
-    };
-    let mut upright = small;
-    upright.apply_orientation(orientation);
-    let (encoded, mime) = encode_within(upright, CANONICAL_MAX_BYTES)
-        .map_err(|err| FeedbackError::Storage(err.context("encode canonical image")))?;
-    let (width, height) = dimensions(&encoded).ok_or_else(unreadable)?;
+    use zdx_tools::media::MediaError;
+    let copy = zdx_tools::media::canonical(bytes, MAX_SOURCE_PIXELS, MAX_DECODED_BYTES).map_err(
+        |err| match err {
+            MediaError::Failed(refusal) => match refusal.code.as_str() {
+                "unsupported" => FeedbackError::UnsupportedArtifact(match refusal.what.as_str() {
+                    "GIF" => "GIF",
+                    "SVG" => "SVG",
+                    _ => "this kind of",
+                }),
+                "too_many_pixels" => too_many_pixels(refusal.width, refusal.height),
+                "too_much_memory" => FeedbackError::Invalid(format!(
+                    "This image needs more than {} MB of memory to decode (16-bit colour?). Convert it to an 8-bit PNG or JPEG.",
+                    MAX_DECODED_BYTES / 1_000_000
+                )),
+                "exif_unreadable" => FeedbackError::Invalid(
+                    "The image's EXIF data could not be read, so it cannot be shown upright reliably."
+                        .to_string(),
+                ),
+                "unreadable" => {
+                    FeedbackError::Invalid("The image file could not be read.".to_string())
+                }
+                _ => FeedbackError::Storage(
+                    anyhow::anyhow!(refusal.message).context("encode canonical image"),
+                ),
+            },
+            MediaError::Unavailable(message) => FeedbackError::Storage(
+                anyhow::anyhow!(message).context("make the canonical image copy"),
+            ),
+        },
+    )?;
     Ok(CanonicalImage {
         meta: CanonicalMeta {
             version: CANONICAL_VERSION,
             source_sha256: source_sha256.to_ascii_lowercase(),
-            sha256: hex(&Sha256::digest(&encoded)),
-            mime: mime.to_string(),
-            width,
-            height,
-            source_format: format_name.to_string(),
+            sha256: hex(&Sha256::digest(&copy.bytes)),
+            mime: copy.mime,
+            width: copy.width,
+            height: copy.height,
+            source_format: copy.source_format,
             source_bytes: bytes.len() as u64,
-            source_width: stored_width,
-            source_height: stored_height,
-            source_orientation: orientation.to_exif(),
+            source_width: copy.source_width,
+            source_height: copy.source_height,
+            source_orientation: copy.source_orientation,
         },
-        bytes: encoded,
-    })
-}
-
-/// The EXIF orientation, read the same way for every format. WebP writers
-/// differ on the `Exif\0\0` header in front of the TIFF data; both count. An
-/// EXIF block that cannot be read is refused rather than guessed.
-fn orientation(
-    decoder: &mut impl image::ImageDecoder,
-    format: ImageFormat,
-) -> Result<Orientation, FeedbackError> {
-    let unreadable = |_err| {
-        FeedbackError::Invalid(
-            "The image's EXIF data could not be read, so it cannot be shown upright reliably."
-                .to_string(),
-        )
-    };
-    if format != ImageFormat::WebP {
-        return decoder.orientation().map_err(unreadable);
-    }
-    let exif = decoder.exif_metadata().map_err(unreadable)?;
-    Ok(exif
-        .as_deref()
-        .and_then(|chunk| {
-            let tiff = chunk.strip_prefix(b"Exif\0\0").unwrap_or(chunk);
-            Orientation::from_exif_chunk(tiff)
-        })
-        .unwrap_or(Orientation::NoTransforms))
-}
-
-/// At most `max_edge` on the long edge, 8 bits per channel; never enlarged.
-/// A box filter (`thumbnail`): each output pixel averages the source pixels
-/// it covers and is written straight into the small output, so no
-/// full-width intermediate is made (a separable filter's first pass is as
-/// wide as the original, with a 32-bit float per channel).
-fn shrink(pixels: &DynamicImage, max_edge: u32) -> DynamicImage {
-    let alpha = pixels.color().has_alpha();
-    let (width, height) = (pixels.width(), pixels.height());
-    let long = width.max(height).max(1);
-    let resized = if long > max_edge {
-        let scale = f64::from(max_edge) / f64::from(long);
-        let fit =
-            |side: u32| super::image_marks::clamp_u32((f64::from(side) * scale).round()).max(1);
-        pixels.thumbnail_exact(fit(width), fit(height))
-    } else {
-        pixels.clone()
-    };
-    if alpha {
-        DynamicImage::ImageRgba8(resized.into_rgba8())
-    } else {
-        DynamicImage::ImageRgb8(resized.into_rgb8())
-    }
-}
-
-/// PNG when some pixel is not opaque and the PNG fits, else JPEG down the
-/// quality ladder (transparency flattened onto white); halves the size when
-/// nothing fits. Terminates: a 1×1 JPEG is a few hundred bytes.
-fn encode_within(
-    mut pixels: DynamicImage,
-    max_bytes: usize,
-) -> anyhow::Result<(Vec<u8>, &'static str)> {
-    loop {
-        if let DynamicImage::ImageRgba8(rgba) = &pixels
-            && rgba.pixels().any(|pixel| pixel[3] < 255)
-        {
-            let png = encode_png(rgba)?;
-            if png.len() <= max_bytes {
-                return Ok((png, "image/png"));
-            }
-        }
-        let rgb = flatten(&pixels);
-        for quality in JPEG_LADDER {
-            let jpeg = encode_jpeg(&rgb, quality)?;
-            if jpeg.len() <= max_bytes || (rgb.width() <= 1 && rgb.height() <= 1) {
-                return Ok((jpeg, "image/jpeg"));
-            }
-        }
-        let (width, height) = ((pixels.width() / 2).max(1), (pixels.height() / 2).max(1));
-        pixels = pixels.thumbnail_exact(width, height);
-    }
-}
-
-/// Transparency flattened onto white.
-pub(super) fn flatten(pixels: &DynamicImage) -> RgbImage {
-    if !pixels.color().has_alpha() {
-        return pixels.to_rgb8();
-    }
-    let rgba = pixels.to_rgba8();
-    let mut out = RgbImage::new(rgba.width(), rgba.height());
-    for (x, y, pixel) in rgba.enumerate_pixels() {
-        let alpha = u16::from(pixel[3]);
-        let blend = |channel: u8| -> u8 {
-            let value = (u16::from(channel) * alpha + 255 * (255 - alpha)) / 255;
-            u8::try_from(value).unwrap_or(u8::MAX)
-        };
-        out.put_pixel(
-            x,
-            y,
-            image::Rgb([blend(pixel[0]), blend(pixel[1]), blend(pixel[2])]),
-        );
-    }
-    out
-}
-
-pub(super) fn encode_jpeg(pixels: &RgbImage, quality: u8) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut Cursor::new(&mut out), quality)
-        .encode_image(pixels)?;
-    Ok(out)
-}
-
-pub(super) fn encode_png(pixels: &RgbaImage) -> anyhow::Result<Vec<u8>> {
-    let mut out = Vec::new();
-    pixels.write_to(&mut Cursor::new(&mut out), ImageFormat::Png)?;
-    Ok(out)
-}
-
-fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
-        .into_dimensions()
-        .ok()
-}
-
-/// Decodes a copy for drawing on. Copies are small and made by this module.
-pub(super) fn decode(image: &CanonicalImage) -> Result<DynamicImage, FeedbackError> {
-    image::load_from_memory(&image.bytes).map_err(|err| {
-        FeedbackError::Storage(anyhow::Error::new(err).context("decode canonical image"))
+        bytes: copy.bytes,
     })
 }
 

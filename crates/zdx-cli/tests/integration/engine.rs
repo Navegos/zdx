@@ -1100,6 +1100,12 @@ async fn test_feedback_submit_queues_a_turn_once() {
     // A valid 1×1 PNG.
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
+    // The note image and the photo need the Go media helper; the service
+    // inherits `ZDX_GO` from this test.
+    if std::env::var_os("ZDX_GO").is_none() {
+        eprintln!("Skipping: set ZDX_GO to a built zdx-go to run image tests.");
+        return;
+    }
     if !can_bind_localhost() {
         eprintln!("Skipping: cannot bind localhost TCP port in this environment.");
         return;
